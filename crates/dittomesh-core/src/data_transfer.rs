@@ -936,59 +936,70 @@ pub fn apply_mesh_transform(mesh: &mut Mesh) {
 
 /// Exact Christer Ericson (Real-Time Collision Detection §5.1.5) closest point on triangle `(a, b, c)`
 /// returning `(squared_distance, [w_a, w_b, w_c])`.
+#[inline]
 pub fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (f32, [f32; 3]) {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
+    closest_point_on_triangle_edges(p, a, sub3(b, a), sub3(c, a))
+}
+
+/// Exact Christer Ericson (§5.1.5) closest point on triangle `(a, a + ab, a + ac)` when edges are already cached.
+#[inline]
+pub(crate) fn closest_point_on_triangle_edges(
+    p: [f32; 3],
+    a: [f32; 3],
+    ab: [f32; 3],
+    ac: [f32; 3],
+) -> (f32, [f32; 3]) {
     let ap = sub3(p, a);
     let d1 = dot3(ab, ap);
     let d2 = dot3(ac, ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return (dist2(p, a), [1.0, 0.0, 0.0]);
+        return (dot3(ap, ap), [1.0, 0.0, 0.0]);
     }
-    let bp = sub3(p, b);
+    let bp = sub3(ap, ab);
     let d3 = dot3(ab, bp);
     let d4 = dot3(ac, bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return (dist2(p, b), [0.0, 1.0, 0.0]);
+        return (dot3(bp, bp), [0.0, 1.0, 0.0]);
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3).max(1e-12);
-        let q = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
-        return (dist2(p, q), [1.0 - v, v, 0.0]);
+        let d = [ap[0] - ab[0] * v, ap[1] - ab[1] * v, ap[2] - ab[2] * v];
+        return (dot3(d, d), [1.0 - v, v, 0.0]);
     }
-    let cp = sub3(p, c);
+    let cp = sub3(ap, ac);
     let d5 = dot3(ab, cp);
     let d6 = dot3(ac, cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return (dist2(p, c), [0.0, 0.0, 1.0]);
+        return (dot3(cp, cp), [0.0, 0.0, 1.0]);
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6).max(1e-12);
-        let q = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
-        return (dist2(p, q), [1.0 - w, 0.0, w]);
+        let d = [ap[0] - ac[0] * w, ap[1] - ac[1] * w, ap[2] - ac[2] * w];
+        return (dot3(d, d), [1.0 - w, 0.0, w]);
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
-        let q = [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w];
-        return (dist2(p, q), [0.0, 1.0 - w, w]);
+        let bc = sub3(ac, ab);
+        let d = [bp[0] - bc[0] * w, bp[1] - bc[1] * w, bp[2] - bc[2] * w];
+        return (dot3(d, d), [0.0, 1.0 - w, w]);
     }
     let denom = 1.0 / (va + vb + vc).max(1e-12);
     let v = vb * denom;
     let w = vc * denom;
     let u = (1.0 - v - w).max(0.0);
-    let q = [a[0] * u + b[0] * v + c[0] * w, a[1] * u + b[1] * v + c[1] * w, a[2] * u + b[2] * v + c[2] * w];
-    (dist2(p, q), [u, v, w])
+    let d = [
+        ap[0] - ab[0] * v - ac[0] * w,
+        ap[1] - ab[1] * v - ac[1] * w,
+        ap[2] - ab[2] * v - ac[2] * w,
+    ];
+    (dot3(d, d), [u, v, w])
 }
 
 #[inline] fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
 #[inline] fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-#[inline] fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let d = sub3(a, b);
-    dot3(d, d)
-}
 
 #[cfg(test)]
 mod tests {

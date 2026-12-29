@@ -399,25 +399,32 @@ inline fn testPacket8Any(
     const hz = dx * e2y - dy * e2x;
 
     const det = e1x * hx + e1y * hy + e1z * hz;
-    const valid_det = @abs(det) > eps_det;
+    const det_abs = @abs(det);
+    const valid_det = det_abs > eps_det;
     if (@as(u8, @bitCast(valid_det)) == 0) return false;
-    const safe_det = @select(f32, valid_det, det, m.ONE8);
-    const inv_det = m.ONE8 / safe_det;
+    const neg_det = det < m.ZERO8;
 
     const sx = ox - @as(V8, pkt.ax);
     const sy = oy - @as(V8, pkt.ay);
     const sz = oz - @as(V8, pkt.az);
-    const u = (sx * hx + sy * hy + sz * hz) * inv_det;
+    const u_raw = sx * hx + sy * hy + sz * hz;
+    const u_num = @select(f32, neg_det, -u_raw, u_raw);
+    const tids: @Vector(8, u32) = pkt.tri_id;
+    const valid_id: @Vector(8, bool) = tids != @as(@Vector(8, u32), @splat(NO_HIT));
+    const u_ok: @Vector(8, bool) = valid_det & valid_id & (u_num >= m.ZERO8) & (u_num <= det_abs);
+    if (@as(u8, @bitCast(u_ok)) == 0) return false;
 
     const qx = sy * e1z - sz * e1y;
     const qy = sz * e1x - sx * e1z;
     const qz = sx * e1y - sy * e1x;
-    const v = (dx * qx + dy * qy + dz * qz) * inv_det;
-    const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+    const v_raw = dx * qx + dy * qy + dz * qz;
+    const v_num = @select(f32, neg_det, -v_raw, v_raw);
+    const uv_ok: @Vector(8, bool) = u_ok & (v_num >= m.ZERO8) & ((u_num + v_num) <= det_abs);
+    if (@as(u8, @bitCast(uv_ok)) == 0) return false;
 
-    const tids: @Vector(8, u32) = pkt.tri_id;
-    const valid_id: @Vector(8, bool) = tids != @as(@Vector(8, u32), @splat(NO_HIT));
-    const hit_mask: @Vector(8, bool) = valid_det & valid_id & (u >= m.ZERO8) & (v >= m.ZERO8) & ((u + v) <= m.ONE8) & (t > eps_t) & (t < tmax);
+    const t_raw = e2x * qx + e2y * qy + e2z * qz;
+    const t_num = @select(f32, neg_det, -t_raw, t_raw);
+    const hit_mask: @Vector(8, bool) = uv_ok & (t_num > eps_t * det_abs) & (t_num < tmax * det_abs);
     return @as(u8, @bitCast(hit_mask)) != 0;
 }
 
@@ -450,38 +457,49 @@ inline fn testPacket8(
     const hz = dx * e2y - dy * e2x;
 
     const det = e1x * hx + e1y * hy + e1z * hz;
-    const valid_det = @abs(det) > eps_det;
+    const det_abs = @abs(det);
+    const valid_det = det_abs > eps_det;
     if (@as(u8, @bitCast(valid_det)) == 0) return;
-    const safe_det = @select(f32, valid_det, det, m.ONE8);
-    const inv_det = m.ONE8 / safe_det;
+    const neg_det = det < m.ZERO8;
 
     const sx = ox - ax;
     const sy = oy - ay;
     const sz = oz - az;
-    const u = (sx * hx + sy * hy + sz * hz) * inv_det;
+    const u_raw = sx * hx + sy * hy + sz * hz;
+    const u_num = @select(f32, neg_det, -u_raw, u_raw);
+    const u_ok: @Vector(8, bool) = valid_det & (u_num >= m.ZERO8) & (u_num <= det_abs);
+    if (@as(u8, @bitCast(u_ok)) == 0) return;
 
     const qx = sy * e1z - sz * e1y;
     const qy = sz * e1x - sx * e1z;
     const qz = sx * e1y - sy * e1x;
-    const v = (dx * qx + dy * qy + dz * qz) * inv_det;
-    const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+    const v_raw = dx * qx + dy * qy + dz * qz;
+    const v_num = @select(f32, neg_det, -v_raw, v_raw);
+    const uv_ok: @Vector(8, bool) = u_ok & (v_num >= m.ZERO8) & ((u_num + v_num) <= det_abs);
+    if (@as(u8, @bitCast(uv_ok)) == 0) return;
 
-    const hit_mask: @Vector(8, bool) = valid_det & (u >= m.ZERO8) & (v >= m.ZERO8) & ((u + v) <= m.ONE8) & (t > eps_t) & (t < @as(V8, @splat(best.t)));
+    const t_raw = e2x * qx + e2y * qy + e2z * qz;
+    const t_num = @select(f32, neg_det, -t_raw, t_raw);
+    const hit_mask: @Vector(8, bool) = uv_ok & (t_num > eps_t * det_abs) & (t_num < @as(V8, @splat(best.t)) * det_abs);
     const bits: u8 = @bitCast(hit_mask);
     if (bits == 0) return;
 
-    const t_arr: [8]f32 = t;
-    const u_arr: [8]f32 = u;
-    const v_arr: [8]f32 = v;
+    const det_abs_arr: [8]f32 = det_abs;
+    const t_num_arr: [8]f32 = t_num;
+    const u_num_arr: [8]f32 = u_num;
+    const v_num_arr: [8]f32 = v_num;
     var b = bits;
     while (b != 0) {
         const lane = @ctz(b);
         b &= b - 1;
         const tid = pkt.tri_id[lane];
-        if (tid != NO_HIT and t_arr[lane] < best.t) {
-            best.t = t_arr[lane];
-            best.u = u_arr[lane];
-            best.v = v_arr[lane];
+        if (tid == NO_HIT) continue;
+        const inv_det = 1.0 / det_abs_arr[lane];
+        const t = t_num_arr[lane] * inv_det;
+        if (t < best.t) {
+            best.t = t;
+            best.u = u_num_arr[lane] * inv_det;
+            best.v = v_num_arr[lane] * inv_det;
             best.tri_index = tid;
             best.nx = pkt.e1y[lane] * pkt.e2z[lane] - pkt.e1z[lane] * pkt.e2y[lane];
             best.ny = pkt.e1z[lane] * pkt.e2x[lane] - pkt.e1x[lane] * pkt.e2z[lane];
@@ -687,25 +705,33 @@ pub export fn dm_zig_ray_tris_subset(
         const hz = dx * e2y - dy * e2x;
 
         const det = e1x * hx + e1y * hy + e1z * hz;
-        if (@abs(det) < 1e-12) continue;
+        const det_abs = @abs(det);
+        if (det_abs < 1e-12) continue;
 
-        const inv_det = 1.0 / det;
         const sx = ox - ax;
         const sy = oy - ay;
         const sz = oz - az;
-        const u = (sx * hx + sy * hy + sz * hz) * inv_det;
-        if (u < -EDGE_ALLOWANCE or u > 1.0 + EDGE_ALLOWANCE) continue;
+        const u_raw = sx * hx + sy * hy + sz * hz;
+        const u_num = if (det < 0.0) -u_raw else u_raw;
+        const lo = -EDGE_ALLOWANCE * det_abs;
+        const hi = (1.0 + EDGE_ALLOWANCE) * det_abs;
+        if (u_num < lo or u_num > hi) continue;
 
         const qx = sy * e1z - sz * e1y;
         const qy = sz * e1x - sx * e1z;
         const qz = sx * e1y - sy * e1x;
-        const v = (dx * qx + dy * qy + dz * qz) * inv_det;
-        if (v < -EDGE_ALLOWANCE or u + v > 1.0 + EDGE_ALLOWANCE) continue;
+        const v_raw = dx * qx + dy * qy + dz * qz;
+        const v_num = if (det < 0.0) -v_raw else v_raw;
+        if (v_num < lo or u_num + v_num > hi) continue;
 
-        const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
-        if (t > 1e-6 and t < best.t) {
+        const t_raw = e2x * qx + e2y * qy + e2z * qz;
+        const t_num = if (det < 0.0) -t_raw else t_raw;
+        if (t_num > 1e-6 * det_abs and t_num < best.t * det_abs) {
+            const inv_det = 1.0 / det_abs;
+            const u = u_num * inv_det;
+            const v = v_num * inv_det;
             const u_in = @min(@max(u, 0.0), 1.0);
-            best.t = t;
+            best.t = t_num * inv_det;
             best.u = u_in;
             best.v = @min(@max(v, 0.0), 1.0 - u_in);
             best.tri_index = tid;

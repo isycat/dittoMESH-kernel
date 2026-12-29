@@ -318,12 +318,43 @@ fn flat_surface(out: &mut String, one: &Shown) {
     }
 }
 
+fn sum_rgb_f64(data: &[[f32; 4]]) -> [f64; 3] {
+    if data.len() >= 16_384 {
+        let partials = crate::pool::map_parts(data.len(), 16_384, |range| {
+            let mut s = [0.0f64; 3];
+            for px in &data[range] {
+                s[0] += f64::from(px[0]);
+                s[1] += f64::from(px[1]);
+                s[2] += f64::from(px[2]);
+            }
+            vec![s]
+        });
+        let mut total = [0.0f64; 3];
+        for s in partials {
+            total[0] += s[0];
+            total[1] += s[1];
+            total[2] += s[2];
+        }
+        return total;
+    }
+    let mut sum = [0.0f64; 3];
+    for px in data {
+        sum[0] += f64::from(px[0]);
+        sum[1] += f64::from(px[1]);
+        sum[2] += f64::from(px[2]);
+    }
+    sum
+}
+
 fn average(one: &Shown, map: &Map) -> String {
     let (mut sum, mut count) = ([0.0f64; 3], 0usize);
     for tile in &one.tiles {
         let tex = map.read(&one.look.tile(*tile));
         count += tex.data.len();
-        tex.data.iter().for_each(|px| (0..3).for_each(|k| sum[k] += f64::from(px[k])));
+        let tile_sum = sum_rgb_f64(&tex.data);
+        for k in 0..3 {
+            sum[k] += tile_sum[k];
+        }
     }
     let (low, high) = map.range();
     let mean = sum.map(|v| f64::from(low) + v / count.max(1) as f64 * f64::from(high - low));

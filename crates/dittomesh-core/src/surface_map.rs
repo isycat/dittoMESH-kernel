@@ -14,7 +14,7 @@ use crate::paint_tile_engine::{DIRTY_TILE_SHIFT, DIRTY_TILE_SIZE, triangle_norma
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
 use crate::sculpt::FalloffCurve;
-use crate::sculpt_b5_ext::BrushTextureStamp;
+use crate::sculpt_b5_ext::{BrushTextureStamp, TextureMappingMode};
 
 const SIDE: usize = DIRTY_TILE_SIZE as usize;
 const TEXELS: usize = SIDE * SIDE;
@@ -255,6 +255,38 @@ pub(crate) fn loose_texels(corners: [[f32; 2]; 3], (w, h): (u32, u32), holds_any
     }
 }
 
+/// Tightens integer offset range `[k0, k1]` to indices where `val0 + step * k >= rhs`,
+/// conservatively rounded so no valid texel is ever skipped.
+#[inline(always)]
+fn clip_linear_ge(k0: i32, k1: i32, val0: f32, step: f32, rhs: f32) -> (i32, i32) {
+    if k0 > k1 {
+        return (k0, k1);
+    }
+    if step > 1e-12 {
+        if val0 + step * (k1 as f32) < rhs {
+            return (1, 0);
+        }
+        if val0 + step * (k0 as f32) >= rhs {
+            return (k0, k1);
+        }
+        let lo = ((rhs - val0) / step).floor() as i32;
+        (k0.max(lo), k1)
+    } else if step < -1e-12 {
+        if val0 + step * (k0 as f32) < rhs {
+            return (1, 0);
+        }
+        if val0 + step * (k1 as f32) >= rhs {
+            return (k0, k1);
+        }
+        let hi = ((rhs - val0) / step).ceil() as i32;
+        (k0, k1.min(hi))
+    } else if val0 < rhs {
+        (1, 0)
+    } else {
+        (k0, k1)
+    }
+}
+
 /// Lists all texels that show a triangle, given in texels, each with the weights of its first two corners.
 pub(crate) fn shown_texels(corners: [[f32; 2]; 3], size: (u32, u32), shown: &mut Vec<([u32; 2], [f32; 2])>) {
     shown.clear();
@@ -263,18 +295,27 @@ pub(crate) fn shown_texels(corners: [[f32; 2]; 3], size: (u32, u32), shown: &mut
         let [x0, y0, x1, y1] = placed.texels;
         let [dx0, dx1] = placed.dx;
         let [dy0, dy1] = placed.dy;
+        let dx2 = -(dx0 + dx1);
         let fx0 = x0 as f32 + 0.5 - placed.origin[0];
         let mut row0 = dx0 * fx0 + dy0 * (y0 as f32 + 0.5 - placed.origin[1]);
         let mut row1 = dx1 * fx0 + dy1 * (y0 as f32 + 0.5 - placed.origin[1]);
+        let span_hi = x1 - x0;
+        const EPS: f32 = -1.1e-4;
         for y in y0..=y1 {
-            let (mut l0, mut l1) = (row0, row1);
-            for x in x0..=x1 {
-                let weights = [l0, l1];
-                if holds(weights) {
-                    shown.push(([x as u32, y as u32], weights));
+            let (k0, k1) = clip_linear_ge(0, span_hi, row0, dx0, EPS);
+            let (k0, k1) = clip_linear_ge(k0, k1, row1, dx1, EPS);
+            let (k0, k1) = clip_linear_ge(k0, k1, 1.0 - row0 - row1, dx2, EPS);
+            if k0 <= k1 {
+                let mut l0 = row0 + dx0 * (k0 as f32);
+                let mut l1 = row1 + dx1 * (k0 as f32);
+                for x in (x0 + k0)..=(x0 + k1) {
+                    let weights = [l0, l1];
+                    if holds(weights) {
+                        shown.push(([x as u32, y as u32], weights));
+                    }
+                    l0 += dx0;
+                    l1 += dx1;
                 }
-                l0 += dx0;
-                l1 += dx1;
             }
             row0 += dy0;
             row1 += dy1;
@@ -386,8 +427,9 @@ impl Patch {
         let groups = source.mesh.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
         let (right, bottom) = (left + SIDE as i32 - 1, top + SIDE as i32 - 1);
         let mut patch = Self::default();
-        let mut missed = Vec::new();
+        let mut missed: Vec<(u32, bool)> = Vec::new();
         let mut normals = Vec::with_capacity(tris.len());
+        const HOLD_CLIP_EPS: f32 = -1.1e-4;
         for &tri in tris {
             let Some(placed) = source.place(corners, by_vertex, tri as usize) else { continue };
             let part = Part::of(geom, groups, tri, &placed);
@@ -401,20 +443,28 @@ impl Patch {
                 if cx0 <= cx1 && cy0 <= cy1 {
                     let [dx0, dx1] = placed.dx;
                     let [dy0, dy1] = placed.dy;
+                    let dx2 = -(dx0 + dx1);
                     let fx0 = cx0 as f32 + 0.5 - placed.origin[0];
                     let mut row0 = dx0 * fx0 + dy0 * (cy0 as f32 + 0.5 - placed.origin[1]);
                     let mut row1 = dx1 * fx0 + dy1 * (cy0 as f32 + 0.5 - placed.origin[1]);
+                    let span_hi = cx1 - cx0;
                     for y in cy0..=cy1 {
-                        let (mut l0, mut l1) = (row0, row1);
-                        let ty = (y - top) as usize;
-                        for x in cx0..=cx1 {
-                            let weights = [l0, l1];
-                            if holds(weights) {
-                                is_missed = false;
-                                patch.put([(x - left) as usize, ty], weights, &part, &mut face, false);
+                        let (k0, k1) = clip_linear_ge(0, span_hi, row0, dx0, HOLD_CLIP_EPS);
+                        let (k0, k1) = clip_linear_ge(k0, k1, row1, dx1, HOLD_CLIP_EPS);
+                        let (k0, k1) = clip_linear_ge(k0, k1, 1.0 - row0 - row1, dx2, HOLD_CLIP_EPS);
+                        if k0 <= k1 {
+                            let mut l0 = row0 + dx0 * (k0 as f32);
+                            let mut l1 = row1 + dx1 * (k0 as f32);
+                            let ty = (y - top) as usize;
+                            for x in (cx0 + k0)..=(cx0 + k1) {
+                                let weights = [l0, l1];
+                                if holds(weights) {
+                                    is_missed = false;
+                                    patch.put([(x - left) as usize, ty], weights, &part, &mut face, false);
+                                }
+                                l0 += dx0;
+                                l1 += dx1;
                             }
-                            l0 += dx0;
-                            l1 += dx1;
                         }
                         row0 += dy0;
                         row1 += dy1;
@@ -422,15 +472,16 @@ impl Patch {
                 }
             }
             if is_missed || has_tips(placed.corners) {
-                missed.push(tri);
+                missed.push((tri, !is_missed));
             }
         }
         // Triangles that lie between the centers of texels. Those with a center of their own come first.
-        for tri in missed {
+        for (tri, hit_here) in missed {
             let Some(placed) = source.place(corners, by_vertex, tri as usize) else { continue };
             let part = Part::of(geom, groups, tri, &placed);
             let mut face = None;
-            loose_texels(placed.corners, source.size, placed.holds_any(), |[x, y], point| {
+            let holds_any = hit_here || placed.holds_any();
+            loose_texels(placed.corners, source.size, holds_any, |[x, y], point| {
                 let (x, y) = (x as i32 - left, y as i32 - top);
                 if (0..SIDE as i32).contains(&x) && (0..SIDE as i32).contains(&y) {
                     patch.put([x as usize, y as usize], placed.weights_at(point), &part, &mut face, true);
@@ -473,38 +524,47 @@ impl Patch {
             }
             let [dx0, dx1] = placed.dx;
             let [dy0, dy1] = placed.dy;
+            let dx2 = -(dx0 + dx1);
             let fx0 = (lx0 + left) as f32 + 0.5 - placed.origin[0];
             let mut row0 = dx0 * fx0 + dy0 * ((ly0 + top) as f32 + 0.5 - placed.origin[1]);
             let mut row1 = dx1 * fx0 + dy1 * ((ly0 + top) as f32 + 0.5 - placed.origin[1]);
+            let span_hi = lx1 - lx0;
+            let (r0, r1, r2) = (-reach[0] - 1e-5, -reach[1] - 1e-5, -reach[2] - 1e-5);
             for y in ly0..=ly1 {
-                let (mut l0, mut l1) = (row0, row1);
-                for x in lx0..=lx1 {
-                    let shares = [l0, l1, 1.0 - l0 - l1];
-                    l0 += dx0;
-                    l1 += dx1;
-                    if shares[0] < -reach[0] || shares[1] < -reach[1] || shares[2] < -reach[2] {
-                        continue;
-                    }
-                    let Some([tx, ty]) = self.shown_at([x, y]) else { continue };
-                    let at = ty * SIDE + tx;
-                    for layer in 0..self.sheets.len() {
-                        let sheet = &*self.sheets[layer];
-                        if !sheet.covers(tx, ty) {
-                            break;
-                        }
-                        let other = self.faces[usize::from(sheet.face[at])];
-                        if (0..3).map(|k| own[k] * other.normal[k]).sum::<f32>() >= BEND {
+                let (k0, k1) = clip_linear_ge(0, span_hi, row0, dx0, r0);
+                let (k0, k1) = clip_linear_ge(k0, k1, row1, dx1, r1);
+                let (k0, k1) = clip_linear_ge(k0, k1, 1.0 - row0 - row1, dx2, r2);
+                if k0 <= k1 {
+                    let mut l0 = row0 + dx0 * (k0 as f32);
+                    let mut l1 = row1 + dx1 * (k0 as f32);
+                    for x in (lx0 + k0)..=(lx0 + k1) {
+                        let shares = [l0, l1, 1.0 - l0 - l1];
+                        l0 += dx0;
+                        l1 += dx1;
+                        if shares[0] < -reach[0] || shares[1] < -reach[1] || shares[2] < -reach[2] {
                             continue;
                         }
-                        let (part, face) = whole.get_or_insert_with(|| (Part::of(geom, groups, tri, &placed), None));
-                        // The nearest point of the triangle, more or less.
-                        let inside = shares.map(|share| share.max(0.0));
-                        let all = inside[0] + inside[1] + inside[2];
-                        let point = part.point([inside[0] / all, inside[1] / all]);
-                        let near = 4.0 * sheet.reach[at];
-                        if part.group == other.group && (0..3).all(|k| (sheet.position[k][at] - point[k]).abs() <= near) {
-                            let face = self.face_of(part, face, part.least) as u16;
-                            self.bends.push(Bend { sheet: layer as u16, texel: at as u16, face });
+                        let Some([tx, ty]) = self.shown_at([x, y]) else { continue };
+                        let at = ty * SIDE + tx;
+                        for layer in 0..self.sheets.len() {
+                            let sheet = &*self.sheets[layer];
+                            if !sheet.covers(tx, ty) {
+                                break;
+                            }
+                            let other = self.faces[usize::from(sheet.face[at])];
+                            if (0..3).map(|k| own[k] * other.normal[k]).sum::<f32>() >= BEND {
+                                continue;
+                            }
+                            let (part, face) = whole.get_or_insert_with(|| (Part::of(geom, groups, tri, &placed), None));
+                            // The nearest point of the triangle, more or less.
+                            let inside = shares.map(|share| share.max(0.0));
+                            let all = inside[0] + inside[1] + inside[2];
+                            let point = part.point([inside[0] / all, inside[1] / all]);
+                            let near = 4.0 * sheet.reach[at];
+                            if part.group == other.group && (0..3).all(|k| (sheet.position[k][at] - point[k]).abs() <= near) {
+                                let face = self.face_of(part, face, part.least) as u16;
+                                self.bends.push(Bend { sheet: layer as u16, texel: at as u16, face });
+                            }
                         }
                     }
                 }
@@ -736,12 +796,103 @@ impl Work {
 
 type Lanes = [f32; LANES];
 
+/// Precomputed stamp state hoisted out of the per-texel brush loop.
+#[derive(Clone, Copy)]
+struct StampSampler<'a> {
+    data: &'a [f32],
+    w: usize,
+    max_x: usize,
+    max_y: usize,
+    max_xf: f32,
+    max_yf: f32,
+    scale: [f32; 2],
+    offset: [f32; 2],
+    mid_level: f32,
+    tiled: bool,
+    full_backing: bool,
+}
+
+impl<'a> StampSampler<'a> {
+    fn new(stamp: &'a BrushTextureStamp) -> Option<Self> {
+        if stamp.width == 0 || stamp.height == 0 || stamp.data.is_empty() {
+            return None;
+        }
+        let w = stamp.width as usize;
+        let h = stamp.height as usize;
+        let max_x = w - 1;
+        let max_y = h - 1;
+        Some(Self {
+            data: &stamp.data,
+            w,
+            max_x,
+            max_y,
+            max_xf: max_x as f32,
+            max_yf: max_y as f32,
+            scale: stamp.scale,
+            offset: stamp.offset,
+            mid_level: stamp.mid_level,
+            tiled: matches!(stamp.mapping, TextureMappingMode::Tiled),
+            full_backing: stamp.data.len() >= w.saturating_mul(h),
+        })
+    }
+
+    #[inline(always)]
+    fn sample(&self, u: f32, v: f32) -> f32 {
+        if !u.is_finite() || !v.is_finite() {
+            return 1.0;
+        }
+        let (su, sv) = if self.tiled {
+            let ru = u * self.scale[0] + self.offset[0];
+            let rv = v * self.scale[1] + self.offset[1];
+            (ru - ru.floor(), rv - rv.floor())
+        } else {
+            let tu = (u - 0.5) * self.scale[0] + 0.5 + self.offset[0];
+            let tv = (v - 0.5) * self.scale[1] + 0.5 + self.offset[1];
+            if !(0.0..=1.0).contains(&tu) || !(0.0..=1.0).contains(&tv) {
+                return 0.0;
+            }
+            (tu, tv)
+        };
+        let fx = su * self.max_xf;
+        let fy = sv * self.max_yf;
+        let x0 = (fx.floor() as usize).min(self.max_x);
+        let y0 = (fy.floor() as usize).min(self.max_y);
+        let x1 = (x0 + 1).min(self.max_x);
+        let y1 = (y0 + 1).min(self.max_y);
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let row0 = y0 * self.w;
+        let row1 = y1 * self.w;
+        let (c00, c10, c01, c11) = if self.full_backing {
+            // SAFETY: x0, x1 <= max_x < w, y0, y1 <= max_y < h, and data.len() >= w * h.
+            unsafe {
+                (
+                    *self.data.get_unchecked(row0 + x0),
+                    *self.data.get_unchecked(row0 + x1),
+                    *self.data.get_unchecked(row1 + x0),
+                    *self.data.get_unchecked(row1 + x1),
+                )
+            }
+        } else {
+            (
+                self.data.get(row0 + x0).copied().unwrap_or(0.0),
+                self.data.get(row0 + x1).copied().unwrap_or(0.0),
+                self.data.get(row1 + x0).copied().unwrap_or(0.0),
+                self.data.get(row1 + x1).copied().unwrap_or(0.0),
+            )
+        };
+        let c0 = c00 + (c10 - c00) * tx;
+        let c1 = c01 + (c11 - c01) * tx;
+        (c0 + (c1 - c0) * ty) - self.mid_level
+    }
+}
+
 /// How large the brush is on the texels of a row, and where its soft edge begins.
 struct Edge {
     radius_sq: Lanes,
     inverse: Lanes,
-    hard: Lanes,
-    soft: Lanes,
+    inv_soft: Lanes,
+    hard_soft: Lanes,
 }
 
 impl Dabs<'_> {
@@ -776,7 +927,7 @@ impl Dabs<'_> {
 
     /// Works out the weights within a block and returns the texels of each of its rows that are painted.
     #[inline(always)]
-    fn block(
+    fn block<const NEEDS_DIST: bool>(
         &self,
         patch: &Patch,
         sheet: &Sheet,
@@ -784,6 +935,7 @@ impl Dabs<'_> {
         at: usize,
         around: &[Bounds],
         rot_axes: &[([f32; 3], [f32; 3])],
+        stamp_sampler: Option<StampSampler<'_>>,
         falloff: impl Fn(f32) -> f32,
         work: &mut Work,
     ) -> [u8; LANES] {
@@ -795,9 +947,10 @@ impl Dabs<'_> {
         let row_masks: [u8; LANES] = std::array::from_fn(|row| (sheet.rows[top + row] >> left) as u8);
         let lanes = |plane: &[f32; TEXELS], row: usize| -> Lanes { std::array::from_fn(|k| plane[start + row * SIDE + k]) };
         let mut remaining = [[1.0f32; LANES]; LANES];
+        let mut sat_mask = [0u8; LANES];
         let mut copies = [[0u8; LANES]; LANES];
         let mut edges: Option<[Edge; LANES]> = None;
-        for (copy, centers) in self.copies.iter().enumerate() {
+        'copies: for (copy, centers) in self.copies.iter().enumerate() {
             if !around[copy].meets(&sheet.blocks[at], widest) {
                 continue;
             }
@@ -815,11 +968,10 @@ impl Dabs<'_> {
                             return Edge {
                                 radius_sq: [0.0; LANES],
                                 inverse: [0.0; LANES],
-                                hard: [0.0; LANES],
-                                soft: [0.0; LANES],
+                                inv_soft: [0.0; LANES],
+                                hard_soft: [0.0; LANES],
                             };
                         }
-                        let reach = lanes(&sheet.reach, row);
                         let (radius_sq, inverse) = if uniform {
                             ([uniform_r2; LANES], [uniform_inv; LANES])
                         } else {
@@ -828,9 +980,19 @@ impl Dabs<'_> {
                             });
                             (radius.map(|r| r * r), radius.map(|r| 1.0 / r))
                         };
-                        // Keep the soft edge at least a texel wide.
-                        let hard: Lanes = std::array::from_fn(|l| self.hardness.min((1.0 - reach[l] * 1.25 * inverse[l]).clamp(0.0, 0.995)));
-                        Edge { radius_sq, inverse, hard, soft: hard.map(|hard| 1.0 / (1.0 - hard)) }
+                        let (inv_soft, hard_soft) = if NEEDS_DIST {
+                            let reach = lanes(&sheet.reach, row);
+                            // Keep the soft edge at least a texel wide.
+                            let hard: Lanes = std::array::from_fn(|l| self.hardness.min((1.0 - reach[l] * 1.25 * inverse[l]).clamp(0.0, 0.995)));
+                            let soft: Lanes = hard.map(|h| 1.0 / (1.0 - h));
+                            (
+                                std::array::from_fn(|l| inverse[l] * soft[l]),
+                                std::array::from_fn(|l| hard[l] * soft[l]),
+                            )
+                        } else {
+                            ([0.0; LANES], [0.0; LANES])
+                        };
+                        Edge { radius_sq, inverse, inv_soft, hard_soft }
                     })
                 });
                 let facing = facing.get_or_insert_with(|| {
@@ -868,34 +1030,63 @@ impl Dabs<'_> {
                     }
                     facing
                 });
+                let multi_copy = self.copies.len() > 1;
                 for (row, edge) in edges.iter().enumerate() {
-                    let rmask = row_masks[row];
-                    if rmask == 0 {
+                    let active = row_masks[row] & !sat_mask[row];
+                    if active == 0 {
                         continue;
                     }
                     let offset: [Lanes; 3] = std::array::from_fn(|k| lanes(&sheet.position[k], row).map(|p| p - center[k]));
-                    let mut weight: Lanes = std::array::from_fn(|l| {
-                        let distance_sq = offset[0][l] * offset[0][l] + offset[1][l] * offset[1][l] + offset[2][l] * offset[2][l];
-                        let distance = ((distance_sq.sqrt() * edge.inverse[l] - edge.hard[l]) * edge.soft[l]).clamp(0.0, 1.0);
-                        let weight = falloff(distance) * facing[row][l];
-                        if distance_sq < edge.radius_sq[l] { weight } else { 0.0 }
+                    let dist_sq: Lanes = std::array::from_fn(|l| {
+                        offset[0][l] * offset[0][l] + offset[1][l] * offset[1][l] + offset[2][l] * offset[2][l]
                     });
-                    if let Some(stamp) = self.stamp {
+                    let mut hit_mask = 0u8;
+                    for l in 0..LANES {
+                        hit_mask |= u8::from(dist_sq[l] < edge.radius_sq[l]) << l;
+                    }
+                    hit_mask &= active;
+                    if hit_mask == 0 {
+                        continue;
+                    }
+                    let mut weight: Lanes = if NEEDS_DIST {
+                        std::array::from_fn(|l| {
+                            let distance = (dist_sq[l].sqrt() * edge.inv_soft[l] - edge.hard_soft[l]).clamp(0.0, 1.0);
+                            let weight = falloff(distance) * facing[row][l];
+                            if dist_sq[l] < edge.radius_sq[l] { weight } else { 0.0 }
+                        })
+                    } else {
+                        std::array::from_fn(|l| if dist_sq[l] < edge.radius_sq[l] { facing[row][l] } else { 0.0 })
+                    };
+                    if let Some(stamp) = stamp_sampler {
                         let (rx, ry) = rot_axes[copy];
-                        for (l, weight) in weight.iter_mut().enumerate() {
-                            if (rmask & (1u8 << l)) != 0 && *weight > 1e-6 {
+                        let mut bits = hit_mask;
+                        while bits != 0 {
+                            let l = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if weight[l] > 1e-6 {
                                 let s = 0.5 * edge.inverse[l];
                                 let u = (offset[0][l] * rx[0] + offset[1][l] * rx[1] + offset[2][l] * rx[2]) * s + 0.5;
                                 let v = (offset[0][l] * ry[0] + offset[1][l] * ry[1] + offset[2][l] * ry[2]) * s + 0.5;
-                                *weight *= stamp.sample(u, v).clamp(0.0, 1.0);
+                                weight[l] *= stamp.sample(u, v).clamp(0.0, 1.0);
                             }
                         }
                     }
-                    for l in 0..LANES {
-                        let adds = weight[l] > 1e-6 && remaining[row][l] > 1e-4;
-                        copies[row][l] = if adds { copy as u8 } else { copies[row][l] };
-                        remaining[row][l] *= 1.0 - (weight[l] * self.flow).clamp(0.0, 1.0);
+                    if multi_copy {
+                        for l in 0..LANES {
+                            let adds = weight[l] > 1e-6 && remaining[row][l] > 1e-4;
+                            copies[row][l] = if adds { copy as u8 } else { copies[row][l] };
+                            remaining[row][l] *= 1.0 - (weight[l] * self.flow).clamp(0.0, 1.0);
+                            sat_mask[row] |= u8::from(remaining[row][l] == 0.0) << l;
+                        }
+                    } else {
+                        for l in 0..LANES {
+                            remaining[row][l] *= 1.0 - (weight[l] * self.flow).clamp(0.0, 1.0);
+                            sat_mask[row] |= u8::from(remaining[row][l] == 0.0) << l;
+                        }
                     }
+                }
+                if sat_mask == row_masks {
+                    break 'copies;
                 }
             }
         }
@@ -920,12 +1111,13 @@ impl Dabs<'_> {
     }
 
     /// Texels of each row that the step paints. Their weights go to `work`.
-    fn cover(
+    fn cover<const NEEDS_DIST: bool>(
         &self,
         patch: &Patch,
         sheet: usize,
         around: &[Bounds],
         rot_axes: &[([f32; 3], [f32; 3])],
+        stamp_sampler: Option<StampSampler<'_>>,
         falloff: impl Fn(f32) -> f32 + Copy,
         work: &mut Work,
     ) -> [u64; SIDE] {
@@ -939,7 +1131,11 @@ impl Dabs<'_> {
                 let (top, left) = (at / BLOCKS * LANES, at % BLOCKS * LANES);
                 bends = &bends[bends.partition_point(|bend| bend.block() < (index, at))..];
                 let own = &bends[..bends.partition_point(|bend| bend.block() == (index, at))];
-                for (row, painted) in self.block(patch, sheet, own, at, around, rot_axes, falloff, work).into_iter().enumerate() {
+                for (row, painted) in self
+                    .block::<NEEDS_DIST>(patch, sheet, own, at, around, rot_axes, stamp_sampler, falloff, work)
+                    .into_iter()
+                    .enumerate()
+                {
                     rows[top + row] |= u64::from(painted) << left & sheet.rows[top + row];
                 }
             }
@@ -953,16 +1149,29 @@ impl Dabs<'_> {
         sheet: usize,
         around: &[Bounds],
         rot_axes: &[([f32; 3], [f32; 3])],
+        stamp_sampler: Option<StampSampler<'_>>,
         work: &mut Work,
     ) -> [u64; SIDE] {
         // One loop for each curve, so that none decides on it texel by texel. They get 0 at the center and 1 at the edge.
         match self.falloff {
-            FalloffCurve::Smooth => self.cover(patch, sheet, around, rot_axes, |d| (1.0 - d) * (1.0 - d) * (3.0 - 2.0 * (1.0 - d)), work),
-            FalloffCurve::Sphere => self.cover(patch, sheet, around, rot_axes, |d| (1.0 - d * d).max(0.0).sqrt(), work),
-            FalloffCurve::Root => self.cover(patch, sheet, around, rot_axes, |d| (1.0 - d).sqrt(), work),
-            FalloffCurve::Sharp => self.cover(patch, sheet, around, rot_axes, |d| (1.0 - d) * (1.0 - d), work),
-            FalloffCurve::Linear => self.cover(patch, sheet, around, rot_axes, |d| 1.0 - d, work),
-            FalloffCurve::Constant => self.cover(patch, sheet, around, rot_axes, |_| 1.0, work),
+            FalloffCurve::Smooth => {
+                self.cover::<true>(patch, sheet, around, rot_axes, stamp_sampler, |d| (1.0 - d) * (1.0 - d) * (3.0 - 2.0 * (1.0 - d)), work)
+            }
+            FalloffCurve::Sphere => {
+                self.cover::<true>(patch, sheet, around, rot_axes, stamp_sampler, |d| (1.0 - d * d).max(0.0).sqrt(), work)
+            }
+            FalloffCurve::Root => {
+                self.cover::<true>(patch, sheet, around, rot_axes, stamp_sampler, |d| (1.0 - d).sqrt(), work)
+            }
+            FalloffCurve::Sharp => {
+                self.cover::<true>(patch, sheet, around, rot_axes, stamp_sampler, |d| (1.0 - d) * (1.0 - d), work)
+            }
+            FalloffCurve::Linear => {
+                self.cover::<true>(patch, sheet, around, rot_axes, stamp_sampler, |d| 1.0 - d, work)
+            }
+            FalloffCurve::Constant => {
+                self.cover::<false>(patch, sheet, around, rot_axes, stamp_sampler, |_| 1.0, work)
+            }
         }
     }
 }
@@ -1006,23 +1215,46 @@ impl TileTris {
                 let mut whole = Bounds::EMPTY;
                 points.into_iter().for_each(|p| whole.add(p));
                 let [x0, y0, x1, y1] = placed.texels;
+                let large = !placed.degenerate && (x1 - x0).max(y1 - y0) >= DIRTY_TILE_SIZE as i32;
+                let [a, b, c] = points;
+                let ac = [a[0] - c[0], a[1] - c[1], a[2] - c[2]];
+                let bc = [b[0] - c[0], b[1] - c[1], b[2] - c[2]];
+                let slack: [f32; 3] = std::array::from_fn(|k| {
+                    1e-3 * (whole.max[k] - whole.min[k]) + 1e-6 * whole.max[k].abs().max(whole.min[k].abs())
+                });
                 for ty in y0 >> DIRTY_TILE_SHIFT..=y1 >> DIRTY_TILE_SHIFT {
                     for tx in x0 >> DIRTY_TILE_SHIFT..=x1 >> DIRTY_TILE_SHIFT {
                         let mut bounds = whole;
-                        if !placed.degenerate && (x1 - x0).max(y1 - y0) >= DIRTY_TILE_SIZE as i32 {
+                        if large {
                             // The part of a large triangle's plane that lies in the tile.
-                            let mut within = Bounds::EMPTY;
                             let (left, top) = (tx << DIRTY_TILE_SHIFT, ty << DIRTY_TILE_SHIFT);
-                            for (x, y) in [(left - 1, top - 1), (left + 64, top - 1), (left - 1, top + 64), (left + 64, top + 64)] {
-                                let [l0, l1] = placed.weights(x, y);
-                                let [a, b, c] = points;
-                                within.add(std::array::from_fn(|k| c[k] + (a[k] - c[k]) * l0 + (b[k] - c[k]) * l1));
+                            let w4 = [
+                                placed.weights(left - 1, top - 1),
+                                placed.weights(left + 64, top - 1),
+                                placed.weights(left - 1, top + 64),
+                                placed.weights(left + 64, top + 64),
+                            ];
+                            let max_l0 = w4[0][0].max(w4[1][0]).max(w4[2][0]).max(w4[3][0]);
+                            let max_l1 = w4[0][1].max(w4[1][1]).max(w4[2][1]).max(w4[3][1]);
+                            let min_l01 = (w4[0][0] + w4[0][1])
+                                .min(w4[1][0] + w4[1][1])
+                                .min(w4[2][0] + w4[2][1])
+                                .min(w4[3][0] + w4[3][1]);
+                            if max_l0 < -1e-3 || max_l1 < -1e-3 || min_l01 > 1.0 + 1e-3 {
+                                continue;
+                            }
+                            let mut within = Bounds::EMPTY;
+                            for [l0, l1] in w4 {
+                                within.add([
+                                    c[0] + ac[0] * l0 + bc[0] * l1,
+                                    c[1] + ac[1] * l0 + bc[1] * l1,
+                                    c[2] + ac[2] * l0 + bc[2] * l1,
+                                ]);
                             }
                             for k in 0..3 {
                                 // Also room for rounding, where the triangle is flat along this axis.
-                                let slack = 1e-3 * (whole.max[k] - whole.min[k]) + 1e-6 * whole.max[k].abs().max(whole.min[k].abs());
-                                bounds.min[k] = whole.min[k].max(within.min[k] - slack);
-                                bounds.max[k] = whole.max[k].min(within.max[k] + slack);
+                                bounds.min[k] = whole.min[k].max(within.min[k] - slack[k]);
+                                bounds.max[k] = whole.max[k].min(within.max[k] + slack[k]);
                             }
                             if (0..3).any(|k| bounds.min[k] > bounds.max[k]) {
                                 continue;
@@ -1156,7 +1388,8 @@ impl SurfaceMap {
             missing += usize::from(self.patches[tile].is_none());
         }
         self.make_room(missing * size_of::<Sheet>());
-        let rot_axes: Vec<([f32; 3], [f32; 3])> = if dabs.stamp.is_some() {
+        let stamp_sampler = dabs.stamp.and_then(StampSampler::new);
+        let rot_axes: Vec<([f32; 3], [f32; 3])> = if stamp_sampler.is_some() {
             let (sin, cos) = dabs.angle.sin_cos();
             dabs.frames
                 .iter()
@@ -1196,7 +1429,7 @@ impl SurfaceMap {
             dabs.look_at(patch, work);
             let mut done = [0u64; SIDE];
             for (at, sheet) in patch.sheets.iter().enumerate() {
-                let mut rows = dabs.cover_with_falloff(patch, at, &around, &rot_axes, work);
+                let mut rows = dabs.cover_with_falloff(patch, at, &around, &rot_axes, stamp_sampler, work);
                 rows.iter_mut().zip(&mut done).for_each(|(row, done)| {
                     *row &= !*done;
                     *done |= *row;
@@ -1422,5 +1655,25 @@ mod tests {
             assert!(bytes <= tight.budget);
         }
         assert!(roomy.held > tight.held);
+    }
+
+    #[test]
+    fn stamp_sampler_matches_brush_texture_stamp_bit_exact() {
+        let data: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() * 0.5 + 0.5).collect();
+        for mapping in [TextureMappingMode::AreaPlane, TextureMappingMode::Tiled] {
+            let mut stamp = BrushTextureStamp::new(8, 8, data.clone());
+            stamp.mapping = mapping;
+            stamp.scale = [1.35, 0.8];
+            stamp.offset = [-0.15, 0.25];
+            stamp.mid_level = 0.2;
+            let fast = StampSampler::new(&stamp).expect("non-empty stamp");
+            for &u in &[-0.25f32, 0.0, 0.13, 0.5, 0.87, 1.0, 1.4, f32::NAN, f32::INFINITY] {
+                for &v in &[-0.1f32, 0.0, 0.29, 0.5, 0.91, 1.0, 1.2, f32::NEG_INFINITY] {
+                    assert_eq!(fast.sample(u, v).to_bits(), stamp.sample(u, v).to_bits(), "mismatch at ({u}, {v})");
+                }
+            }
+        }
+        let empty = BrushTextureStamp::new(0, 0, Vec::new());
+        assert!(StampSampler::new(&empty).is_none());
     }
 }

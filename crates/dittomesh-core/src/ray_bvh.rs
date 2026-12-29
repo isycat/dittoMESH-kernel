@@ -347,12 +347,17 @@ impl RayBvh {
             return true;
         }
 
-        let mut stack = [0u32; 128];
+        let mut stack = [0u32; 256];
+        let mut overflow: Vec<u32> = Vec::new();
         let mut sp = 1usize;
         stack[0] = self.root;
-        while sp > 0 {
-            sp -= 1;
-            let n_idx = stack[sp] as usize;
+        while sp > 0 || !overflow.is_empty() {
+            let n_idx = if let Some(v) = overflow.pop() {
+                v as usize
+            } else {
+                sp -= 1;
+                stack[sp] as usize
+            };
             let Some(node) = self.nodes.get(n_idx) else { continue; };
             let (cx, cy, cz) = (center[0] - node.origin_x, center[1] - node.origin_y, center[2] - node.origin_z);
             let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
@@ -386,6 +391,8 @@ impl RayBvh {
                 } else if sp < stack.len() {
                     stack[sp] = ch;
                     sp += 1;
+                } else {
+                    overflow.push(ch);
                 }
             }
         }
@@ -576,26 +583,29 @@ impl RayBvh {
                 let hy = dir[2] * e2x - dir[0] * e2z;
                 let hz = dir[0] * e2y - dir[1] * e2x;
                 let det = e1x * hx + e1y * hy + e1z * hz;
-                if det.abs() < 1e-15 {
+                let det_abs = det.abs();
+                if det_abs < 1e-15 {
                     continue;
                 }
-                let inv_det = 1.0 / det;
                 let sx = origin[0] - ax;
                 let sy = origin[1] - ay;
                 let sz = origin[2] - az;
-                let u = (sx * hx + sy * hy + sz * hz) * inv_det;
-                if !(0.0..=1.0).contains(&u) {
+                let u_raw = sx * hx + sy * hy + sz * hz;
+                let u_num = if det < 0.0 { -u_raw } else { u_raw };
+                if u_num < 0.0 || u_num > det_abs {
                     continue;
                 }
                 let qx = sy * e1z - sz * e1y;
                 let qy = sz * e1x - sx * e1z;
                 let qz = sx * e1y - sy * e1x;
-                let v = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv_det;
-                if v < 0.0 || u + v > 1.0 {
+                let v_raw = dir[0] * qx + dir[1] * qy + dir[2] * qz;
+                let v_num = if det < 0.0 { -v_raw } else { v_raw };
+                if v_num < 0.0 || u_num + v_num > det_abs {
                     continue;
                 }
-                let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
-                if t > 0.0 {
+                let t_raw = e2x * qx + e2y * qy + e2z * qz;
+                let t_num = if det < 0.0 { -t_raw } else { t_raw };
+                if t_num > 0.0 {
                     *hits += 1;
                 }
             }
@@ -705,9 +715,9 @@ impl RayBvh {
                 }
                 *tested += 1;
                 let a = [pkt.ax[lane], pkt.ay[lane], pkt.az[lane]];
-                let b = [a[0] + pkt.e1x[lane], a[1] + pkt.e1y[lane], a[2] + pkt.e1z[lane]];
-                let c = [a[0] + pkt.e2x[lane], a[1] + pkt.e2y[lane], a[2] + pkt.e2z[lane]];
-                let (d2, bary) = crate::data_transfer::closest_point_on_triangle(p, a, b, c);
+                let e1 = [pkt.e1x[lane], pkt.e1y[lane], pkt.e1z[lane]];
+                let e2 = [pkt.e2x[lane], pkt.e2y[lane], pkt.e2z[lane]];
+                let (d2, bary) = crate::data_transfer::closest_point_on_triangle_edges(p, a, e1, e2);
                 if d2 < *best_d2 {
                     *best_d2 = d2;
                     *best_tri = tid as usize;

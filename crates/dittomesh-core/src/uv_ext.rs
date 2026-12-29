@@ -265,7 +265,9 @@ pub(crate) fn ensure_island_topological_disk(
         }
 
         let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
-        let mut bnd_out: DetHashMap<usize, Vec<usize>> = DetHashMap::default();
+        let mut bnd_head = vec![usize::MAX; n_corners];
+        let mut bnd_tail = vec![usize::MAX; n_corners];
+        let mut bnd_next: Vec<usize> = Vec::new();
         for (lt, &gt) in island_tris.iter().enumerate() {
             let tb = gt as usize * 3;
             let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -278,7 +280,14 @@ pub(crate) fn ensure_island_topological_disk(
                     let rb = uf_find(&mut uf, lt * 3 + (e + 1) % 3);
                     let idx = bnd_he.len();
                     bnd_he.push((ra, rb, va, vb));
-                    bnd_out.entry(ra).or_default().push(idx);
+                    bnd_next.push(usize::MAX);
+                    let tail = bnd_tail[ra];
+                    if tail == usize::MAX {
+                        bnd_head[ra] = idx;
+                    } else {
+                        bnd_next[tail] = idx;
+                    }
+                    bnd_tail[ra] = idx;
                 }
             }
         }
@@ -302,9 +311,19 @@ pub(crate) fn ensure_island_topological_disk(
                 vert_loop.entry(va).or_insert(lid);
                 vert_loop.entry(vb).or_insert(lid);
                 guard += 1;
-                match bnd_out.get(&rb).and_then(|outs| outs.iter().copied().find(|&ni| !he_vis[ni])) {
-                    Some(ni) => cur = ni,
-                    None => break,
+                let mut ni = bnd_head[rb];
+                let mut next = usize::MAX;
+                while ni != usize::MAX {
+                    if !he_vis[ni] {
+                        next = ni;
+                        break;
+                    }
+                    ni = bnd_next[ni];
+                }
+                if next != usize::MAX {
+                    cur = next;
+                } else {
+                    break;
                 }
             }
         }
@@ -883,9 +902,11 @@ fn solve_slim_island_with_options(
                 let e = row_ptr[vi + 1] as usize;
                 let cols = &col_idx[s..e];
                 for j in 0..3 {
-                    let vj = rt.lv[j];
-                    let off = cols.binary_search(&vj).unwrap_or(0);
-                    rt.csr_idx[i][j] = (s + off) as u32;
+                    rt.csr_idx[i][j] = if i == j {
+                        diag_pos[vi]
+                    } else {
+                        (s + cols.binary_search(&rt.lv[j]).unwrap_or(0)) as u32
+                    };
                 }
             }
         }
@@ -978,6 +999,7 @@ fn solve_slim_island_with_options(
                 }
                 // Normalize interior rows so diagonal is 1.0 and off-diagonals are positive convex weights `a_ij`.
                 let mut rhs = vec![[0.0f64; 2]; nl];
+                let (mut b2_u, mut b2_v) = (0.0f64, 0.0f64);
                 for i in 0..nl {
                     if is_outer[i] {
                         continue;
@@ -1011,15 +1033,20 @@ fn solve_slim_island_with_options(
                             }
                         }
                         rhs[i] = [bu, bv];
+                        b2_u += bu * bu;
+                        b2_v += bv * bv;
                     }
                 }
 
                 // Solve `(I - W_int) x = rhs` for both `u` and `v` simultaneously via SSOR-Preconditioned BiCGSTAB.
                 // Halves CSR bandwidth vs two separate axis passes and parallelizes SpMV + Additive-Schwarz SSOR on large pelts.
                 let use_par_mvc = nl >= 12_000;
+                const MVC_CHUNK: usize = 2048;
+                let n_mvc_chunks = if use_par_mvc { nl.div_ceil(MVC_CHUNK) } else { 0 };
+                let mut mvc_sums4 = vec![[0.0f64; 4]; n_mvc_chunks];
                 let mut x = vec![[0.0f64; 2]; nl];
-                let mut r = rhs.clone();
-                let r_hat = r.clone();
+                let r_hat = rhs.clone();
+                let mut r = rhs;
                 let mut p = vec![[0.0f64; 2]; nl];
                 let mut v = vec![[0.0f64; 2]; nl];
                 let mut s_vec = vec![[0.0f64; 2]; nl];
@@ -1027,13 +1054,6 @@ fn solve_slim_island_with_options(
                 let mut y = vec![[0.0f64; 2]; nl];
                 let mut z = vec![[0.0f64; 2]; nl];
 
-                let (mut b2_u, mut b2_v) = (0.0f64, 0.0f64);
-                for i in 0..nl {
-                    if !is_outer[i] {
-                        b2_u += rhs[i][0] * rhs[i][0];
-                        b2_v += rhs[i][1] * rhs[i][1];
-                    }
-                }
                 let tol2 = [(b2_u * 1e-10).max(1e-20), (b2_v * 1e-10).max(1e-20)];
                 let max_it = if nl > 60_000 { 300 } else { 80 };
 
@@ -1133,44 +1153,68 @@ fn solve_slim_island_with_options(
                         out[i] = [su, sv];
                     }
                 };
-                let apply_a_mvc = |inp: &[[f64; 2]], out: &mut [[f64; 2]]| {
+                // Fused `out = (I - W_int) * inp` + dot products `(out . aux, out . out)`.
+                let apply_a_mvc_dots = |inp: &[[f64; 2]], aux: &[[f64; 2]], out: &mut [[f64; 2]], sums4: &mut [[f64; 4]]| -> ([f64; 2], [f64; 2]) {
                     if use_par_mvc {
                         let rp_p = row_ptr.as_ptr() as usize;
                         let ci_p = col_idx.as_ptr() as usize;
                         let io_p = is_outer.as_ptr() as usize;
                         let mw_p = mvc_w.as_ptr() as usize;
                         let in_p = inp.as_ptr() as usize;
+                        let ax_p = aux.as_ptr() as usize;
                         let out_p = out.as_mut_ptr() as usize;
-                        crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                        let s4_p = sums4.as_mut_ptr() as usize;
+                        crate::pool::parallel_for(n_mvc_chunks, 1, |cb, ce| unsafe {
                             let rp = rp_p as *const u32;
                             let ci = ci_p as *const u32;
                             let io = io_p as *const bool;
                             let mw = mw_p as *const f64;
                             let ip = in_p as *const [f64; 2];
+                            let axp = ax_p as *const [f64; 2];
                             let op = out_p as *mut [f64; 2];
-                            for i in beg..end {
-                                if *io.add(i) {
-                                    *op.add(i) = [0.0, 0.0];
-                                    continue;
-                                }
-                                let s = *rp.add(i) as usize;
-                                let e = *rp.add(i + 1) as usize;
-                                let cur = *ip.add(i);
-                                let (mut au, mut av) = (cur[0], cur[1]);
-                                for idx in s..e {
-                                    let nb = *ci.add(idx) as usize;
-                                    if nb != i && !*io.add(nb) {
-                                        let w = *mw.add(idx);
-                                        let iv = *ip.add(nb);
-                                        au -= w * iv[0];
-                                        av -= w * iv[1];
+                            let s4 = s4_p as *mut [f64; 4];
+                            for ch in cb..ce {
+                                let beg = ch * MVC_CHUNK;
+                                let end = (beg + MVC_CHUNK).min(nl);
+                                let (mut d0, mut d1, mut n0, mut n1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                                for i in beg..end {
+                                    if *io.add(i) {
+                                        *op.add(i) = [0.0, 0.0];
+                                        continue;
                                     }
+                                    let s = *rp.add(i) as usize;
+                                    let e = *rp.add(i + 1) as usize;
+                                    let cur = *ip.add(i);
+                                    let (mut au, mut av) = (cur[0], cur[1]);
+                                    for idx in s..e {
+                                        let nb = *ci.add(idx) as usize;
+                                        if nb != i && !*io.add(nb) {
+                                            let w = *mw.add(idx);
+                                            let iv = *ip.add(nb);
+                                            au -= w * iv[0];
+                                            av -= w * iv[1];
+                                        }
+                                    }
+                                    *op.add(i) = [au, av];
+                                    let ax = *axp.add(i);
+                                    d0 += ax[0] * au;
+                                    d1 += ax[1] * av;
+                                    n0 += au * au;
+                                    n1 += av * av;
                                 }
-                                *op.add(i) = [au, av];
+                                *s4.add(ch) = [d0, d1, n0, n1];
                             }
                         });
-                        return;
+                        let (mut d0, mut d1, mut n0, mut n1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                        for &[a, b, c, d] in sums4.iter() {
+                            d0 += a;
+                            d1 += b;
+                            n0 += c;
+                            n1 += d;
+                        }
+                        return ([d0, d1], [n0, n1]);
                     }
+                    let (mut d0, mut d1, mut n0, mut n1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                     for i in 0..nl {
                         if is_outer[i] {
                             out[i] = [0.0, 0.0];
@@ -1188,21 +1232,20 @@ fn solve_slim_island_with_options(
                             }
                         }
                         out[i] = [au, av];
+                        d0 += aux[i][0] * au;
+                        d1 += aux[i][1] * av;
+                        n0 += au * au;
+                        n1 += av * av;
                     }
+                    ([d0, d1], [n0, n1])
                 };
 
                 let mut rho = [1.0f64; 2];
+                let mut rho_new = [b2_u, b2_v];
                 let mut alpha = [1.0f64; 2];
                 let mut omega = [1.0f64; 2];
                 let mut done = [false; 2];
                 for _ in 0..max_it {
-                    let mut rho_new = [0.0f64; 2];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            rho_new[0] += r_hat[i][0] * r[i][0];
-                            rho_new[1] += r_hat[i][1] * r[i][1];
-                        }
-                    }
                     for k in 0..2 {
                         if !done[k] && rho_new[k].abs() < 1e-30 {
                             done[k] = true;
@@ -1226,14 +1269,7 @@ fn solve_slim_island_with_options(
                         }
                     }
                     apply_ssor_mvc(&p, &mut y);
-                    apply_a_mvc(&y, &mut v);
-                    let mut rv = [0.0f64; 2];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            rv[0] += r_hat[i][0] * v[i][0];
-                            rv[1] += r_hat[i][1] * v[i][1];
-                        }
-                    }
+                    let (rv, _) = apply_a_mvc_dots(&y, &r_hat, &mut v, &mut mvc_sums4);
                     for k in 0..2 {
                         if !done[k] {
                             if rv[k].abs() < 1e-30 {
@@ -1276,17 +1312,7 @@ fn solve_slim_island_with_options(
                         break;
                     }
                     apply_ssor_mvc(&s_vec, &mut z);
-                    apply_a_mvc(&z, &mut t_vec);
-                    let mut ts = [0.0f64; 2];
-                    let mut tt = [0.0f64; 2];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            ts[0] += t_vec[i][0] * s_vec[i][0];
-                            tt[0] += t_vec[i][0] * t_vec[i][0];
-                            ts[1] += t_vec[i][1] * s_vec[i][1];
-                            tt[1] += t_vec[i][1] * t_vec[i][1];
-                        }
-                    }
+                    let (ts, tt) = apply_a_mvc_dots(&z, &s_vec, &mut t_vec, &mut mvc_sums4);
                     for k in 0..2 {
                         if !done[k] {
                             if tt[k] < 1e-30 {
@@ -1300,6 +1326,7 @@ fn solve_slim_island_with_options(
                         break;
                     }
                     let mut r2 = [0.0f64; 2];
+                    let mut next_rho = [0.0f64; 2];
                     for i in 0..nl {
                         if !is_outer[i] {
                             if !done[0] {
@@ -1307,12 +1334,14 @@ fn solve_slim_island_with_options(
                                 let ri = s_vec[i][0] - omega[0] * t_vec[i][0];
                                 r[i][0] = ri;
                                 r2[0] += ri * ri;
+                                next_rho[0] += r_hat[i][0] * ri;
                             }
                             if !done[1] {
                                 x[i][1] += alpha[1] * y[i][1] + omega[1] * z[i][1];
                                 let ri = s_vec[i][1] - omega[1] * t_vec[i][1];
                                 r[i][1] = ri;
                                 r2[1] += ri * ri;
+                                next_rho[1] += r_hat[i][1] * ri;
                             }
                         }
                     }
@@ -1322,6 +1351,7 @@ fn solve_slim_island_with_options(
                                 done[k] = true;
                             } else {
                                 rho[k] = rho_new[k];
+                                rho_new[k] = next_rho[k];
                             }
                         }
                     }
@@ -1365,6 +1395,7 @@ fn solve_slim_island_with_options(
             let mut rhs = vec![[0.0f64; 2]; nl];
             let mut deg_f = vec![0.0f64; nl];
             let mut inv_deg = vec![0.0f64; nl];
+            let (mut b2_x, mut b2_y) = (0.0f64, 0.0f64);
             for i in 0..nl {
                 if is_outer[i] { continue; }
                 let s = row_ptr[i] as usize;
@@ -1382,12 +1413,16 @@ fn solve_slim_island_with_options(
                     }
                 }
                 rhs[i] = [bx, by];
+                b2_x += bx * bx;
+                b2_y += by * by;
             }
 
             let use_par_tutte = nl >= 12_000;
-            let apply_ssor_tutte = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+            let ssor_chunk = (nl / 8).clamp(2048, 8192);
+            let n_ssor_chunks = if use_par_tutte { nl.div_ceil(ssor_chunk) } else { 0 };
+            let mut ssor_sums = vec![[0.0f64; 2]; n_ssor_chunks];
+            let apply_ssor_tutte_rz = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]], sums: &mut [[f64; 2]]| -> (f64, f64) {
                 if use_par_tutte {
-                    let chunk = (nl / 8).clamp(2048, 8192);
                     let rp_p = row_ptr.as_ptr() as usize;
                     let dp_p = diag_pos.as_ptr() as usize;
                     let ci_p = col_idx.as_ptr() as usize;
@@ -1396,7 +1431,8 @@ fn solve_slim_island_with_options(
                     let id_p = inv_deg.as_ptr() as usize;
                     let ri_p = r_in.as_ptr() as usize;
                     let zo_p = z_out.as_mut_ptr() as usize;
-                    crate::pool::parallel_for(nl, chunk, |beg, end| unsafe {
+                    let ss_p = sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_ssor_chunks, 1, |cb, ce| unsafe {
                         let rp = rp_p as *const u32;
                         let dp = dp_p as *const u32;
                         let ci = ci_p as *const u32;
@@ -1405,47 +1441,63 @@ fn solve_slim_island_with_options(
                         let id = id_p as *const f64;
                         let ri = ri_p as *const [f64; 2];
                         let zo = zo_p as *mut [f64; 2];
-                        for i in beg..end {
-                            if *io.add(i) || *df.add(i) < 1.0 {
-                                *zo.add(i) = [0.0, 0.0];
-                                continue;
-                            }
-                            let s = *rp.add(i) as usize;
-                            let dpos = *dp.add(i) as usize;
-                            let (mut sx, mut sy) = ((*ri.add(i))[0], (*ri.add(i))[1]);
-                            for idx in s..dpos {
-                                let nb = *ci.add(idx) as usize;
-                                if nb >= beg && !*io.add(nb) {
-                                    let v = *zo.add(nb);
-                                    sx += v[0];
-                                    sy += v[1];
+                        let ss = ss_p as *mut [f64; 2];
+                        for ch in cb..ce {
+                            let beg = ch * ssor_chunk;
+                            let end = (beg + ssor_chunk).min(nl);
+                            for i in beg..end {
+                                if *io.add(i) || *df.add(i) < 1.0 {
+                                    *zo.add(i) = [0.0, 0.0];
+                                    continue;
                                 }
-                            }
-                            let inv = *id.add(i);
-                            *zo.add(i) = [sx * inv, sy * inv];
-                        }
-                        for i in (beg..end).rev() {
-                            if *io.add(i) || *df.add(i) < 1.0 {
-                                continue;
-                            }
-                            let dpos = *dp.add(i) as usize;
-                            let e = *rp.add(i + 1) as usize;
-                            let yi = *zo.add(i);
-                            let d = *df.add(i);
-                            let (mut sx, mut sy) = (d * yi[0], d * yi[1]);
-                            for idx in (dpos + 1)..e {
-                                let nb = *ci.add(idx) as usize;
-                                if nb < end && !*io.add(nb) {
-                                    let v = *zo.add(nb);
-                                    sx += v[0];
-                                    sy += v[1];
+                                let s = *rp.add(i) as usize;
+                                let dpos = *dp.add(i) as usize;
+                                let (mut sx, mut sy) = ((*ri.add(i))[0], (*ri.add(i))[1]);
+                                for idx in s..dpos {
+                                    let nb = *ci.add(idx) as usize;
+                                    if nb >= beg && !*io.add(nb) {
+                                        let v = *zo.add(nb);
+                                        sx += v[0];
+                                        sy += v[1];
+                                    }
                                 }
+                                let inv = *id.add(i);
+                                *zo.add(i) = [sx * inv, sy * inv];
                             }
-                            let inv = *id.add(i);
-                            *zo.add(i) = [sx * inv, sy * inv];
+                            let (mut lx, mut ly) = (0.0f64, 0.0f64);
+                            for i in (beg..end).rev() {
+                                if *io.add(i) || *df.add(i) < 1.0 {
+                                    continue;
+                                }
+                                let dpos = *dp.add(i) as usize;
+                                let e = *rp.add(i + 1) as usize;
+                                let yi = *zo.add(i);
+                                let d = *df.add(i);
+                                let (mut sx, mut sy) = (d * yi[0], d * yi[1]);
+                                for idx in (dpos + 1)..e {
+                                    let nb = *ci.add(idx) as usize;
+                                    if nb < end && !*io.add(nb) {
+                                        let v = *zo.add(nb);
+                                        sx += v[0];
+                                        sy += v[1];
+                                    }
+                                }
+                                let inv = *id.add(i);
+                                let out = [sx * inv, sy * inv];
+                                *zo.add(i) = out;
+                                let r0 = *ri.add(i);
+                                lx += r0[0] * out[0];
+                                ly += r0[1] * out[1];
+                            }
+                            *ss.add(ch) = [lx, ly];
                         }
                     });
-                    return;
+                    let (mut rx, mut ry) = (0.0f64, 0.0f64);
+                    for &[lx, ly] in sums.iter() {
+                        rx += lx;
+                        ry += ly;
+                    }
+                    return (rx, ry);
                 }
                 // Forward Gauss-Seidel sweep: (D + L) y = r
                 for i in 0..nl {
@@ -1463,7 +1515,8 @@ fn solve_slim_island_with_options(
                     let inv = inv_deg[i];
                     z_out[i] = [sx * inv, sy * inv];
                 }
-                // Backward Gauss-Seidel sweep: (D + L^T) z = D y
+                // Backward Gauss-Seidel sweep: (D + L^T) z = D y, fused with r . z.
+                let (mut rx, mut ry) = (0.0f64, 0.0f64);
                 for i in (0..nl).rev() {
                     if is_outer[i] || deg_f[i] < 1.0 { continue; }
                     let dpos = diag_pos[i] as usize;
@@ -1477,27 +1530,25 @@ fn solve_slim_island_with_options(
                         }
                     }
                     let inv = inv_deg[i];
-                    z_out[i] = [sx * inv, sy * inv];
+                    let out = [sx * inv, sy * inv];
+                    z_out[i] = out;
+                    rx += r_in[i][0] * out[0];
+                    ry += r_in[i][1] * out[1];
                 }
+                (rx, ry)
             };
 
-            let mut r = rhs.clone();
+            let mut r = rhs;
             let mut z = vec![[0.0f64; 2]; nl];
-            apply_ssor_tutte(&r, &mut z);
+            let (mut rz_x, mut rz_y) = apply_ssor_tutte_rz(&r, &mut z, &mut ssor_sums);
             let mut p = z.clone();
             let mut ap = vec![[0.0f64; 2]; nl];
-            let (mut rz_x, mut rz_y) = (0.0f64, 0.0f64);
-            let (mut b2_x, mut b2_y) = (0.0f64, 0.0f64);
-            for i in 0..nl {
-                if is_outer[i] { continue; }
-                rz_x += r[i][0] * z[i][0];
-                rz_y += r[i][1] * z[i][1];
-                b2_x += rhs[i][0] * rhs[i][0];
-                b2_y += rhs[i][1] * rhs[i][1];
-            }
             let tol_x = (b2_x * 1e-10).max(1e-20);
             let tol_y = (b2_y * 1e-10).max(1e-20);
             let max_cg = (nl / 4).clamp(60, 220).max((nl as f64).sqrt() as usize * 2);
+            const TUTTE_CHUNK: usize = 2048;
+            let n_tutte_chunks = if use_par_tutte { nl.div_ceil(TUTTE_CHUNK) } else { 0 };
+            let mut tutte_sums = vec![[0.0f64; 2]; n_tutte_chunks];
             for _ in 0..max_cg {
                 let (mut pap_x, mut pap_y) = (0.0f64, 0.0f64);
                 if use_par_tutte {
@@ -1507,39 +1558,47 @@ fn solve_slim_island_with_options(
                     let df_p = deg_f.as_ptr() as usize;
                     let pp_p = p.as_ptr() as usize;
                     let ap_p = ap.as_mut_ptr() as usize;
-                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let ts_p = tutte_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_tutte_chunks, 1, |cb, ce| unsafe {
                         let rp = rp_p as *const u32;
                         let ci = ci_p as *const u32;
                         let io = io_p as *const bool;
                         let df = df_p as *const f64;
                         let pp = pp_p as *const [f64; 2];
                         let app = ap_p as *mut [f64; 2];
-                        for i in beg..end {
-                            if *io.add(i) {
-                                *app.add(i) = [0.0, 0.0];
-                                continue;
-                            }
-                            let s = *rp.add(i) as usize;
-                            let e = *rp.add(i + 1) as usize;
-                            let deg = *df.add(i);
-                            let pi = *pp.add(i);
-                            let (mut ax, mut ay) = (deg * pi[0], deg * pi[1]);
-                            for idx in s..e {
-                                let nb = *ci.add(idx) as usize;
-                                if nb != i && !*io.add(nb) {
-                                    let pv = *pp.add(nb);
-                                    ax -= pv[0];
-                                    ay -= pv[1];
+                        let ts = ts_p as *mut [f64; 2];
+                        for ch in cb..ce {
+                            let beg = ch * TUTTE_CHUNK;
+                            let end = (beg + TUTTE_CHUNK).min(nl);
+                            let (mut lx, mut ly) = (0.0f64, 0.0f64);
+                            for i in beg..end {
+                                if *io.add(i) {
+                                    *app.add(i) = [0.0, 0.0];
+                                    continue;
                                 }
+                                let s = *rp.add(i) as usize;
+                                let e = *rp.add(i + 1) as usize;
+                                let deg = *df.add(i);
+                                let pi = *pp.add(i);
+                                let (mut ax, mut ay) = (deg * pi[0], deg * pi[1]);
+                                for idx in s..e {
+                                    let nb = *ci.add(idx) as usize;
+                                    if nb != i && !*io.add(nb) {
+                                        let pv = *pp.add(nb);
+                                        ax -= pv[0];
+                                        ay -= pv[1];
+                                    }
+                                }
+                                *app.add(i) = [ax, ay];
+                                lx += pi[0] * ax;
+                                ly += pi[1] * ay;
                             }
-                            *app.add(i) = [ax, ay];
+                            *ts.add(ch) = [lx, ly];
                         }
                     });
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            pap_x += p[i][0] * ap[i][0];
-                            pap_y += p[i][1] * ap[i][1];
-                        }
+                    for &[lx, ly] in &tutte_sums {
+                        pap_x += lx;
+                        pap_y += ly;
                     }
                 } else {
                     for i in 0..nl {
@@ -1563,31 +1622,83 @@ fn solve_slim_island_with_options(
                 let alpha_x = if pap_x > 1e-24 { rz_x / pap_x } else { 0.0 };
                 let alpha_y = if pap_y > 1e-24 { rz_y / pap_y } else { 0.0 };
                 let (mut r2_x, mut r2_y) = (0.0f64, 0.0f64);
-                for i in 0..nl {
-                    if is_outer[i] { continue; }
-                    uv[i][0] += alpha_x * p[i][0];
-                    uv[i][1] += alpha_y * p[i][1];
-                    r[i][0] -= alpha_x * ap[i][0];
-                    r[i][1] -= alpha_y * ap[i][1];
-                    r2_x += r[i][0] * r[i][0];
-                    r2_y += r[i][1] * r[i][1];
+                if use_par_tutte {
+                    let io_p = is_outer.as_ptr() as usize;
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_ptr() as usize;
+                    let uv_p = uv.as_mut_ptr() as usize;
+                    let r_p = r.as_mut_ptr() as usize;
+                    let ts_p = tutte_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_tutte_chunks, 1, |cb, ce| unsafe {
+                        let io = io_p as *const bool;
+                        let pp = pp_p as *const [f64; 2];
+                        let app = ap_p as *const [f64; 2];
+                        let uvo = uv_p as *mut [f64; 2];
+                        let ro = r_p as *mut [f64; 2];
+                        let ts = ts_p as *mut [f64; 2];
+                        for ch in cb..ce {
+                            let beg = ch * TUTTE_CHUNK;
+                            let end = (beg + TUTTE_CHUNK).min(nl);
+                            let (mut lx, mut ly) = (0.0f64, 0.0f64);
+                            for i in beg..end {
+                                if *io.add(i) { continue; }
+                                let pi = *pp.add(i);
+                                let api = *app.add(i);
+                                let uvi = &mut *uvo.add(i);
+                                uvi[0] += alpha_x * pi[0];
+                                uvi[1] += alpha_y * pi[1];
+                                let ri = &mut *ro.add(i);
+                                ri[0] -= alpha_x * api[0];
+                                ri[1] -= alpha_y * api[1];
+                                lx += ri[0] * ri[0];
+                                ly += ri[1] * ri[1];
+                            }
+                            *ts.add(ch) = [lx, ly];
+                        }
+                    });
+                    for &[lx, ly] in &tutte_sums {
+                        r2_x += lx;
+                        r2_y += ly;
+                    }
+                } else {
+                    for i in 0..nl {
+                        if is_outer[i] { continue; }
+                        uv[i][0] += alpha_x * p[i][0];
+                        uv[i][1] += alpha_y * p[i][1];
+                        r[i][0] -= alpha_x * ap[i][0];
+                        r[i][1] -= alpha_y * ap[i][1];
+                        r2_x += r[i][0] * r[i][0];
+                        r2_y += r[i][1] * r[i][1];
+                    }
                 }
                 if r2_x <= tol_x && r2_y <= tol_y {
                     break;
                 }
-                apply_ssor_tutte(&r, &mut z);
-                let (mut new_rz_x, mut new_rz_y) = (0.0f64, 0.0f64);
-                for i in 0..nl {
-                    if is_outer[i] { continue; }
-                    new_rz_x += r[i][0] * z[i][0];
-                    new_rz_y += r[i][1] * z[i][1];
-                }
+                let (new_rz_x, new_rz_y) = apply_ssor_tutte_rz(&r, &mut z, &mut ssor_sums);
                 let beta_x = if rz_x > 1e-24 { new_rz_x / rz_x } else { 0.0 };
                 let beta_y = if rz_y > 1e-24 { new_rz_y / rz_y } else { 0.0 };
-                for i in 0..nl {
-                    if is_outer[i] { continue; }
-                    p[i][0] = z[i][0] + beta_x * p[i][0];
-                    p[i][1] = z[i][1] + beta_y * p[i][1];
+                if use_par_tutte {
+                    let io_p = is_outer.as_ptr() as usize;
+                    let z_p = z.as_ptr() as usize;
+                    let p_p = p.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, TUTTE_CHUNK, |beg, end| unsafe {
+                        let io = io_p as *const bool;
+                        let zp = z_p as *const [f64; 2];
+                        let po = p_p as *mut [f64; 2];
+                        for i in beg..end {
+                            if *io.add(i) { continue; }
+                            let zi = *zp.add(i);
+                            let pi = &mut *po.add(i);
+                            pi[0] = zi[0] + beta_x * pi[0];
+                            pi[1] = zi[1] + beta_y * pi[1];
+                        }
+                    });
+                } else {
+                    for i in 0..nl {
+                        if is_outer[i] { continue; }
+                        p[i][0] = z[i][0] + beta_x * p[i][0];
+                        p[i][1] = z[i][1] + beta_y * p[i][1];
+                    }
                 }
                 rz_x = new_rz_x;
                 rz_y = new_rz_y;
@@ -1829,6 +1940,10 @@ fn solve_slim_island_with_options(
         let mut p = vec![[0.0f64; 2]; nl];
         let mut ap = vec![[0.0f64; 2]; nl];
         let mut trial = vec![[0.0f64; 2]; nl];
+        let use_par_pcg = nl >= 12_000;
+        const PCG_CHUNK: usize = 2048;
+        let n_pcg_chunks = if use_par_pcg { nl.div_ceil(PCG_CHUNK) } else { 0 };
+        let mut pcg_sums = vec![0.0f64; n_pcg_chunks];
         let mut slim_tri_m: Vec<([f64; 4], [f64; 3])> = if use_par_tris {
             vec![([0.0; 4], [0.0; 3]); n_ref]
         } else {
@@ -1997,8 +2112,7 @@ fn solve_slim_island_with_options(
 
             // Warm-started `f64` 2x2 Block-SSOR Preconditioned CG: `A * x = rhs` starting from `x = uv`!
             // For large islands (`nl >= 12_000`), uses strictly-SPD Parallel Additive-Schwarz Chunked Block-SSOR + Parallel SpMV!
-            let use_par_pcg = nl >= 12_000;
-            let apply_block_ssor = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+            let apply_block_ssor_rz = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]], sums: &mut [f64]| -> f64 {
                 if use_par_pcg {
                     let rp_p = row_ptr.as_ptr() as usize;
                     let dp_p = diag_pos.as_ptr() as usize;
@@ -2007,7 +2121,8 @@ fn solve_slim_island_with_options(
                     let id_p = inv_d.as_ptr() as usize;
                     let ri_p = r_in.as_ptr() as usize;
                     let zo_p = z_out.as_mut_ptr() as usize;
-                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let cs_p = sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_pcg_chunks, 1, |cb, ce| unsafe {
                         let rp = rp_p as *const u32;
                         let dp = dp_p as *const u32;
                         let ci = ci_p as *const u32;
@@ -2015,44 +2130,54 @@ fn solve_slim_island_with_options(
                         let idp = id_p as *const [f64; 3];
                         let ri = ri_p as *const [f64; 2];
                         let zo = zo_p as *mut [f64; 2];
-                        for i in beg..end {
-                            let s = *rp.add(i) as usize;
-                            let dpos = *dp.add(i) as usize;
-                            let r0 = *ri.add(i);
-                            let (mut sx, mut sy) = (r0[0], r0[1]);
-                            for idx in s..dpos {
-                                let nb = *ci.add(idx) as usize;
-                                if nb >= beg {
-                                    let b = *ab.add(idx);
-                                    let v = *zo.add(nb);
-                                    sx -= b[0] * v[0] + b[1] * v[1];
-                                    sy -= b[1] * v[0] + b[2] * v[1];
+                        let cs = cs_p as *mut f64;
+                        for ch in cb..ce {
+                            let beg = ch * PCG_CHUNK;
+                            let end = (beg + PCG_CHUNK).min(nl);
+                            for i in beg..end {
+                                let s = *rp.add(i) as usize;
+                                let dpos = *dp.add(i) as usize;
+                                let r0 = *ri.add(i);
+                                let (mut sx, mut sy) = (r0[0], r0[1]);
+                                for idx in s..dpos {
+                                    let nb = *ci.add(idx) as usize;
+                                    if nb >= beg {
+                                        let b = *ab.add(idx);
+                                        let v = *zo.add(nb);
+                                        sx -= b[0] * v[0] + b[1] * v[1];
+                                        sy -= b[1] * v[0] + b[2] * v[1];
+                                    }
                                 }
+                                let id = *idp.add(i);
+                                *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
                             }
-                            let id = *idp.add(i);
-                            *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
-                        }
-                        for i in (beg..end).rev() {
-                            let dpos = *dp.add(i) as usize;
-                            let e = *rp.add(i + 1) as usize;
-                            let db = *ab.add(dpos);
-                            let yi = *zo.add(i);
-                            let mut sx = db[0] * yi[0] + db[1] * yi[1];
-                            let mut sy = db[1] * yi[0] + db[2] * yi[1];
-                            for idx in (dpos + 1)..e {
-                                let nb = *ci.add(idx) as usize;
-                                if nb < end {
-                                    let b = *ab.add(idx);
-                                    let v = *zo.add(nb);
-                                    sx -= b[0] * v[0] + b[1] * v[1];
-                                    sy -= b[1] * v[0] + b[2] * v[1];
+                            let mut lrz = 0.0f64;
+                            for i in (beg..end).rev() {
+                                let dpos = *dp.add(i) as usize;
+                                let e = *rp.add(i + 1) as usize;
+                                let db = *ab.add(dpos);
+                                let yi = *zo.add(i);
+                                let mut sx = db[0] * yi[0] + db[1] * yi[1];
+                                let mut sy = db[1] * yi[0] + db[2] * yi[1];
+                                for idx in (dpos + 1)..e {
+                                    let nb = *ci.add(idx) as usize;
+                                    if nb < end {
+                                        let b = *ab.add(idx);
+                                        let v = *zo.add(nb);
+                                        sx -= b[0] * v[0] + b[1] * v[1];
+                                        sy -= b[1] * v[0] + b[2] * v[1];
+                                    }
                                 }
+                                let id = *idp.add(i);
+                                let out = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                                *zo.add(i) = out;
+                                let r0 = *ri.add(i);
+                                lrz += r0[0] * out[0] + r0[1] * out[1];
                             }
-                            let id = *idp.add(i);
-                            *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                            *cs.add(ch) = lrz;
                         }
                     });
-                    return;
+                    return sums.iter().sum();
                 }
                 // Forward sweep: (D + L) y = r
                 for i in 0..nl {
@@ -2068,7 +2193,8 @@ fn solve_slim_island_with_options(
                     let id = inv_d[i];
                     z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
                 }
-                // Backward sweep: (D + L^T) z = D y
+                // Backward sweep: (D + L^T) z = D y, fused with r . z.
+                let mut rz_sum = 0.0f64;
                 for i in (0..nl).rev() {
                     let dpos = diag_pos[i] as usize;
                     let e = row_ptr[i + 1] as usize;
@@ -2083,44 +2209,54 @@ fn solve_slim_island_with_options(
                         sy -= b[1] * v[0] + b[2] * v[1];
                     }
                     let id = inv_d[i];
-                    z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                    let out = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                    z_out[i] = out;
+                    rz_sum += r_in[i][0] * out[0] + r_in[i][1] * out[1];
                 }
+                rz_sum
             };
 
             x.copy_from_slice(&uv);
-            let mut b_norm2 = 0.0f64;
-            if use_par_pcg {
+            let b_norm2: f64 = if use_par_pcg {
                 let rp_p = row_ptr.as_ptr() as usize;
                 let ci_p = col_idx.as_ptr() as usize;
                 let ab_p = a_blocks.as_ptr() as usize;
                 let xp_p = x.as_ptr() as usize;
                 let rhs_p = rhs.as_ptr() as usize;
                 let r_p = r.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                let cs_p = pcg_sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_pcg_chunks, 1, |cb, ce| unsafe {
                     let rp = rp_p as *const u32;
                     let ci = ci_p as *const u32;
                     let ab = ab_p as *const [f64; 3];
                     let xp = xp_p as *const [f64; 2];
                     let rh = rhs_p as *const [f64; 2];
                     let ro = r_p as *mut [f64; 2];
-                    for i in beg..end {
-                        let s = *rp.add(i) as usize;
-                        let e = *rp.add(i + 1) as usize;
-                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                        for idx in s..e {
-                            let b = *ab.add(idx);
-                            let v = *xp.add(*ci.add(idx) as usize);
-                            ax += b[0] * v[0] + b[1] * v[1];
-                            ay += b[1] * v[0] + b[2] * v[1];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * PCG_CHUNK;
+                        let end = (beg + PCG_CHUNK).min(nl);
+                        let mut lb2 = 0.0f64;
+                        for i in beg..end {
+                            let s = *rp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                            for idx in s..e {
+                                let b = *ab.add(idx);
+                                let v = *xp.add(*ci.add(idx) as usize);
+                                ax += b[0] * v[0] + b[1] * v[1];
+                                ay += b[1] * v[0] + b[2] * v[1];
+                            }
+                            let bi = *rh.add(i);
+                            *ro.add(i) = [bi[0] - ax, bi[1] - ay];
+                            lb2 += bi[0] * bi[0] + bi[1] * bi[1];
                         }
-                        let bi = *rh.add(i);
-                        *ro.add(i) = [bi[0] - ax, bi[1] - ay];
+                        *cs.add(ch) = lb2;
                     }
                 });
-                for i in 0..nl {
-                    b_norm2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
-                }
+                pcg_sums.iter().sum()
             } else {
+                let mut sum = 0.0f64;
                 for i in 0..nl {
                     let s = row_ptr[i] as usize;
                     let e = row_ptr[i + 1] as usize;
@@ -2132,47 +2268,52 @@ fn solve_slim_island_with_options(
                         ay += b[1] * v[0] + b[2] * v[1];
                     }
                     r[i] = [rhs[i][0] - ax, rhs[i][1] - ay];
-                    b_norm2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
+                    sum += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
                 }
-            }
-            apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
+                sum
+            };
+            let mut rz = apply_block_ssor_rz(&a_blocks, &inv_diag, &r, &mut z, &mut pcg_sums);
             p.copy_from_slice(&z);
-            let mut rz = 0.0f64;
-            for i in 0..nl {
-                rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
-            }
             let r_tol2 = (b_norm2 * 1e-6).max(1e-20);
             for _ in 0..max_pcg {
-                let mut pap = 0.0f64;
-                if use_par_pcg {
+                let pap: f64 = if use_par_pcg {
                     let rp_p = row_ptr.as_ptr() as usize;
                     let ci_p = col_idx.as_ptr() as usize;
                     let ab_p = a_blocks.as_ptr() as usize;
                     let pp_p = p.as_ptr() as usize;
                     let ap_p = ap.as_mut_ptr() as usize;
-                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let cs_p = pcg_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_pcg_chunks, 1, |cb, ce| unsafe {
                         let rp = rp_p as *const u32;
                         let ci = ci_p as *const u32;
                         let ab = ab_p as *const [f64; 3];
                         let pp = pp_p as *const [f64; 2];
                         let apo = ap_p as *mut [f64; 2];
-                        for i in beg..end {
-                            let s = *rp.add(i) as usize;
-                            let e = *rp.add(i + 1) as usize;
-                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                            for idx in s..e {
-                                let b = *ab.add(idx);
-                                let v = *pp.add(*ci.add(idx) as usize);
-                                ax += b[0] * v[0] + b[1] * v[1];
-                                ay += b[1] * v[0] + b[2] * v[1];
+                        let cs = cs_p as *mut f64;
+                        for ch in cb..ce {
+                            let beg = ch * PCG_CHUNK;
+                            let end = (beg + PCG_CHUNK).min(nl);
+                            let mut lpap = 0.0f64;
+                            for i in beg..end {
+                                let s = *rp.add(i) as usize;
+                                let e = *rp.add(i + 1) as usize;
+                                let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                                for idx in s..e {
+                                    let b = *ab.add(idx);
+                                    let v = *pp.add(*ci.add(idx) as usize);
+                                    ax += b[0] * v[0] + b[1] * v[1];
+                                    ay += b[1] * v[0] + b[2] * v[1];
+                                }
+                                *apo.add(i) = [ax, ay];
+                                let pi = *pp.add(i);
+                                lpap += pi[0] * ax + pi[1] * ay;
                             }
-                            *apo.add(i) = [ax, ay];
+                            *cs.add(ch) = lpap;
                         }
                     });
-                    for i in 0..nl {
-                        pap += p[i][0] * ap[i][0] + p[i][1] * ap[i][1];
-                    }
+                    pcg_sums.iter().sum()
                 } else {
+                    let mut sum = 0.0f64;
                     for i in 0..nl {
                         let s = row_ptr[i] as usize;
                         let e = row_ptr[i + 1] as usize;
@@ -2184,30 +2325,77 @@ fn solve_slim_island_with_options(
                             ay += b[1] * v[0] + b[2] * v[1];
                         }
                         ap[i] = [ax, ay];
-                        pap += p[i][0] * ax + p[i][1] * ay;
+                        sum += p[i][0] * ax + p[i][1] * ay;
                     }
-                }
+                    sum
+                };
                 if pap <= 1e-28 { break; }
                 let alpha = rz / pap;
-                let mut r2 = 0.0f64;
-                for i in 0..nl {
-                    x[i][0] += alpha * p[i][0];
-                    x[i][1] += alpha * p[i][1];
-                    let rx = r[i][0] - alpha * ap[i][0];
-                    let ry = r[i][1] - alpha * ap[i][1];
-                    r[i] = [rx, ry];
-                    r2 += rx * rx + ry * ry;
-                }
+                let r2: f64 = if use_par_pcg {
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_ptr() as usize;
+                    let x_p = x.as_mut_ptr() as usize;
+                    let r_p = r.as_mut_ptr() as usize;
+                    let cs_p = pcg_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_pcg_chunks, 1, |cb, ce| unsafe {
+                        let pp = pp_p as *const [f64; 2];
+                        let apo = ap_p as *const [f64; 2];
+                        let xo = x_p as *mut [f64; 2];
+                        let ro = r_p as *mut [f64; 2];
+                        let cs = cs_p as *mut f64;
+                        for ch in cb..ce {
+                            let beg = ch * PCG_CHUNK;
+                            let end = (beg + PCG_CHUNK).min(nl);
+                            let mut lr2 = 0.0f64;
+                            for i in beg..end {
+                                let pi = *pp.add(i);
+                                let api = *apo.add(i);
+                                let xi = &mut *xo.add(i);
+                                xi[0] += alpha * pi[0];
+                                xi[1] += alpha * pi[1];
+                                let ri = &mut *ro.add(i);
+                                let rx = ri[0] - alpha * api[0];
+                                let ry = ri[1] - alpha * api[1];
+                                *ri = [rx, ry];
+                                lr2 += rx * rx + ry * ry;
+                            }
+                            *cs.add(ch) = lr2;
+                        }
+                    });
+                    pcg_sums.iter().sum()
+                } else {
+                    let mut sum = 0.0f64;
+                    for i in 0..nl {
+                        x[i][0] += alpha * p[i][0];
+                        x[i][1] += alpha * p[i][1];
+                        let rx = r[i][0] - alpha * ap[i][0];
+                        let ry = r[i][1] - alpha * ap[i][1];
+                        r[i] = [rx, ry];
+                        sum += rx * rx + ry * ry;
+                    }
+                    sum
+                };
                 if r2 <= r_tol2 { break; }
-                apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
-                let mut new_rz = 0.0f64;
-                for i in 0..nl {
-                    new_rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
-                }
+                let new_rz = apply_block_ssor_rz(&a_blocks, &inv_diag, &r, &mut z, &mut pcg_sums);
                 let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
-                for i in 0..nl {
-                    p[i][0] = z[i][0] + beta * p[i][0];
-                    p[i][1] = z[i][1] + beta * p[i][1];
+                if use_par_pcg {
+                    let z_p = z.as_ptr() as usize;
+                    let p_p = p.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, PCG_CHUNK, |beg, end| unsafe {
+                        let zp = z_p as *const [f64; 2];
+                        let po = p_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let zi = *zp.add(i);
+                            let pi = &mut *po.add(i);
+                            pi[0] = zi[0] + beta * pi[0];
+                            pi[1] = zi[1] + beta * pi[1];
+                        }
+                    });
+                } else {
+                    for i in 0..nl {
+                        p[i][0] = z[i][0] + beta * p[i][0];
+                        p[i][1] = z[i][1] + beta * p[i][1];
+                    }
                 }
                 rz = new_rz;
             }
@@ -2302,9 +2490,25 @@ fn solve_slim_island_with_options(
             let mut step = if max_step < 1.0 { 0.8 * max_step } else { 1.0 };
             let mut accepted = false;
             for _ in 0..10 {
-                for i in 0..nl {
-                    trial[i][0] = uv[i][0] + step * (x[i][0] - uv[i][0]);
-                    trial[i][1] = uv[i][1] + step * (x[i][1] - uv[i][1]);
+                if use_par_pcg {
+                    let uv_p = uv.as_ptr() as usize;
+                    let x_p = x.as_ptr() as usize;
+                    let tr_p = trial.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, PCG_CHUNK, |beg, end| unsafe {
+                        let uvp = uv_p as *const [f64; 2];
+                        let xp = x_p as *const [f64; 2];
+                        let tro = tr_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let u = *uvp.add(i);
+                            let xi = *xp.add(i);
+                            *tro.add(i) = [u[0] + step * (xi[0] - u[0]), u[1] + step * (xi[1] - u[1])];
+                        }
+                    });
+                } else {
+                    for i in 0..nl {
+                        trial[i][0] = uv[i][0] + step * (x[i][0] - uv[i][0]);
+                        trial[i][1] = uv[i][1] + step * (x[i][1] - uv[i][1]);
+                    }
                 }
                 let (e_new, all_pos) = compute_energy(&trial, has_bijective_init);
                 if e_new.is_finite() && e_new <= cur_energy {
@@ -2312,8 +2516,8 @@ fn solve_slim_island_with_options(
                     let rel_drop = (cur_energy - e_new) / cur_energy.max(1e-12);
                     cur_energy = e_new;
                     if all_pos && !has_bijective_init {
+                        // All determinants are strictly > 1e-14, so `e_new` already equals the bijective energy.
                         has_bijective_init = true;
-                        cur_energy = compute_energy(&uv, true).0;
                     }
                     accepted = true;
                     if step >= 1e-2 && rel_drop < 1e-5 {
@@ -2431,27 +2635,39 @@ pub fn uv_follow_active_quads(
         return 0;
     }
 
-    // Build face -> quad verts and edge -> adjacent quad faces.
-    let mut quad_verts: DetHashMap<u32, [u32; 4]> = DetHashMap::default();
-    let mut edge_faces: DetHashMap<(u32, u32), Vec<u32>> = DetHashMap::default();
+    // Build dense face -> quad verts and flat sorted edge -> adjacent quad faces (zero per-edge Vec or HashMap allocs).
+    let mut quad_verts = vec![[u32::MAX; 4]; fc];
+    let mut is_quad = vec![false; fc];
+    let mut edge_pairs: Vec<(u64, u32)> = Vec::with_capacity(fc * 4);
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
         if ring.len() == 4 {
             let q = [ring[0], ring[1], ring[2], ring[3]];
-            quad_verts.insert(f, q);
+            let fu = f as usize;
+            quad_verts[fu] = q;
+            is_quad[fu] = true;
             for s in 0..4 {
                 let a = q[s];
                 let b = q[(s + 1) & 3];
-                let key = if a < b { (a, b) } else { (b, a) };
-                edge_faces.entry(key).or_default().push(f);
+                let key = if a < b {
+                    ((a as u64) << 32) | (b as u64)
+                } else {
+                    ((b as u64) << 32) | (a as u64)
+                };
+                edge_pairs.push((key, f));
             }
         }
     }
+    edge_pairs.sort_unstable();
 
     let seams = marked_seams(topo, attrs);
-    let mut face_uvs: DetHashMap<u32, [[f32; 2]; 4]> = DetHashMap::default();
+    let mut face_uvs = vec![[[0.0f32; 2]; 4]; fc];
+    let mut has_uv = vec![false; fc];
+    let mut visited_faces: Vec<u32> = Vec::new();
     let mut q = VecDeque::new();
-    face_uvs.insert(active_face, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    face_uvs[active_face as usize] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    has_uv[active_face as usize] = true;
+    visited_faces.push(active_face);
     q.push_back(active_face);
 
     let edge_len = |a: u32, b: u32| -> f32 {
@@ -2464,21 +2680,24 @@ pub fn uv_follow_active_quads(
     };
 
     while let Some(f) = q.pop_front() {
-        let fv = quad_verts[&f];
-        let fuv = face_uvs[&f];
+        let fv = quad_verts[f as usize];
+        let fuv = face_uvs[f as usize];
         for s in 0..4 {
             let a = fv[s];
             let b = fv[(s + 1) & 3];
             let key = if a < b { (a, b) } else { (b, a) };
-            let Some(adj) = edge_faces.get(&key) else { continue; };
             if seams.contains(&key) {
                 continue;
             }
-            for &nf in adj {
-                if face_uvs.contains_key(&nf) {
+            let ekey = ((key.0 as u64) << 32) | (key.1 as u64);
+            let mut idx = edge_pairs.partition_point(|&(k, _)| k < ekey);
+            while idx < edge_pairs.len() && edge_pairs[idx].0 == ekey {
+                let nf = edge_pairs[idx].1;
+                idx += 1;
+                if has_uv[nf as usize] {
                     continue;
                 }
-                let nv = quad_verts[&nf];
+                let nv = quad_verts[nf as usize];
                 // Find which side of `nf` matches `(b, a)` (reversed shared edge).
                 let mut match_side = None;
                 for ns in 0..4 {
@@ -2510,7 +2729,9 @@ pub fn uv_follow_active_quads(
                     nuv[(ns + 2) & 3] = [uv_b[0] + perp[0] * step, uv_b[1] + perp[1] * step];
                     nuv[(ns + 3) & 3] = [uv_a[0] + perp[0] * step, uv_a[1] + perp[1] * step];
                 }
-                face_uvs.insert(nf, nuv);
+                face_uvs[nf as usize] = nuv;
+                has_uv[nf as usize] = true;
+                visited_faces.push(nf);
                 q.push_back(nf);
             }
         }
@@ -2518,8 +2739,8 @@ pub fn uv_follow_active_quads(
 
     // Normalize bounding box into `[0, 1]^2` and emit corner UVs.
     let (mut min_u, mut min_v, mut max_u, mut max_v) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for uvs in face_uvs.values() {
-        for uv in uvs {
+    for &f in &visited_faces {
+        for uv in &face_uvs[f as usize] {
             min_u = min_u.min(uv[0]);
             min_v = min_v.min(uv[1]);
             max_u = max_u.max(uv[0]);
@@ -2530,8 +2751,10 @@ pub fn uv_follow_active_quads(
 
     let mut corner_uvs = ensure_corner_uvs(geom, attrs);
     for t in 0..geom.tri_count() {
-        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-        if let (Some(&qv), Some(&quv)) = (quad_verts.get(&f), face_uvs.get(&f)) {
+        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+        if f < fc && is_quad[f] && has_uv[f] {
+            let qv = quad_verts[f];
+            let quv = face_uvs[f];
             let tb = t * 3;
             for k in 0..3 {
                 let v = geom.tri_indices[tb + k];
@@ -2545,7 +2768,7 @@ pub fn uv_follow_active_quads(
         }
     }
     store_corner_uvs(geom, attrs, dirty, corner_uvs);
-    face_uvs.len()
+    visited_faces.len()
 }
 
 /// Blender **Project from View**: projects vertices through a column-major 4x4 `view_proj` matrix
@@ -2557,21 +2780,37 @@ pub fn uv_project_from_view(
     view_proj: &[f32; 16],
     scale_to_bounds: bool,
 ) -> usize {
+    let vc = geom.vertex_count();
     let tc = geom.tri_count();
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    let (mut min_u, mut min_v, mut max_u, mut max_v) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    if tc == 0 || vc == 0 {
+        store_corner_uvs(geom, attrs, dirty, Vec::new());
+        return 0;
+    }
+    // Project each unique vertex once (O(V) instead of O(3*T)).
+    let mut vert_uvs: Vec<[f32; 2]> = Vec::with_capacity(vc);
+    let vuv_p = vert_uvs.as_mut_ptr() as usize;
+    crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+        let dst = vuv_p as *mut [f32; 2];
+        for v in beg..end {
+            let (x, y, z) = (geom.px[v], geom.py[v], geom.pz[v]);
+            let cx = view_proj[0] * x + view_proj[4] * y + view_proj[8] * z + view_proj[12];
+            let cy = view_proj[1] * x + view_proj[5] * y + view_proj[9] * z + view_proj[13];
+            let cw = (view_proj[3] * x + view_proj[7] * y + view_proj[11] * z + view_proj[15]).max(1e-6);
+            *dst.add(v) = [(cx / cw) * 0.5 + 0.5, (cy / cw) * 0.5 + 0.5];
+        }
+    });
+    // SAFETY: `parallel_for` initialized every vertex in `0..vc`.
+    unsafe { vert_uvs.set_len(vc) };
 
-    for c in 0..tc * 3 {
-        let v = geom.tri_indices[c] as usize;
-        let (x, y, z) = (geom.px[v], geom.py[v], geom.pz[v]);
-        let cx = view_proj[0] * x + view_proj[4] * y + view_proj[8] * z + view_proj[12];
-        let cy = view_proj[1] * x + view_proj[5] * y + view_proj[9] * z + view_proj[13];
-        let cw = (view_proj[3] * x + view_proj[7] * y + view_proj[11] * z + view_proj[15]).max(1e-6);
-        let u = (cx / cw) * 0.5 + 0.5;
-        let vv = (cy / cw) * 0.5 + 0.5;
-        corner_uvs[c] = [u, vv];
-        min_u = min_u.min(u); min_v = min_v.min(vv);
-        max_u = max_u.max(u); max_v = max_v.max(vv);
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
+    let (mut min_u, mut min_v, mut max_u, mut max_v) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &vi in &geom.tri_indices[..tc * 3] {
+        let uv = vert_uvs[vi as usize];
+        corner_uvs.push(uv);
+        min_u = min_u.min(uv[0]);
+        min_v = min_v.min(uv[1]);
+        max_u = max_u.max(uv[0]);
+        max_v = max_v.max(uv[1]);
     }
     if scale_to_bounds && max_u > min_u && max_v > min_v {
         let inv_u = 1.0 / (max_u - min_u);
@@ -3057,32 +3296,49 @@ pub fn uv_transform(
 
     let mut moved = 0usize;
     if proportional_radius > 1e-6 && !selected_corners.is_empty() {
-        let sel_set: DetHashSet<usize> = selected_corners.iter().map(|&c| c as usize).collect();
-        // 2D spatial hash grid of cell size `proportional_radius` for O(C + S) lookup (never O(C * S)!).
+        // Dense selection flag + intrusive 2D spatial hash grid (zero per-cell Vec allocations).
         let inv_r = 1.0 / proportional_radius;
         let r2 = proportional_radius * proportional_radius;
-        let mut grid: DetHashMap<(i32, i32), Vec<[f32; 2]>> = det_map_with_capacity(sel_set.len());
-        for &c in &sel_set {
-            if let Some(&sp) = uvs.get(c) {
-                let key = ((sp[0] * inv_r).floor() as i32, (sp[1] * inv_r).floor() as i32);
-                grid.entry(key).or_default().push(sp);
+        let mut is_selected = vec![false; uvs.len()];
+        let mut grid_head: DetHashMap<u64, u32> = det_map_with_capacity(selected_corners.len());
+        let mut grid_pts: Vec<[f32; 2]> = Vec::with_capacity(selected_corners.len());
+        let mut grid_next: Vec<u32> = Vec::with_capacity(selected_corners.len());
+        for &c in selected_corners {
+            let cu = c as usize;
+            if cu < uvs.len() && !is_selected[cu] {
+                is_selected[cu] = true;
+                let sp = uvs[cu];
+                let gx = (sp[0] * inv_r).floor() as i32;
+                let gy = (sp[1] * inv_r).floor() as i32;
+                let key = ((gx as u32 as u64) << 32) | (gy as u32 as u64);
+                let idx = grid_pts.len() as u32;
+                grid_pts.push(sp);
+                let prev = grid_head.insert(key, idx).unwrap_or(u32::MAX);
+                grid_next.push(prev);
             }
         }
         for (c, uv) in uvs.iter_mut().enumerate() {
-            let w = if sel_set.contains(&c) {
+            let w = if is_selected[c] {
                 1.0
             } else {
                 let gx = (uv[0] * inv_r).floor() as i32;
                 let gy = (uv[1] * inv_r).floor() as i32;
                 let mut min_d2 = r2;
                 for dy in -1..=1 {
+                    let cy = (gy + dy) as u32 as u64;
                     for dx in -1..=1 {
-                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy)) {
-                            for &sp in bucket {
-                                let d2 = (uv[0] - sp[0]).powi(2) + (uv[1] - sp[1]).powi(2);
+                        let key = (((gx + dx) as u32 as u64) << 32) | cy;
+                        if let Some(&head) = grid_head.get(&key) {
+                            let mut cur = head;
+                            while cur != u32::MAX {
+                                let sp = grid_pts[cur as usize];
+                                let ddx = uv[0] - sp[0];
+                                let ddy = uv[1] - sp[1];
+                                let d2 = ddx * ddx + ddy * ddy;
                                 if d2 < min_d2 {
                                     min_d2 = d2;
                                 }
+                                cur = grid_next[cur as usize];
                             }
                         }
                     }
@@ -3598,8 +3854,11 @@ pub fn uv_relax_corner_islands(
                 let e = row_ptr[vi + 1] as usize;
                 let cols = &col_idx[s..e];
                 for j in 0..3 {
-                    let off = cols.binary_search(&rt.lv[j]).unwrap_or(0);
-                    rt.csr_idx[i][j] = (s + off) as u32;
+                    rt.csr_idx[i][j] = if i == j {
+                        diag_pos[vi]
+                    } else {
+                        (s + cols.binary_search(&rt.lv[j]).unwrap_or(0)) as u32
+                    };
                 }
             }
         }
@@ -3710,7 +3969,10 @@ pub fn uv_relax_corner_islands(
         let mut cur_e = compute_energy(&uv, has_bijective);
 
         let use_par_relax = nl >= 12_000;
-        let apply_block_ssor = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+        const RELAX_CHUNK: usize = 2048;
+        let n_relax_chunks = if use_par_relax { nl.div_ceil(RELAX_CHUNK) } else { 0 };
+        let mut relax_sums = vec![0.0f64; n_relax_chunks];
+        let apply_block_ssor_rz = |a_blk: &[[f64; 3]], inv_d: &[[f64; 3]], r_in: &[[f64; 2]], z_out: &mut [[f64; 2]], sums: &mut [f64]| -> f64 {
             if use_par_relax {
                 let rp_p = row_ptr.as_ptr() as usize;
                 let dp_p = diag_pos.as_ptr() as usize;
@@ -3719,7 +3981,8 @@ pub fn uv_relax_corner_islands(
                 let id_p = inv_d.as_ptr() as usize;
                 let ri_p = r_in.as_ptr() as usize;
                 let zo_p = z_out.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                let cs_p = sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_relax_chunks, 1, |cb, ce| unsafe {
                     let rp = rp_p as *const u32;
                     let dp = dp_p as *const u32;
                     let ci = ci_p as *const u32;
@@ -3727,44 +3990,54 @@ pub fn uv_relax_corner_islands(
                     let idp = id_p as *const [f64; 3];
                     let ri = ri_p as *const [f64; 2];
                     let zo = zo_p as *mut [f64; 2];
-                    for i in beg..end {
-                        let s = *rp.add(i) as usize;
-                        let dpos = *dp.add(i) as usize;
-                        let r0 = *ri.add(i);
-                        let (mut sx, mut sy) = (r0[0], r0[1]);
-                        for idx in s..dpos {
-                            let nb = *ci.add(idx) as usize;
-                            if nb >= beg {
-                                let b = *ab.add(idx);
-                                let v = *zo.add(nb);
-                                sx -= b[0] * v[0] + b[1] * v[1];
-                                sy -= b[1] * v[0] + b[2] * v[1];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * RELAX_CHUNK;
+                        let end = (beg + RELAX_CHUNK).min(nl);
+                        for i in beg..end {
+                            let s = *rp.add(i) as usize;
+                            let dpos = *dp.add(i) as usize;
+                            let r0 = *ri.add(i);
+                            let (mut sx, mut sy) = (r0[0], r0[1]);
+                            for idx in s..dpos {
+                                let nb = *ci.add(idx) as usize;
+                                if nb >= beg {
+                                    let b = *ab.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= b[0] * v[0] + b[1] * v[1];
+                                    sy -= b[1] * v[0] + b[2] * v[1];
+                                }
                             }
+                            let id = *idp.add(i);
+                            *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
                         }
-                        let id = *idp.add(i);
-                        *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
-                    }
-                    for i in (beg..end).rev() {
-                        let dpos = *dp.add(i) as usize;
-                        let e = *rp.add(i + 1) as usize;
-                        let db = *ab.add(dpos);
-                        let yi = *zo.add(i);
-                        let mut sx = db[0] * yi[0] + db[1] * yi[1];
-                        let mut sy = db[1] * yi[0] + db[2] * yi[1];
-                        for idx in (dpos + 1)..e {
-                            let nb = *ci.add(idx) as usize;
-                            if nb < end {
-                                let b = *ab.add(idx);
-                                let v = *zo.add(nb);
-                                sx -= b[0] * v[0] + b[1] * v[1];
-                                sy -= b[1] * v[0] + b[2] * v[1];
+                        let mut lrz = 0.0f64;
+                        for i in (beg..end).rev() {
+                            let dpos = *dp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let db = *ab.add(dpos);
+                            let yi = *zo.add(i);
+                            let mut sx = db[0] * yi[0] + db[1] * yi[1];
+                            let mut sy = db[1] * yi[0] + db[2] * yi[1];
+                            for idx in (dpos + 1)..e {
+                                let nb = *ci.add(idx) as usize;
+                                if nb < end {
+                                    let b = *ab.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= b[0] * v[0] + b[1] * v[1];
+                                    sy -= b[1] * v[0] + b[2] * v[1];
+                                }
                             }
+                            let id = *idp.add(i);
+                            let out = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                            *zo.add(i) = out;
+                            let r0 = *ri.add(i);
+                            lrz += r0[0] * out[0] + r0[1] * out[1];
                         }
-                        let id = *idp.add(i);
-                        *zo.add(i) = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                        *cs.add(ch) = lrz;
                     }
                 });
-                return;
+                return sums.iter().sum();
             }
             for i in 0..nl {
                 let s = row_ptr[i] as usize;
@@ -3779,6 +4052,7 @@ pub fn uv_relax_corner_islands(
                 let id = inv_d[i];
                 z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
             }
+            let mut rz_sum = 0.0f64;
             for i in (0..nl).rev() {
                 let dpos = diag_pos[i] as usize;
                 let e = row_ptr[i + 1] as usize;
@@ -3793,8 +4067,11 @@ pub fn uv_relax_corner_islands(
                     sy -= b[1] * v[0] + b[2] * v[1];
                 }
                 let id = inv_d[i];
-                z_out[i] = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                let out = [id[0] * sx + id[1] * sy, id[1] * sx + id[2] * sy];
+                z_out[i] = out;
+                rz_sum += r_in[i][0] * out[0] + r_in[i][1] * out[1];
             }
+            rz_sum
         };
 
         for _ in 0..iters {
@@ -3933,37 +4210,44 @@ pub fn uv_relax_corner_islands(
                 };
             }
             x.copy_from_slice(&uv);
-            let mut b2 = 0.0f64;
-            if use_par_relax {
+            let b2: f64 = if use_par_relax {
                 let rp_p = row_ptr.as_ptr() as usize;
                 let ci_p = col_idx.as_ptr() as usize;
                 let ab_p = a_blocks.as_ptr() as usize;
                 let xp_p = x.as_ptr() as usize;
                 let rhs_p = rhs.as_ptr() as usize;
                 let r_p = r.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                let cs_p = relax_sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_relax_chunks, 1, |cb, ce| unsafe {
                     let rp = rp_p as *const u32;
                     let ci = ci_p as *const u32;
                     let ab = ab_p as *const [f64; 3];
                     let xp = xp_p as *const [f64; 2];
                     let rh = rhs_p as *const [f64; 2];
                     let ro = r_p as *mut [f64; 2];
-                    for i in beg..end {
-                        let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                        for idx in (*rp.add(i) as usize)..(*rp.add(i + 1) as usize) {
-                            let b = *ab.add(idx);
-                            let v = *xp.add(*ci.add(idx) as usize);
-                            ax += b[0] * v[0] + b[1] * v[1];
-                            ay += b[1] * v[0] + b[2] * v[1];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * RELAX_CHUNK;
+                        let end = (beg + RELAX_CHUNK).min(nl);
+                        let mut lb2 = 0.0f64;
+                        for i in beg..end {
+                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                            for idx in (*rp.add(i) as usize)..(*rp.add(i + 1) as usize) {
+                                let b = *ab.add(idx);
+                                let v = *xp.add(*ci.add(idx) as usize);
+                                ax += b[0] * v[0] + b[1] * v[1];
+                                ay += b[1] * v[0] + b[2] * v[1];
+                            }
+                            let bi = *rh.add(i);
+                            *ro.add(i) = [bi[0] - ax, bi[1] - ay];
+                            lb2 += bi[0] * bi[0] + bi[1] * bi[1];
                         }
-                        let bi = *rh.add(i);
-                        *ro.add(i) = [bi[0] - ax, bi[1] - ay];
+                        *cs.add(ch) = lb2;
                     }
                 });
-                for i in 0..nl {
-                    b2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
-                }
+                relax_sums.iter().sum()
             } else {
+                let mut sum = 0.0f64;
                 for i in 0..nl {
                     let (mut ax, mut ay) = (0.0f64, 0.0f64);
                     for idx in (row_ptr[i] as usize)..(row_ptr[i + 1] as usize) {
@@ -3973,42 +4257,50 @@ pub fn uv_relax_corner_islands(
                         ay += b[1] * v[0] + b[2] * v[1];
                     }
                     r[i] = [rhs[i][0] - ax, rhs[i][1] - ay];
-                    b2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
+                    sum += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
                 }
-            }
-            apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
+                sum
+            };
+            let mut rz = apply_block_ssor_rz(&a_blocks, &inv_diag, &r, &mut z, &mut relax_sums);
             p.copy_from_slice(&z);
-            let mut rz: f64 = (0..nl).map(|i| r[i][0] * z[i][0] + r[i][1] * z[i][1]).sum();
             let tol2 = (b2 * 1e-6).max(1e-20);
             for _ in 0..max_pcg {
-                let mut pap = 0.0f64;
-                if use_par_relax {
+                let pap: f64 = if use_par_relax {
                     let rp_p = row_ptr.as_ptr() as usize;
                     let ci_p = col_idx.as_ptr() as usize;
                     let ab_p = a_blocks.as_ptr() as usize;
                     let pp_p = p.as_ptr() as usize;
                     let ap_p = ap.as_mut_ptr() as usize;
-                    crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                    let cs_p = relax_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_relax_chunks, 1, |cb, ce| unsafe {
                         let rp = rp_p as *const u32;
                         let ci = ci_p as *const u32;
                         let ab = ab_p as *const [f64; 3];
                         let pp = pp_p as *const [f64; 2];
                         let app = ap_p as *mut [f64; 2];
-                        for i in beg..end {
-                            let (mut ax, mut ay) = (0.0f64, 0.0f64);
-                            for idx in (*rp.add(i) as usize)..(*rp.add(i + 1) as usize) {
-                                let b = *ab.add(idx);
-                                let v = *pp.add(*ci.add(idx) as usize);
-                                ax += b[0] * v[0] + b[1] * v[1];
-                                ay += b[1] * v[0] + b[2] * v[1];
+                        let cs = cs_p as *mut f64;
+                        for ch in cb..ce {
+                            let beg = ch * RELAX_CHUNK;
+                            let end = (beg + RELAX_CHUNK).min(nl);
+                            let mut lpap = 0.0f64;
+                            for i in beg..end {
+                                let (mut ax, mut ay) = (0.0f64, 0.0f64);
+                                for idx in (*rp.add(i) as usize)..(*rp.add(i + 1) as usize) {
+                                    let b = *ab.add(idx);
+                                    let v = *pp.add(*ci.add(idx) as usize);
+                                    ax += b[0] * v[0] + b[1] * v[1];
+                                    ay += b[1] * v[0] + b[2] * v[1];
+                                }
+                                *app.add(i) = [ax, ay];
+                                let pi = *pp.add(i);
+                                lpap += pi[0] * ax + pi[1] * ay;
                             }
-                            *app.add(i) = [ax, ay];
+                            *cs.add(ch) = lpap;
                         }
                     });
-                    for i in 0..nl {
-                        pap += p[i][0] * ap[i][0] + p[i][1] * ap[i][1];
-                    }
+                    relax_sums.iter().sum()
                 } else {
+                    let mut sum = 0.0f64;
                     for i in 0..nl {
                         let (mut ax, mut ay) = (0.0f64, 0.0f64);
                         for idx in (row_ptr[i] as usize)..(row_ptr[i + 1] as usize) {
@@ -4018,30 +4310,79 @@ pub fn uv_relax_corner_islands(
                             ay += b[1] * v[0] + b[2] * v[1];
                         }
                         ap[i] = [ax, ay];
-                        pap += p[i][0] * ax + p[i][1] * ay;
+                        sum += p[i][0] * ax + p[i][1] * ay;
                     }
-                }
+                    sum
+                };
                 if pap <= 1e-28 {
                     break;
                 }
                 let alpha = rz / pap;
-                let mut r2 = 0.0f64;
-                for i in 0..nl {
-                    x[i][0] += alpha * p[i][0];
-                    x[i][1] += alpha * p[i][1];
-                    r[i][0] -= alpha * ap[i][0];
-                    r[i][1] -= alpha * ap[i][1];
-                    r2 += r[i][0] * r[i][0] + r[i][1] * r[i][1];
-                }
+                let r2: f64 = if use_par_relax {
+                    let pp_p = p.as_ptr() as usize;
+                    let ap_p = ap.as_ptr() as usize;
+                    let x_p = x.as_mut_ptr() as usize;
+                    let r_p = r.as_mut_ptr() as usize;
+                    let cs_p = relax_sums.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(n_relax_chunks, 1, |cb, ce| unsafe {
+                        let pp = pp_p as *const [f64; 2];
+                        let app = ap_p as *const [f64; 2];
+                        let xo = x_p as *mut [f64; 2];
+                        let ro = r_p as *mut [f64; 2];
+                        let cs = cs_p as *mut f64;
+                        for ch in cb..ce {
+                            let beg = ch * RELAX_CHUNK;
+                            let end = (beg + RELAX_CHUNK).min(nl);
+                            let mut lr2 = 0.0f64;
+                            for i in beg..end {
+                                let pi = *pp.add(i);
+                                let api = *app.add(i);
+                                let xi = &mut *xo.add(i);
+                                xi[0] += alpha * pi[0];
+                                xi[1] += alpha * pi[1];
+                                let ri = &mut *ro.add(i);
+                                ri[0] -= alpha * api[0];
+                                ri[1] -= alpha * api[1];
+                                lr2 += ri[0] * ri[0] + ri[1] * ri[1];
+                            }
+                            *cs.add(ch) = lr2;
+                        }
+                    });
+                    relax_sums.iter().sum()
+                } else {
+                    let mut sum = 0.0f64;
+                    for i in 0..nl {
+                        x[i][0] += alpha * p[i][0];
+                        x[i][1] += alpha * p[i][1];
+                        r[i][0] -= alpha * ap[i][0];
+                        r[i][1] -= alpha * ap[i][1];
+                        sum += r[i][0] * r[i][0] + r[i][1] * r[i][1];
+                    }
+                    sum
+                };
                 if r2 <= tol2 {
                     break;
                 }
-                apply_block_ssor(&a_blocks, &inv_diag, &r, &mut z);
-                let new_rz: f64 = (0..nl).map(|i| r[i][0] * z[i][0] + r[i][1] * z[i][1]).sum();
+                let new_rz = apply_block_ssor_rz(&a_blocks, &inv_diag, &r, &mut z, &mut relax_sums);
                 let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
-                for i in 0..nl {
-                    p[i][0] = z[i][0] + beta * p[i][0];
-                    p[i][1] = z[i][1] + beta * p[i][1];
+                if use_par_relax {
+                    let z_p = z.as_ptr() as usize;
+                    let p_p = p.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, RELAX_CHUNK, |beg, end| unsafe {
+                        let zp = z_p as *const [f64; 2];
+                        let po = p_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let zi = *zp.add(i);
+                            let pi = &mut *po.add(i);
+                            pi[0] = zi[0] + beta * pi[0];
+                            pi[1] = zi[1] + beta * pi[1];
+                        }
+                    });
+                } else {
+                    for i in 0..nl {
+                        p[i][0] = z[i][0] + beta * p[i][0];
+                        p[i][1] = z[i][1] + beta * p[i][1];
+                    }
                 }
                 rz = new_rz;
             }
@@ -4149,8 +4490,24 @@ pub fn uv_relax_corner_islands(
             let mut step = if max_step < 1.0 { 0.8 * max_step } else { 1.0 };
             let mut accepted = false;
             for _ in 0..12 {
-                for i in 0..nl {
-                    trial[i] = [uv[i][0] + step * (x[i][0] - uv[i][0]), uv[i][1] + step * (x[i][1] - uv[i][1])];
+                if use_par_relax {
+                    let uv_p = uv.as_ptr() as usize;
+                    let x_p = x.as_ptr() as usize;
+                    let tr_p = trial.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(nl, RELAX_CHUNK, |beg, end| unsafe {
+                        let uvp = uv_p as *const [f64; 2];
+                        let xp = x_p as *const [f64; 2];
+                        let tro = tr_p as *mut [f64; 2];
+                        for i in beg..end {
+                            let u = *uvp.add(i);
+                            let xi = *xp.add(i);
+                            *tro.add(i) = [u[0] + step * (xi[0] - u[0]), u[1] + step * (xi[1] - u[1])];
+                        }
+                    });
+                } else {
+                    for i in 0..nl {
+                        trial[i] = [uv[i][0] + step * (x[i][0] - uv[i][0]), uv[i][1] + step * (x[i][1] - uv[i][1])];
+                    }
                 }
                 let e_new = compute_energy(&trial, has_bijective);
                 if e_new < cur_e {
@@ -4321,24 +4678,36 @@ pub fn uv_weld(
         return selected_corners.len();
     }
     let inv = 1.0 / threshold;
-    let mut buckets: DetHashMap<(i32, i32), Vec<usize>> = det_map_with_capacity(selected_corners.len());
+    let mut keyed: Vec<(u64, usize)> = Vec::with_capacity(selected_corners.len());
     for &c in selected_corners {
         let cu = c as usize;
-        let key = ((uvs[cu][0] * inv).floor() as i32, (uvs[cu][1] * inv).floor() as i32);
-        buckets.entry(key).or_default().push(cu);
+        let gx = (uvs[cu][0] * inv).floor() as i32;
+        let gy = (uvs[cu][1] * inv).floor() as i32;
+        keyed.push((((gx as u32 as u64) << 32) | (gy as u32 as u64), cu));
     }
+    keyed.sort_unstable_by_key(|&(k, _)| k);
     let mut welded = 0usize;
-    for group in buckets.values() {
-        if group.len() < 2 { continue; }
-        let (mut su, mut sv) = (0.0f32, 0.0f32);
-        for &c in group {
-            su += uvs[c][0]; sv += uvs[c][1];
+    let mut i = 0usize;
+    while i < keyed.len() {
+        let k = keyed[i].0;
+        let mut j = i + 1;
+        while j < keyed.len() && keyed[j].0 == k {
+            j += 1;
         }
-        let mid = [su / group.len() as f32, sv / group.len() as f32];
-        for &c in group {
-            uvs[c] = mid;
-            welded += 1;
+        let len = j - i;
+        if len >= 2 {
+            let (mut su, mut sv) = (0.0f32, 0.0f32);
+            for &(_, c) in &keyed[i..j] {
+                su += uvs[c][0];
+                sv += uvs[c][1];
+            }
+            let mid = [su / len as f32, sv / len as f32];
+            for &(_, c) in &keyed[i..j] {
+                uvs[c] = mid;
+                welded += 1;
+            }
         }
+        i = j;
     }
     store_corner_uvs(geom, attrs, dirty, uvs);
     welded

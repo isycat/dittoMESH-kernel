@@ -438,6 +438,7 @@ impl SmokeGrid3D {
         }
 
         // Parallel Red-Black Gauss-Seidel: cells of one parity depend strictly on opposite-parity neighbors.
+        const INV_CNT: [f32; 7] = [0.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0];
         let n_it = iters.clamp(4, 128);
         let solid = &self.solid;
         let div = &self.div;
@@ -454,17 +455,22 @@ impl SmokeGrid3D {
                             while x < nx - 1 {
                                 let i = row + x;
                                 if solid[i] == 0 {
-                                    let mut sum = div[i];
-                                    let mut cnt = 0.0f32;
-                                    let neighbors = [i + 1, i - 1, i + nx, i - nx, i + slice_len, i - slice_len];
-                                    for ni in neighbors {
-                                        if solid[ni] == 0 {
-                                            sum += unsafe { *p_ptr.add(ni) };
-                                            cnt += 1.0;
-                                        }
-                                    }
-                                    if cnt > 0.0 {
-                                        unsafe { *p_ptr.add(i) = sum / cnt; }
+                                    let m0 = u8::from(solid[i + 1] == 0);
+                                    let m1 = u8::from(solid[i - 1] == 0);
+                                    let m2 = u8::from(solid[i + nx] == 0);
+                                    let m3 = u8::from(solid[i - nx] == 0);
+                                    let m4 = u8::from(solid[i + slice_len] == 0);
+                                    let m5 = u8::from(solid[i - slice_len] == 0);
+                                    let cnt = (m0 + m1 + m2 + m3 + m4 + m5) as usize;
+                                    if cnt > 0 {
+                                        let sum = div[i]
+                                            + f32::from(m0) * unsafe { *p_ptr.add(i + 1) }
+                                            + f32::from(m1) * unsafe { *p_ptr.add(i - 1) }
+                                            + f32::from(m2) * unsafe { *p_ptr.add(i + nx) }
+                                            + f32::from(m3) * unsafe { *p_ptr.add(i - nx) }
+                                            + f32::from(m4) * unsafe { *p_ptr.add(i + slice_len) }
+                                            + f32::from(m5) * unsafe { *p_ptr.add(i - slice_len) };
+                                        unsafe { *p_ptr.add(i) = sum * INV_CNT[cnt]; }
                                     }
                                 }
                                 x += 2;
@@ -556,58 +562,74 @@ impl SmokeGrid3D {
             [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
             [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
         ];
-        let mut cell_v = vec![u32::MAX; nx * ny * nz];
-        let mut verts = Vec::new();
-        for z in 0..(nz - 1) {
-            let z_base = z * slice_len;
-            for y in 0..(ny - 1) {
-                let row = z_base + y * nx;
-                for x in 0..(nx - 1) {
-                    let base = row + x;
-                    let base_y = base + nx;
-                    let base_z = base + slice_len;
-                    let base_yz = base_z + nx;
-                    let cv = [
-                        self.density[base] - iso_threshold,
-                        self.density[base + 1] - iso_threshold,
-                        self.density[base_y] - iso_threshold,
-                        self.density[base_y + 1] - iso_threshold,
-                        self.density[base_z] - iso_threshold,
-                        self.density[base_z + 1] - iso_threshold,
-                        self.density[base_yz] - iso_threshold,
-                        self.density[base_yz + 1] - iso_threshold,
-                    ];
-                    let mut mask = 0u8;
-                    for (c, &v) in cv.iter().enumerate() {
-                        if v > 0.0 { mask |= 1 << c; }
-                    }
-                    if mask == 0 || mask == 255 { continue; }
-                    let mut sum = [0.0f32; 3];
-                    let mut cnt = 0u32;
-                    for &(e0, e1) in &EDGES {
-                        let (v0, v1) = (cv[e0], cv[e1]);
-                        if (v0 > 0.0) != (v1 > 0.0) {
-                            let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
-                            for k in 0..3 {
-                                let p0 = CORNERS[e0][k] as f32;
-                                let p1 = CORNERS[e1][k] as f32;
-                                sum[k] += p0 + (p1 - p0) * t;
-                            }
-                            cnt += 1;
+        let z_cells = nz - 1;
+        let mut slab_verts: Vec<Vec<(usize, [f32; 3])>> = (0..z_cells).map(|_| Vec::new()).collect();
+        let slab_addr = slab_verts.as_mut_ptr() as usize;
+        let density_ref = &self.density;
+        parallel_for(z_cells, 2, |z_start, z_end| {
+            for z in z_start..z_end {
+                let out = unsafe { &mut *(slab_addr as *mut Vec<(usize, [f32; 3])>).add(z) };
+                let z_base = z * slice_len;
+                for y in 0..(ny - 1) {
+                    let row = z_base + y * nx;
+                    for x in 0..(nx - 1) {
+                        let base = row + x;
+                        let base_y = base + nx;
+                        let base_z = base + slice_len;
+                        let base_yz = base_z + nx;
+                        let cv = [
+                            density_ref[base] - iso_threshold,
+                            density_ref[base + 1] - iso_threshold,
+                            density_ref[base_y] - iso_threshold,
+                            density_ref[base_y + 1] - iso_threshold,
+                            density_ref[base_z] - iso_threshold,
+                            density_ref[base_z + 1] - iso_threshold,
+                            density_ref[base_yz] - iso_threshold,
+                            density_ref[base_yz + 1] - iso_threshold,
+                        ];
+                        let mut mask = 0u8;
+                        for (c, &v) in cv.iter().enumerate() {
+                            if v > 0.0 { mask |= 1 << c; }
                         }
+                        if mask == 0 || mask == 255 { continue; }
+                        let mut sum = [0.0f32; 3];
+                        let mut cnt = 0u32;
+                        for &(e0, e1) in &EDGES {
+                            let (v0, v1) = (cv[e0], cv[e1]);
+                            if (v0 > 0.0) != (v1 > 0.0) {
+                                let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
+                                for k in 0..3 {
+                                    let p0 = CORNERS[e0][k] as f32;
+                                    let p1 = CORNERS[e1][k] as f32;
+                                    sum[k] += p0 + (p1 - p0) * t;
+                                }
+                                cnt += 1;
+                            }
+                        }
+                        let inv = 1.0 / cnt.max(1) as f32;
+                        out.push((
+                            base,
+                            [
+                                bmin[0] + (x as f32 + sum[0] * inv) * dx,
+                                bmin[1] + (y as f32 + sum[1] * inv) * dy,
+                                bmin[2] + (z as f32 + sum[2] * inv) * dz,
+                            ],
+                        ));
                     }
-                    let inv = 1.0 / cnt.max(1) as f32;
-                    cell_v[base] = verts.len() as u32;
-                    verts.push([
-                        bmin[0] + (x as f32 + sum[0] * inv) * dx,
-                        bmin[1] + (y as f32 + sum[1] * inv) * dy,
-                        bmin[2] + (z as f32 + sum[2] * inv) * dz,
-                    ]);
                 }
             }
-        }
-        if verts.is_empty() {
+        });
+        let total_verts: usize = slab_verts.iter().map(Vec::len).sum();
+        if total_verts == 0 {
             return Mesh::from_parts("SmokeSurface", GeometryStore::with_capacity(0, 0), None);
+        }
+        let mut cell_v = vec![u32::MAX; nx * ny * nz];
+        let mut verts = Vec::with_capacity(total_verts);
+        for slab in slab_verts {
+            for (ci, pos) in slab {
+                cell_v[ci] = verts.len() as u32;
+                verts.push(pos);
+            }
         }
         let mut offsets = vec![0u32];
         let mut flat = Vec::new();
@@ -920,6 +942,7 @@ impl FlipLiquidSim {
         }
         let n_it = pressure_iters.clamp(4, 64);
         {
+            const INV_CNT: [f32; 7] = [0.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0];
             let ct = &self.cell_type;
             let div = &self.div;
             let p_addr = self.pressure.as_mut_ptr() as usize;
@@ -935,17 +958,22 @@ impl FlipLiquidSim {
                                 while x < nx - 1 {
                                     let i = row + x;
                                     if ct[i] == 1 {
-                                        let mut sum = div[i];
-                                        let mut cnt = 0.0f32;
-                                        let neighbors = [i + 1, i - 1, i + nx, i - nx, i + slice_len, i - slice_len];
-                                        for ni in neighbors {
-                                            if ct[ni] != 2 {
-                                                sum += unsafe { *p_ptr.add(ni) }; // AIR has pressure 0
-                                                cnt += 1.0;
-                                            }
-                                        }
-                                        if cnt > 0.0 {
-                                            unsafe { *p_ptr.add(i) = sum / cnt; }
+                                        let m0 = u8::from(ct[i + 1] != 2);
+                                        let m1 = u8::from(ct[i - 1] != 2);
+                                        let m2 = u8::from(ct[i + nx] != 2);
+                                        let m3 = u8::from(ct[i - nx] != 2);
+                                        let m4 = u8::from(ct[i + slice_len] != 2);
+                                        let m5 = u8::from(ct[i - slice_len] != 2);
+                                        let cnt = (m0 + m1 + m2 + m3 + m4 + m5) as usize;
+                                        if cnt > 0 {
+                                            let sum = div[i]
+                                                + f32::from(m0) * unsafe { *p_ptr.add(i + 1) }
+                                                + f32::from(m1) * unsafe { *p_ptr.add(i - 1) }
+                                                + f32::from(m2) * unsafe { *p_ptr.add(i + nx) }
+                                                + f32::from(m3) * unsafe { *p_ptr.add(i - nx) }
+                                                + f32::from(m4) * unsafe { *p_ptr.add(i + slice_len) }
+                                                + f32::from(m5) * unsafe { *p_ptr.add(i - slice_len) };
+                                            unsafe { *p_ptr.add(i) = sum * INV_CNT[cnt]; }
                                         }
                                     }
                                     x += 2;

@@ -487,6 +487,32 @@ impl<const N: usize> Texture<N> {
         out
     }
 
+    /// Branchless wrap bilinear sample for power-of-two dimensions (`w.is_power_of_two() && h.is_power_of_two()`).
+    #[inline(always)]
+    fn sample_wrap_pow2(&self, u: f32, v: f32, w_shift: u32, w_mask: usize, h_mask: usize) -> [f32; N] {
+        let fu = (u - u.floor()) * self.width as f32 - 0.5;
+        let fv = (v - v.floor()) * self.height as f32 - 0.5;
+        let x0 = fu.floor() as i32;
+        let y0 = fv.floor() as i32;
+        let tx = fu - x0 as f32;
+        let ty = fv - y0 as f32;
+        let wx0 = (x0 as usize) & w_mask;
+        let wx1 = ((x0 + 1) as usize) & w_mask;
+        let r0 = ((y0 as usize) & h_mask) << w_shift;
+        let r1 = (((y0 + 1) as usize) & h_mask) << w_shift;
+        let c00 = self.data[r0 | wx0];
+        let c10 = self.data[r0 | wx1];
+        let c01 = self.data[r1 | wx0];
+        let c11 = self.data[r1 | wx1];
+        let mut out = [0.0f32; N];
+        for k in 0..N {
+            let a = c00[k] + (c10[k] - c00[k]) * tx;
+            let b = c01[k] + (c11[k] - c01[k]) * tx;
+            out[k] = a + (b - a) * ty;
+        }
+        out
+    }
+
     #[inline]
     pub fn sample_clamp(&self, u: f32, v: f32) -> [f32; N] {
         let w = self.width as i32;
@@ -620,7 +646,32 @@ impl Tex2D {
         let data = &self.data[..n];
         let min_rows = (4096 / w).max(1);
 
-        if !dither {
+        let all_even = if dither {
+            let first = data[0];
+            let mut even = [true; 3];
+            for c in &data[1..] {
+                if c[0] != first[0] { even[0] = false; }
+                if kept > 1 {
+                    if c[1] != first[1] { even[1] = false; }
+                    if c[2] != first[2] { even[2] = false; }
+                }
+                if !even[0] && (kept == 1 || (!even[1] && !even[2])) {
+                    break;
+                }
+            }
+            Some(even)
+        } else {
+            None
+        };
+
+        let even = match all_even {
+            None => None,
+            Some(e) if e[0] && (kept == 1 || (e[1] && e[2])) => None,
+            Some(e) => Some(e),
+        };
+
+        let lut = linear_to_srgb_sqrt_lut();
+        let Some(even) = even else {
             parallel_for(rows, min_rows, |beg, end| unsafe {
                 let dst = out_p as *mut u8;
                 for y in beg..end {
@@ -630,7 +681,7 @@ impl Tex2D {
                     match (kept, srgb) {
                         (1, true) => {
                             for c in src_row {
-                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d = (linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
                                 d = d.add(1);
                             }
                         }
@@ -642,9 +693,9 @@ impl Tex2D {
                         }
                         (3, true) => {
                             for c in src_row {
-                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                                *d.add(1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                                *d.add(2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d = (linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
                                 d = d.add(3);
                             }
                         }
@@ -658,9 +709,9 @@ impl Tex2D {
                         }
                         (_, true) => {
                             for c in src_row {
-                                *d = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                                *d.add(1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                                *d.add(2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                                *d = (linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                                *d.add(1) = (linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                                *d.add(2) = (linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
                                 *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                                 d = d.add(4);
                             }
@@ -678,20 +729,23 @@ impl Tex2D {
                 }
             });
             return out;
-        }
+        };
 
         const EXACT: f32 = 0.02;
-        let first = data[0];
-        let mut even = [true; 3];
-        for c in &data[1..] {
-            if c[0] != first[0] { even[0] = false; }
-            if kept > 1 {
-                if c[1] != first[1] { even[1] = false; }
-                if c[2] != first[2] { even[2] = false; }
-            }
-            if !even[0] && (kept == 1 || (!even[1] && !even[2])) {
-                break;
-            }
+        #[inline(always)]
+        fn enc_dith<const SRGB: bool>(v: f32, is_even: bool, dith: f32, lut: &[f32; SRGB_LUT_STEPS + 1]) -> u8 {
+            let cl = v.clamp(0.0, 1.0);
+            let g = if SRGB { linear_to_srgb_with_lut(cl, lut) } else { cl };
+            let off = if is_even || (g * 255.0 - (g * 255.0).round()).abs() < EXACT { 0.0 } else { dith };
+            ((g + off).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        }
+        #[inline(always)]
+        fn pixel_dith(x: usize, ym: u32) -> f32 {
+            let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ ym);
+            let h2 = hash_u32(h1 ^ 0x9E37_79B9);
+            let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+            let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+            (u1 + u2 - 1.0) * (1.0 / 255.0)
         }
         parallel_for(rows, min_rows, |beg, end| unsafe {
             let dst = out_p as *mut u8;
@@ -700,27 +754,57 @@ impl Tex2D {
                 let src_row = &data[sy * w..(sy + 1) * w];
                 let mut d = dst.add(y * row_bytes);
                 let ym = (y as u32).wrapping_mul(668_265_263);
-                for (x, c) in src_row.iter().enumerate() {
-                    let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ ym);
-                    let h2 = hash_u32(h1 ^ 0x9E37_79B9);
-                    let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
-                    let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
-                    let dith = (u1 + u2 - 1.0) * (1.0 / 255.0);
-                    let enc = |k: usize| -> u8 {
-                        let cl = c[k].clamp(0.0, 1.0);
-                        let g = if srgb { linear_to_srgb_lut(cl) } else { cl };
-                        let off = if even[k] || (g * 255.0 - (g * 255.0).round()).abs() < EXACT { 0.0 } else { dith };
-                        ((g + off).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                    };
-                    *d = enc(0);
-                    if kept >= 3 {
-                        *d.add(1) = enc(1);
-                        *d.add(2) = enc(2);
+                match (kept, srgb) {
+                    (1, true) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            *d = enc_dith::<true>(c[0], even[0], pixel_dith(x, ym), lut);
+                            d = d.add(1);
+                        }
                     }
-                    if kept == 4 {
-                        *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    (1, false) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            *d = enc_dith::<false>(c[0], even[0], pixel_dith(x, ym), lut);
+                            d = d.add(1);
+                        }
                     }
-                    d = d.add(kept);
+                    (3, true) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            let dith = pixel_dith(x, ym);
+                            *d = enc_dith::<true>(c[0], even[0], dith, lut);
+                            *d.add(1) = enc_dith::<true>(c[1], even[1], dith, lut);
+                            *d.add(2) = enc_dith::<true>(c[2], even[2], dith, lut);
+                            d = d.add(3);
+                        }
+                    }
+                    (3, false) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            let dith = pixel_dith(x, ym);
+                            *d = enc_dith::<false>(c[0], even[0], dith, lut);
+                            *d.add(1) = enc_dith::<false>(c[1], even[1], dith, lut);
+                            *d.add(2) = enc_dith::<false>(c[2], even[2], dith, lut);
+                            d = d.add(3);
+                        }
+                    }
+                    (_, true) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            let dith = pixel_dith(x, ym);
+                            *d = enc_dith::<true>(c[0], even[0], dith, lut);
+                            *d.add(1) = enc_dith::<true>(c[1], even[1], dith, lut);
+                            *d.add(2) = enc_dith::<true>(c[2], even[2], dith, lut);
+                            *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            d = d.add(4);
+                        }
+                    }
+                    (_, false) => {
+                        for (x, c) in src_row.iter().enumerate() {
+                            let dith = pixel_dith(x, ym);
+                            *d = enc_dith::<false>(c[0], even[0], dith, lut);
+                            *d.add(1) = enc_dith::<false>(c[1], even[1], dith, lut);
+                            *d.add(2) = enc_dith::<false>(c[2], even[2], dith, lut);
+                            *d.add(3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            d = d.add(4);
+                        }
+                    }
                 }
             }
         });
@@ -745,21 +829,67 @@ impl Tex2D {
         let out_p = out.as_mut_ptr() as usize;
         let data = &self.data[..n];
         let min_rows = (4096 / w).max(1);
+        let lut = linear_to_srgb_sqrt_lut();
+        #[inline(always)]
+        unsafe fn write_be16(d: *mut u8, v: f32) {
+            let be = ((v * 65535.0 + 0.5) as u16).to_be_bytes();
+            unsafe {
+                *d = be[0];
+                *d.add(1) = be[1];
+            }
+        }
         parallel_for(rows, min_rows, |beg, end| unsafe {
             let dst = out_p as *mut u8;
             for y in beg..end {
                 let sy = if flip_v { rows - 1 - y } else { y };
                 let src_row = &data[sy * w..(sy + 1) * w];
                 let mut d = dst.add(y * row_bytes);
-                for c in src_row {
-                    for k in 0..kept {
-                        let cl = c[k].clamp(0.0, 1.0);
-                        let g = if srgb && k < 3 { linear_to_srgb_lut(cl) } else { cl };
-                        let v = (g * 65535.0 + 0.5) as u16;
-                        let be = v.to_be_bytes();
-                        *d = be[0];
-                        *d.add(1) = be[1];
-                        d = d.add(2);
+                match (kept, srgb) {
+                    (1, true) => {
+                        for c in src_row {
+                            write_be16(d, linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut));
+                            d = d.add(2);
+                        }
+                    }
+                    (1, false) => {
+                        for c in src_row {
+                            write_be16(d, c[0].clamp(0.0, 1.0));
+                            d = d.add(2);
+                        }
+                    }
+                    (3, true) => {
+                        for c in src_row {
+                            write_be16(d, linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut));
+                            write_be16(d.add(2), linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut));
+                            write_be16(d.add(4), linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut));
+                            d = d.add(6);
+                        }
+                    }
+                    (3, false) => {
+                        for c in src_row {
+                            write_be16(d, c[0].clamp(0.0, 1.0));
+                            write_be16(d.add(2), c[1].clamp(0.0, 1.0));
+                            write_be16(d.add(4), c[2].clamp(0.0, 1.0));
+                            d = d.add(6);
+                        }
+                    }
+                    (_, true) => {
+                        for c in src_row {
+                            write_be16(d, linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut));
+                            write_be16(d.add(2), linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut));
+                            write_be16(d.add(4), linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut));
+                            write_be16(d.add(6), c[3].clamp(0.0, 1.0));
+                            d = d.add(8);
+                        }
+                    }
+                    (_, false) => {
+                        for c in src_row {
+                            write_be16(d, c[0].clamp(0.0, 1.0));
+                            write_be16(d.add(2), c[1].clamp(0.0, 1.0));
+                            write_be16(d.add(4), c[2].clamp(0.0, 1.0));
+                            write_be16(d.add(6), c[3].clamp(0.0, 1.0));
+                            d = d.add(8);
+                        }
                     }
                 }
             }
@@ -817,16 +947,33 @@ impl Tex2D {
         unsafe { out.set_len(n * 4) };
         let out_p = out.as_mut_ptr() as usize;
         let data = &self.data;
-        if !dither {
+        let even = if dither {
+            // Only of the whole picture: equal texels side by side can be a step of a soft gradient.
+            let first = data[0];
+            let mut e = [true; 3];
+            for c in &data[1..] {
+                if c[0] != first[0] { e[0] = false; }
+                if c[1] != first[1] { e[1] = false; }
+                if c[2] != first[2] { e[2] = false; }
+                if !e[0] && !e[1] && !e[2] {
+                    break;
+                }
+            }
+            if e[0] && e[1] && e[2] { None } else { Some(e) }
+        } else {
+            None
+        };
+        let lut = linear_to_srgb_sqrt_lut();
+        let Some(even) = even else {
             if srgb {
                 parallel_for(n, 4096, |beg, end| unsafe {
                     let dst = out_p as *mut u8;
                     for i in beg..end {
                         let c = data[i];
                         let b = i * 4;
-                        *dst.add(b) = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                        *dst.add(b + 1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                        *dst.add(b + 2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+                        *dst.add(b) = (linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                        *dst.add(b + 1) = (linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
+                        *dst.add(b + 2) = (linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut) * 255.0 + 0.5) as u8;
                         *dst.add(b + 3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     }
                 });
@@ -844,50 +991,65 @@ impl Tex2D {
                 });
             }
             return out;
-        }
+        };
         let w = self.width.max(1) as usize;
         // What is off by less comes from calculating in linear light.
         const EXACT: f32 = 0.02;
-        // Only of the whole picture: equal texels side by side can be a step of a soft gradient.
-        let first = data[0];
-        let mut even = [true; 3];
-        for c in &data[1..] {
-            if c[0] != first[0] { even[0] = false; }
-            if c[1] != first[1] { even[1] = false; }
-            if c[2] != first[2] { even[2] = false; }
-            if !even[0] && !even[1] && !even[2] {
-                break;
-            }
+        #[inline(always)]
+        fn enc_rgba_dith<const SRGB: bool>(v: f32, is_even: bool, d: f32, lut: &[f32; SRGB_LUT_STEPS + 1]) -> u8 {
+            let cl = v.clamp(0.0, 1.0);
+            let g = if SRGB { linear_to_srgb_with_lut(cl, lut) } else { cl };
+            let off = if is_even || (g * 255.0 - (g * 255.0).round()).abs() < EXACT { 0.0 } else { d };
+            ((g + off).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
         }
-        parallel_for(n, 4096, |beg, end| unsafe {
+        let run_dith = |beg: usize, end: usize| unsafe {
             let dst = out_p as *mut u8;
             let mut x = beg % w;
             let mut y = beg / w;
-            for i in beg..end {
-                let c = data[i];
-                let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263));
-                let h2 = hash_u32(h1 ^ 0x9E37_79B9);
-                let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
-                let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
-                let d = (u1 + u2 - 1.0) * (1.0 / 255.0);
-                let enc = |k: usize| -> u8 {
-                    let cl = c[k].clamp(0.0, 1.0);
-                    let g = if srgb { linear_to_srgb_lut(cl) } else { cl };
-                    let off = if even[k] || (g * 255.0 - (g * 255.0).round()).abs() < EXACT { 0.0 } else { d };
-                    ((g + off).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                };
-                let b = i * 4;
-                *dst.add(b) = enc(0);
-                *dst.add(b + 1) = enc(1);
-                *dst.add(b + 2) = enc(2);
-                *dst.add(b + 3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                x += 1;
-                if x == w {
-                    x = 0;
-                    y += 1;
+            let mut ym = (y as u32).wrapping_mul(668_265_263);
+            if srgb {
+                for i in beg..end {
+                    let c = data[i];
+                    let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ ym);
+                    let h2 = hash_u32(h1 ^ 0x9E37_79B9);
+                    let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let d = (u1 + u2 - 1.0) * (1.0 / 255.0);
+                    let b = i * 4;
+                    *dst.add(b) = enc_rgba_dith::<true>(c[0], even[0], d, lut);
+                    *dst.add(b + 1) = enc_rgba_dith::<true>(c[1], even[1], d, lut);
+                    *dst.add(b + 2) = enc_rgba_dith::<true>(c[2], even[2], d, lut);
+                    *dst.add(b + 3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    x += 1;
+                    if x == w {
+                        x = 0;
+                        y += 1;
+                        ym = (y as u32).wrapping_mul(668_265_263);
+                    }
+                }
+            } else {
+                for i in beg..end {
+                    let c = data[i];
+                    let h1 = hash_u32((x as u32).wrapping_mul(374_761_393) ^ ym);
+                    let h2 = hash_u32(h1 ^ 0x9E37_79B9);
+                    let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+                    let d = (u1 + u2 - 1.0) * (1.0 / 255.0);
+                    let b = i * 4;
+                    *dst.add(b) = enc_rgba_dith::<false>(c[0], even[0], d, lut);
+                    *dst.add(b + 1) = enc_rgba_dith::<false>(c[1], even[1], d, lut);
+                    *dst.add(b + 2) = enc_rgba_dith::<false>(c[2], even[2], d, lut);
+                    *dst.add(b + 3) = (c[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    x += 1;
+                    if x == w {
+                        x = 0;
+                        y += 1;
+                        ym = (y as u32).wrapping_mul(668_265_263);
+                    }
                 }
             }
-        });
+        };
+        parallel_for(n, 4096, run_dith);
         out
     }
 
@@ -907,14 +1069,15 @@ impl Tex2D {
         let out_p = out.as_mut_ptr() as usize;
         let data = &self.data;
         if srgb {
+            let lut = linear_to_srgb_sqrt_lut();
             parallel_for(n, 4096, |beg, end| unsafe {
                 let dst = out_p as *mut u16;
                 for i in beg..end {
                     let c = data[i];
                     let b = i * 4;
-                    *dst.add(b) = (linear_to_srgb_lut(c[0].clamp(0.0, 1.0)) * 65535.0 + 0.5) as u16;
-                    *dst.add(b + 1) = (linear_to_srgb_lut(c[1].clamp(0.0, 1.0)) * 65535.0 + 0.5) as u16;
-                    *dst.add(b + 2) = (linear_to_srgb_lut(c[2].clamp(0.0, 1.0)) * 65535.0 + 0.5) as u16;
+                    *dst.add(b) = (linear_to_srgb_with_lut(c[0].clamp(0.0, 1.0), lut) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 1) = (linear_to_srgb_with_lut(c[1].clamp(0.0, 1.0), lut) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 2) = (linear_to_srgb_with_lut(c[2].clamp(0.0, 1.0), lut) * 65535.0 + 0.5) as u16;
                     *dst.add(b + 3) = (c[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 }
             });
@@ -1072,21 +1235,47 @@ impl Tex2D {
 
     /// Converts all RGB pixels in place between working color spaces (`LinearSrgb`, `Srgb`, `AcesCg`, `LinearRec2020`).
     pub fn convert_space_in_place(&mut self, from: ColorSpace, to: ColorSpace) {
-        if from == to {
+        if from == to
+            || (matches!(from, ColorSpace::LinearSrgb | ColorSpace::Data)
+                && matches!(to, ColorSpace::LinearSrgb | ColorSpace::Data))
+        {
             return;
         }
-        let n = self.data.len();
-        let data_p = self.data.as_mut_ptr() as usize;
-        parallel_for(n, 4096, |beg, end| unsafe {
-            let dst = data_p as *mut [f32; 4];
-            for i in beg..end {
-                let c = &mut *dst.add(i);
-                let r = convert_color_space([c[0], c[1], c[2]], from, to);
-                c[0] = r[0];
-                c[1] = r[1];
-                c[2] = r[2];
+        fn apply<F: Fn([f32; 3]) -> [f32; 3] + Sync>(data: &mut [[f32; 4]], f: F) {
+            let n = data.len();
+            let data_p = data.as_mut_ptr() as usize;
+            parallel_for(n, 4096, |beg, end| unsafe {
+                let dst = data_p as *mut [f32; 4];
+                for i in beg..end {
+                    let c = &mut *dst.add(i);
+                    let r = f([c[0], c[1], c[2]]);
+                    c[0] = r[0];
+                    c[1] = r[1];
+                    c[2] = r[2];
+                }
+            });
+        }
+        match (from, to) {
+            (ColorSpace::Srgb, ColorSpace::LinearSrgb | ColorSpace::Data) => {
+                apply(&mut self.data, |rgb| [srgb_to_linear(rgb[0]), srgb_to_linear(rgb[1]), srgb_to_linear(rgb[2])]);
             }
-        });
+            (ColorSpace::LinearSrgb | ColorSpace::Data, ColorSpace::Srgb) => {
+                apply(&mut self.data, |rgb| [linear_to_srgb(rgb[0]), linear_to_srgb(rgb[1]), linear_to_srgb(rgb[2])]);
+            }
+            (ColorSpace::LinearSrgb | ColorSpace::Data, ColorSpace::AcesCg) => {
+                apply(&mut self.data, |rgb| convert_color_space(rgb, ColorSpace::LinearSrgb, ColorSpace::AcesCg));
+            }
+            (ColorSpace::AcesCg, ColorSpace::LinearSrgb | ColorSpace::Data) => {
+                apply(&mut self.data, |rgb| convert_color_space(rgb, ColorSpace::AcesCg, ColorSpace::LinearSrgb));
+            }
+            (ColorSpace::LinearSrgb | ColorSpace::Data, ColorSpace::LinearRec2020) => {
+                apply(&mut self.data, |rgb| convert_color_space(rgb, ColorSpace::LinearSrgb, ColorSpace::LinearRec2020));
+            }
+            (ColorSpace::LinearRec2020, ColorSpace::LinearSrgb | ColorSpace::Data) => {
+                apply(&mut self.data, |rgb| convert_color_space(rgb, ColorSpace::LinearRec2020, ColorSpace::LinearSrgb));
+            }
+            _ => apply(&mut self.data, |rgb| convert_color_space(rgb, from, to)),
+        }
     }
 }
 
@@ -1490,36 +1679,29 @@ struct PerlinGrid {
     grads: Vec<(f32, f32)>,
 }
 
-struct PerlinRow<'a> {
+struct PerlinRow {
     p: usize,
     p_f: f32,
-    fy: f32,
-    fy_m1: f32,
-    sy: f32,
-    row0: &'a [(f32, f32)],
-    row1: &'a [(f32, f32)],
+    /// Row-folded `(cx, ys)` pairs with `terms[p] = terms[0]` so `x1 = x0 + 1` needs no wrap.
+    terms: Vec<[f32; 2]>,
 }
 
-impl PerlinRow<'_> {
+impl PerlinRow {
+    fn new(p: usize, p_f: f32) -> Self {
+        Self { p, p_f, terms: vec![[0.0; 2]; p + 1] }
+    }
+
     #[inline(always)]
     fn sample_u(&self, u: f32) -> f32 {
         let x = u * self.p_f;
         let x0 = (x as usize).min(self.p - 1);
         let fx = x - x0 as f32;
         let sx = fade5(fx);
-        let x1 = if x0 + 1 >= self.p { 0 } else { x0 + 1 };
-        let (c00, s00) = self.row0[x0];
-        let (c10, s10) = self.row0[x1];
-        let (c01, s01) = self.row1[x0];
-        let (c11, s11) = self.row1[x1];
-        let fx_m1 = fx - 1.0;
-        let n00 = fx * c00 + self.fy * s00;
-        let n10 = fx_m1 * c10 + self.fy * s10;
-        let n01 = fx * c01 + self.fy_m1 * s01;
-        let n11 = fx_m1 * c11 + self.fy_m1 * s11;
-        let nx0 = n00 + (n10 - n00) * sx;
-        let nx1 = n01 + (n11 - n01) * sx;
-        ((nx0 + (nx1 - nx0) * self.sy) * 0.7071 + 0.5).clamp(0.0, 1.0)
+        let [cx0, ys0] = self.terms[x0];
+        let [cx1, ys1] = self.terms[x0 + 1];
+        let n0 = fx * cx0 + ys0;
+        let n1 = (fx - 1.0) * cx1 + ys1;
+        ((n0 + (n1 - n0) * sx) * 0.7071 + 0.5).clamp(0.0, 1.0)
     }
 }
 
@@ -1542,23 +1724,29 @@ impl PerlinGrid {
         Some(Self { p: pu, p_f: p as f32, grads })
     }
 
+    fn alloc_row(&self) -> PerlinRow {
+        PerlinRow::new(self.p, self.p_f)
+    }
+
     #[inline(always)]
-    fn row(&self, v: f32) -> PerlinRow<'_> {
+    fn fill_row(&self, v: f32, out: &mut PerlinRow) {
         let y = v * self.p_f;
         let y0 = (y as usize).min(self.p - 1);
         let fy = y - y0 as f32;
+        let fy_m1 = fy - 1.0;
+        let sy = fade5(fy);
+        let inv_sy = 1.0 - sy;
         let y1 = if y0 + 1 >= self.p { 0 } else { y0 + 1 };
-        let r0 = y0 * self.p;
-        let r1 = y1 * self.p;
-        PerlinRow {
-            p: self.p,
-            p_f: self.p_f,
-            fy,
-            fy_m1: fy - 1.0,
-            sy: fade5(fy),
-            row0: &self.grads[r0..r0 + self.p],
-            row1: &self.grads[r1..r1 + self.p],
+        let r0 = &self.grads[y0 * self.p..y0 * self.p + self.p];
+        let r1 = &self.grads[y1 * self.p..y1 * self.p + self.p];
+        let fy_inv_sy = fy * inv_sy;
+        let fym1_sy = fy_m1 * sy;
+        for wx in 0..self.p {
+            let (c0, s0) = r0[wx];
+            let (c1, s1) = r1[wx];
+            out.terms[wx] = [c0 * inv_sy + c1 * sy, s0 * fy_inv_sy + s1 * fym1_sy];
         }
+        out.terms[self.p] = out.terms[0];
     }
 }
 
@@ -2324,19 +2512,74 @@ impl MaterialGraph {
 fn eval_resample(src: &Tex2D, w: u32, h: u32) -> Tex2D {
     let w = w.max(1);
     let h = h.max(1);
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    if sw == 0 || sh == 0 || src.data.len() < sw * sh {
+        return Tex2D::new(w, h, [0.0; 4]);
+    }
     let mut out = unsafe { Tex2D::new_uninit(w, h) };
     let dst_p = out.data.as_mut_ptr() as usize;
     let wu = w as usize;
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
+    let sw_f = sw as f32;
+    let sh_f = sh as f32;
+    let sw_pow2 = sw.is_power_of_two();
+    let sw_mask = sw.wrapping_sub(1);
+    let sw_i = sw as i32;
+    let sh_pow2 = sh.is_power_of_two();
+    let sh_mask = sh.wrapping_sub(1);
+    let sh_i = sh as i32;
+    // Precompute X sample taps once instead of recomputing floor/wrap per pixel.
+    let mut x_taps = Vec::with_capacity(wu);
+    for x in 0..wu {
+        let u = (x as f32 + 0.5) * inv_w;
+        let fu = (u - u.floor()) * sw_f - 0.5;
+        let x0 = fu.floor() as i32;
+        let tx = fu - x0 as f32;
+        let (wx0, wx1) = if sw_pow2 {
+            ((x0 as usize) & sw_mask, ((x0 + 1) as usize) & sw_mask)
+        } else {
+            (x0.rem_euclid(sw_i) as usize, (x0 + 1).rem_euclid(sw_i) as usize)
+        };
+        x_taps.push((wx0, wx1, tx));
+    }
+    let x_taps_ref = &x_taps;
+    let sdata = &src.data;
     parallel_for(h as usize, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
         for y in y0..y1 {
             let v = (y as f32 + 0.5) * inv_h;
+            let fv = (v - v.floor()) * sh_f - 0.5;
+            let iy0 = fv.floor() as i32;
+            let ty = fv - iy0 as f32;
+            let (wy0, wy1) = if sh_pow2 {
+                ((iy0 as usize) & sh_mask, ((iy0 + 1) as usize) & sh_mask)
+            } else {
+                (iy0.rem_euclid(sh_i) as usize, (iy0 + 1).rem_euclid(sh_i) as usize)
+            };
+            let srow0 = &sdata[wy0 * sw..wy0 * sw + sw];
+            let srow1 = &sdata[wy1 * sw..wy1 * sw + sw];
             let row = y * wu;
-            for x in 0..wu {
-                let u = (x as f32 + 0.5) * inv_w;
-                *dst.add(row + x) = src.sample_wrap(u, v);
+            for (x, &(wx0, wx1, tx)) in x_taps_ref.iter().enumerate() {
+                let c00 = srow0[wx0];
+                let c10 = srow0[wx1];
+                let c01 = srow1[wx0];
+                let c11 = srow1[wx1];
+                let a0 = c00[0] + (c10[0] - c00[0]) * tx;
+                let a1 = c00[1] + (c10[1] - c00[1]) * tx;
+                let a2 = c00[2] + (c10[2] - c00[2]) * tx;
+                let a3 = c00[3] + (c10[3] - c00[3]) * tx;
+                let b0 = c01[0] + (c11[0] - c01[0]) * tx;
+                let b1 = c01[1] + (c11[1] - c01[1]) * tx;
+                let b2 = c01[2] + (c11[2] - c01[2]) * tx;
+                let b3 = c01[3] + (c11[3] - c01[3]) * tx;
+                *dst.add(row + x) = [
+                    a0 + (b0 - a0) * ty,
+                    a1 + (b1 - a1) * ty,
+                    a2 + (b2 - a2) * ty,
+                    a3 + (b3 - a3) * ty,
+                ];
             }
         }
     });
@@ -2356,17 +2599,22 @@ pub fn eval_perlin(w: u32, h: u32, scale: u32, seed: u32) -> Tex2D {
     let grid_ref = grid.as_ref();
     parallel_for(h as usize, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
-        for y in y0..y1 {
-            let v = (y as f32 + 0.5) * inv_h;
-            let row = y * wu;
-            if let Some(g) = grid_ref {
-                let prow = g.row(v);
+        if let Some(g) = grid_ref {
+            let mut prow = g.alloc_row();
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let row = y * wu;
+                g.fill_row(v, &mut prow);
                 for x in 0..wu {
                     let u = (x as f32 + 0.5) * inv_w;
                     let n = prow.sample_u(u);
                     *dst.add(row + x) = [n, n, n, 1.0];
                 }
-            } else {
+            }
+        } else {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let row = y * wu;
                 for x in 0..wu {
                     let u = (x as f32 + 0.5) * inv_w;
                     let n = perlin_2d_tileable(u, v, period, seed);
@@ -2409,13 +2657,18 @@ pub fn eval_fbm(w: u32, h: u32, scale: u32, octaves: u32, persistence: f32, ridg
     let specs_ref = &specs;
     parallel_for(h as usize, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
+        let count = specs_ref.len();
+        let mut rows: [Option<PerlinRow>; 10] = std::array::from_fn(|i| {
+            specs_ref.get(i).and_then(|oct| oct.grid.as_ref().map(PerlinGrid::alloc_row))
+        });
         for y in y0..y1 {
             let v = (y as f32 + 0.5) * inv_h;
             let row = y * wu;
-            let rows: [Option<PerlinRow<'_>>; 10] = std::array::from_fn(|i| {
-                specs_ref.get(i).and_then(|oct| oct.grid.as_ref().map(|g| g.row(v)))
-            });
-            let count = specs_ref.len();
+            for i in 0..count {
+                if let (Some(g), Some(prow)) = (&specs_ref[i].grid, &mut rows[i]) {
+                    g.fill_row(v, prow);
+                }
+            }
             if ridged {
                 for x in 0..wu {
                     let u = (x as f32 + 0.5) * inv_w;
@@ -2490,11 +2743,41 @@ pub fn eval_voronoi(w: u32, h: u32, scale: u32, jitter: f32, mode: VoronoiMode, 
             v
         }
     };
-    let need_d2 = matches!(mode, VoronoiMode::F2 | VoronoiMode::EdgeDistance);
+    let sc_f = sc as f32;
     parallel_for(h as usize, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
+        let fill_sites = |ix: i32, y_rows: &[(i32, i32, usize); 3], py: f32, out_sites: &mut [(f32, f32, i32, i32); 9]| {
+            let x_cols = [
+                (ix - 1, wrap_cell(ix - 1)),
+                (ix, wrap_cell(ix)),
+                (ix + 1, wrap_cell(ix + 1)),
+            ];
+            let mut idx = 0usize;
+            if let Some(tbl) = sites_ref {
+                for &(ny, wy, site_row) in y_rows {
+                    let ny_rel = ny as f32 - py;
+                    for &(nx, wx) in &x_cols {
+                        let [rx, ry] = tbl[site_row + wx as usize];
+                        let dy = ny_rel + ry;
+                        out_sites[idx] = (nx as f32 + rx, dy * dy, wx, wy);
+                        idx += 1;
+                    }
+                }
+            } else {
+                for &(ny, wy, _) in y_rows {
+                    let ny_rel = ny as f32 - py;
+                    for &(nx, wx) in &x_cols {
+                        let rx = hash2_f32(wx, wy, seed) * jit + jit_bias;
+                        let ry = hash2_f32(wx, wy, seed.wrapping_add(1337)) * jit + jit_bias;
+                        let dy = ny_rel + ry;
+                        out_sites[idx] = (nx as f32 + rx, dy * dy, wx, wy);
+                        idx += 1;
+                    }
+                }
+            }
+        };
         for y in y0..y1 {
-            let py = ((y as f32 + 0.5) * inv_h) * sc as f32;
+            let py = ((y as f32 + 0.5) * inv_h) * sc_f;
             let iy = py.floor() as i32;
             let row = y * wu;
             let y_rows = [
@@ -2502,109 +2785,101 @@ pub fn eval_voronoi(w: u32, h: u32, scale: u32, jitter: f32, mode: VoronoiMode, 
                 (iy, wrap_cell(iy), wrap_cell(iy) as usize * scu),
                 (iy + 1, wrap_cell(iy + 1), wrap_cell(iy + 1) as usize * scu),
             ];
-            if let Some(tbl) = sites_ref {
-                if !need_d2 && mode == VoronoiMode::F1 {
+            let mut cached_ix = i32::MIN;
+            let mut cell_sites = [(0.0f32, 0.0f32, 0i32, 0i32); 9];
+            match mode {
+                VoronoiMode::F1 => {
                     for x in 0..wu {
-                        let px = ((x as f32 + 0.5) * inv_w) * sc as f32;
+                        let px = ((x as f32 + 0.5) * inv_w) * sc_f;
                         let ix = px.floor() as i32;
-                        let x_cols = [
-                            (ix - 1, wrap_cell(ix - 1) as usize),
-                            (ix, wrap_cell(ix) as usize),
-                            (ix + 1, wrap_cell(ix + 1) as usize),
-                        ];
+                        if ix != cached_ix {
+                            cached_ix = ix;
+                            fill_sites(ix, &y_rows, py, &mut cell_sites);
+                        }
                         let mut d1_sq = f32::INFINITY;
-                        for &(ny, _, site_row) in &y_rows {
-                            let ny_rel = ny as f32 - py;
-                            for &(nx, wx) in &x_cols {
-                                let [rx, ry] = tbl[site_row + wx];
-                                let dx = (nx as f32 + rx) - px;
-                                let dy = ny_rel + ry;
-                                let d2 = dx * dx + dy * dy;
-                                if d2 < d1_sq {
-                                    d1_sq = d2;
-                                }
+                        for &(sx, dy2, _, _) in &cell_sites {
+                            let dx = sx - px;
+                            let d2 = dx * dx + dy2;
+                            if d2 < d1_sq {
+                                d1_sq = d2;
                             }
                         }
                         let val = d1_sq.sqrt().clamp(0.0, 1.0);
                         *dst.add(row + x) = [val, val, val, 1.0];
                     }
-                    continue;
                 }
-                for x in 0..wu {
-                    let px = ((x as f32 + 0.5) * inv_w) * sc as f32;
-                    let ix = px.floor() as i32;
-                    let x_cols = [
-                        (ix - 1, wrap_cell(ix - 1)),
-                        (ix, wrap_cell(ix)),
-                        (ix + 1, wrap_cell(ix + 1)),
-                    ];
-                    let mut d1_sq = f32::INFINITY;
-                    let mut d2_sq = f32::INFINITY;
-                    let mut best_wx = 0i32;
-                    let mut best_wy = 0i32;
-                    for &(ny, wy, site_row) in &y_rows {
-                        let ny_rel = ny as f32 - py;
-                        for &(nx, wx) in &x_cols {
-                            let [rx, ry] = tbl[site_row + wx as usize];
-                            let dx = (nx as f32 + rx) - px;
-                            let dy = ny_rel + ry;
-                            let d2 = dx * dx + dy * dy;
+                VoronoiMode::F2 => {
+                    for x in 0..wu {
+                        let px = ((x as f32 + 0.5) * inv_w) * sc_f;
+                        let ix = px.floor() as i32;
+                        if ix != cached_ix {
+                            cached_ix = ix;
+                            fill_sites(ix, &y_rows, py, &mut cell_sites);
+                        }
+                        let mut d1_sq = f32::INFINITY;
+                        let mut d2_sq = f32::INFINITY;
+                        for &(sx, dy2, _, _) in &cell_sites {
+                            let dx = sx - px;
+                            let d2 = dx * dx + dy2;
                             if d2 < d1_sq {
                                 d2_sq = d1_sq;
                                 d1_sq = d2;
-                                best_wx = wx;
-                                best_wy = wy;
                             } else if d2 < d2_sq {
                                 d2_sq = d2;
                             }
                         }
+                        let val = d2_sq.sqrt().clamp(0.0, 1.0);
+                        *dst.add(row + x) = [val, val, val, 1.0];
                     }
-                    let val = match mode {
-                        VoronoiMode::F1 => d1_sq.sqrt().clamp(0.0, 1.0),
-                        VoronoiMode::F2 => d2_sq.sqrt().clamp(0.0, 1.0),
-                        VoronoiMode::EdgeDistance => (d2_sq.sqrt() - d1_sq.sqrt()).clamp(0.0, 1.0),
-                        VoronoiMode::CellId => hash2_f32(best_wx, best_wy, seed.wrapping_add(9001)),
-                    };
-                    *dst.add(row + x) = [val, val, val, 1.0];
                 }
-            } else {
-                for x in 0..wu {
-                    let px = ((x as f32 + 0.5) * inv_w) * sc as f32;
-                    let ix = px.floor() as i32;
-                    let x_cols = [
-                        (ix - 1, wrap_cell(ix - 1)),
-                        (ix, wrap_cell(ix)),
-                        (ix + 1, wrap_cell(ix + 1)),
-                    ];
-                    let mut d1_sq = f32::INFINITY;
-                    let mut d2_sq = f32::INFINITY;
-                    let mut best_wx = 0i32;
-                    let mut best_wy = 0i32;
-                    for &(ny, wy, _) in &y_rows {
-                        let ny_rel = ny as f32 - py;
-                        for &(nx, wx) in &x_cols {
-                            let rx = hash2_f32(wx, wy, seed) * jit + jit_bias;
-                            let ry = hash2_f32(wx, wy, seed.wrapping_add(1337)) * jit + jit_bias;
-                            let dx = (nx as f32 + rx) - px;
-                            let dy = ny_rel + ry;
-                            let d2 = dx * dx + dy * dy;
+                VoronoiMode::EdgeDistance => {
+                    for x in 0..wu {
+                        let px = ((x as f32 + 0.5) * inv_w) * sc_f;
+                        let ix = px.floor() as i32;
+                        if ix != cached_ix {
+                            cached_ix = ix;
+                            fill_sites(ix, &y_rows, py, &mut cell_sites);
+                        }
+                        let mut d1_sq = f32::INFINITY;
+                        let mut d2_sq = f32::INFINITY;
+                        for &(sx, dy2, _, _) in &cell_sites {
+                            let dx = sx - px;
+                            let d2 = dx * dx + dy2;
                             if d2 < d1_sq {
                                 d2_sq = d1_sq;
                                 d1_sq = d2;
-                                best_wx = wx;
-                                best_wy = wy;
                             } else if d2 < d2_sq {
                                 d2_sq = d2;
                             }
                         }
+                        let val = (d2_sq.sqrt() - d1_sq.sqrt()).clamp(0.0, 1.0);
+                        *dst.add(row + x) = [val, val, val, 1.0];
                     }
-                    let val = match mode {
-                        VoronoiMode::F1 => d1_sq.sqrt().clamp(0.0, 1.0),
-                        VoronoiMode::F2 => d2_sq.sqrt().clamp(0.0, 1.0),
-                        VoronoiMode::EdgeDistance => (d2_sq.sqrt() - d1_sq.sqrt()).clamp(0.0, 1.0),
-                        VoronoiMode::CellId => hash2_f32(best_wx, best_wy, seed.wrapping_add(9001)),
-                    };
-                    *dst.add(row + x) = [val, val, val, 1.0];
+                }
+                VoronoiMode::CellId => {
+                    let id_seed = seed.wrapping_add(9001);
+                    for x in 0..wu {
+                        let px = ((x as f32 + 0.5) * inv_w) * sc_f;
+                        let ix = px.floor() as i32;
+                        if ix != cached_ix {
+                            cached_ix = ix;
+                            fill_sites(ix, &y_rows, py, &mut cell_sites);
+                        }
+                        let mut d1_sq = f32::INFINITY;
+                        let mut best_wx = 0i32;
+                        let mut best_wy = 0i32;
+                        for &(sx, dy2, wx, wy) in &cell_sites {
+                            let dx = sx - px;
+                            let d2 = dx * dx + dy2;
+                            if d2 < d1_sq {
+                                d1_sq = d2;
+                                best_wx = wx;
+                                best_wy = wy;
+                            }
+                        }
+                        let val = hash2_f32(best_wx, best_wy, id_seed);
+                        *dst.add(row + x) = [val, val, val, 1.0];
+                    }
                 }
             }
         }
@@ -2675,6 +2950,10 @@ pub fn eval_tile_generator(
             let row_shift = (ri as f32 * offset_row).rem_euclid(1.0);
             let tile_row = ri as usize * cols_u;
             let ly_c = ly - 0.5;
+            let mut last_ci = i32::MIN;
+            let mut tile_lum = 1.0f32;
+            let mut tile_sc_x = 0.0f32;
+            let mut tile_ly_term = 0.0f32;
             for x in 0..wu {
                 let mut fx = ((x as f32 + 0.5) * inv_w) * cx + row_shift;
                 if fx >= cx { fx -= cx; }
@@ -2685,16 +2964,22 @@ pub fn eval_tile_generator(
                     0.0
                 } else {
                     let shape = (dx * inv_bev).clamp(0.0, 1.0).min(by);
-                    let [lum, sc_x, sc_y] = match tile_props_ref {
-                        Some(tbl) => tbl[tile_row + ci as usize],
-                        None => {
-                            let lum = 1.0 - lum_rand * hash2_f32(ci, ri, seed);
-                            let (s, c) = (hash2_f32(ci, ri, seed.wrapping_add(41)) * std::f32::consts::TAU).sin_cos();
-                            [lum, c * slope_rand, s * slope_rand]
-                        }
-                    };
-                    let tilt = (lx - 0.5) * sc_x + ly_c * sc_y;
-                    (shape * (lum + tilt)).clamp(0.0, 1.0)
+                    if ci != last_ci {
+                        last_ci = ci;
+                        let [lum, sc_x, sc_y] = match tile_props_ref {
+                            Some(tbl) => tbl[tile_row + ci as usize],
+                            None => {
+                                let lum = 1.0 - lum_rand * hash2_f32(ci, ri, seed);
+                                let (s, c) = (hash2_f32(ci, ri, seed.wrapping_add(41)) * std::f32::consts::TAU).sin_cos();
+                                [lum, c * slope_rand, s * slope_rand]
+                            }
+                        };
+                        tile_lum = lum;
+                        tile_sc_x = sc_x;
+                        tile_ly_term = ly_c * sc_y;
+                    }
+                    let tilt = (lx - 0.5) * tile_sc_x + tile_ly_term;
+                    (shape * (tile_lum + tilt)).clamp(0.0, 1.0)
                 };
                 *dst.add(row + x) = [val, val, val, 1.0];
             }
@@ -3196,6 +3481,27 @@ pub fn eval_gradient_map(src: &Tex2D, stops: &[(f32, [f32; 4])]) -> Tex2D {
         Tex2D::new(src.width, src.height, [0.0; 4])
     };
     let dst_p = out.data.as_mut_ptr() as usize;
+    if sorted.len() == 2 {
+        let (t0, c0) = sorted[0];
+        let (t1, c1) = sorted[1];
+        let inv = inv_spans[0];
+        let dc = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2], c1[3] - c0[3]];
+        parallel_for(src.data.len(), 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for i in s..e {
+                let t = lum([src.data[i][0], src.data[i][1], src.data[i][2]]).clamp(0.0, 1.0);
+                *dst.add(i) = if t <= t0 {
+                    c0
+                } else if t >= t1 {
+                    c1
+                } else {
+                    let u = (t - t0) * inv;
+                    [c0[0] + dc[0] * u, c0[1] + dc[1] * u, c0[2] + dc[2] * u, c0[3] + dc[3] * u]
+                };
+            }
+        });
+        return out;
+    }
     parallel_for(src.data.len(), 4096, |s, e| unsafe {
         let dst = dst_p as *mut [f32; 4];
         for i in s..e {
@@ -3483,27 +3789,55 @@ pub fn eval_directional_blur(src: &Tex2D, length: f32, angle_rad: f32) -> Tex2D 
     let dx = ca * inv_w;
     let dy = sa * inv_h;
     let steps_f = steps as f32;
+    let pow2 = w.is_power_of_two() && h.is_power_of_two();
+    let w_shift = w.trailing_zeros();
+    let w_mask = w.wrapping_sub(1);
+    let h_mask = h.wrapping_sub(1);
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = out_p as *mut [f32; 4];
-        for y in y0..y1 {
-            let v = (y as f32 + 0.5) * inv_h;
-            let start_v = v - dy * steps_f;
-            let row = y * w;
-            for x in 0..w {
-                let u = (x as f32 + 0.5) * inv_w;
-                let mut su = u - dx * steps_f;
-                let mut sv = start_v;
-                let mut acc = [0.0f32; 4];
-                for _ in -steps..=steps {
-                    let c = src.sample_wrap(su, sv);
-                    acc[0] += c[0];
-                    acc[1] += c[1];
-                    acc[2] += c[2];
-                    acc[3] += c[3];
-                    su += dx;
-                    sv += dy;
+        if pow2 {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let start_v = v - dy * steps_f;
+                let row = y * w;
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) * inv_w;
+                    let mut su = u - dx * steps_f;
+                    let mut sv = start_v;
+                    let mut acc = [0.0f32; 4];
+                    for _ in -steps..=steps {
+                        let c = src.sample_wrap_pow2(su, sv, w_shift, w_mask, h_mask);
+                        acc[0] += c[0];
+                        acc[1] += c[1];
+                        acc[2] += c[2];
+                        acc[3] += c[3];
+                        su += dx;
+                        sv += dy;
+                    }
+                    *dst.add(row + x) = [acc[0] * norm, acc[1] * norm, acc[2] * norm, acc[3] * norm];
                 }
-                *dst.add(row + x) = [acc[0] * norm, acc[1] * norm, acc[2] * norm, acc[3] * norm];
+            }
+        } else {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let start_v = v - dy * steps_f;
+                let row = y * w;
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) * inv_w;
+                    let mut su = u - dx * steps_f;
+                    let mut sv = start_v;
+                    let mut acc = [0.0f32; 4];
+                    for _ in -steps..=steps {
+                        let c = src.sample_wrap(su, sv);
+                        acc[0] += c[0];
+                        acc[1] += c[1];
+                        acc[2] += c[2];
+                        acc[3] += c[3];
+                        su += dx;
+                        sv += dy;
+                    }
+                    *dst.add(row + x) = [acc[0] * norm, acc[1] * norm, acc[2] * norm, acc[3] * norm];
+                }
             }
         }
     });
@@ -3556,10 +3890,41 @@ pub fn eval_slope_blur(src: &Tex2D, slope: &Tex2D, intensity: f32, samples: u32,
             }
         });
         let grad_ref = &grad;
+        let pow2 = w.is_power_of_two() && h.is_power_of_two();
+        let w_shift = w.trailing_zeros();
+        let w_mask = w - 1;
+        let h_mask = h - 1;
         parallel_for(h, 16, |y0, y1| unsafe {
             let dst = out_p as *mut [f32; 4];
-            match mode {
-                SlopeBlurMode::Blur => {
+            match (mode, pow2) {
+                (SlopeBlurMode::Blur, true) => {
+                    for y in y0..y1 {
+                        let v0 = (y as f32 + 0.5) * inv_h;
+                        let row = y * w;
+                        for x in 0..w {
+                            let mut cu = (x as f32 + 0.5) * inv_w;
+                            let mut cv = v0;
+                            let mut acc = src.data[row + x];
+                            for _ in 0..n_samp {
+                                let [gx, gy] = grad_ref.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                cu += gx * step_scale;
+                                cv += gy * step_scale;
+                                let s = src.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                acc[0] += s[0];
+                                acc[1] += s[1];
+                                acc[2] += s[2];
+                                acc[3] += s[3];
+                            }
+                            *dst.add(row + x) = [
+                                acc[0] * inv_blur,
+                                acc[1] * inv_blur,
+                                acc[2] * inv_blur,
+                                acc[3] * inv_blur,
+                            ];
+                        }
+                    }
+                }
+                (SlopeBlurMode::Blur, false) => {
                     for y in y0..y1 {
                         let v0 = (y as f32 + 0.5) * inv_h;
                         let row = y * w;
@@ -3586,7 +3951,28 @@ pub fn eval_slope_blur(src: &Tex2D, slope: &Tex2D, intensity: f32, samples: u32,
                         }
                     }
                 }
-                SlopeBlurMode::Min => {
+                (SlopeBlurMode::Min, true) => {
+                    for y in y0..y1 {
+                        let v0 = (y as f32 + 0.5) * inv_h;
+                        let row = y * w;
+                        for x in 0..w {
+                            let mut cu = (x as f32 + 0.5) * inv_w;
+                            let mut cv = v0;
+                            let mut acc = src.data[row + x];
+                            for _ in 0..n_samp {
+                                let [gx, gy] = grad_ref.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                cu += gx * step_scale;
+                                cv += gy * step_scale;
+                                let s = src.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                acc[0] = acc[0].min(s[0]);
+                                acc[1] = acc[1].min(s[1]);
+                                acc[2] = acc[2].min(s[2]);
+                            }
+                            *dst.add(row + x) = acc;
+                        }
+                    }
+                }
+                (SlopeBlurMode::Min, false) => {
                     for y in y0..y1 {
                         let v0 = (y as f32 + 0.5) * inv_h;
                         let row = y * w;
@@ -3607,7 +3993,28 @@ pub fn eval_slope_blur(src: &Tex2D, slope: &Tex2D, intensity: f32, samples: u32,
                         }
                     }
                 }
-                SlopeBlurMode::Max => {
+                (SlopeBlurMode::Max, true) => {
+                    for y in y0..y1 {
+                        let v0 = (y as f32 + 0.5) * inv_h;
+                        let row = y * w;
+                        for x in 0..w {
+                            let mut cu = (x as f32 + 0.5) * inv_w;
+                            let mut cv = v0;
+                            let mut acc = src.data[row + x];
+                            for _ in 0..n_samp {
+                                let [gx, gy] = grad_ref.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                cu += gx * step_scale;
+                                cv += gy * step_scale;
+                                let s = src.sample_wrap_pow2(cu, cv, w_shift, w_mask, h_mask);
+                                acc[0] = acc[0].max(s[0]);
+                                acc[1] = acc[1].max(s[1]);
+                                acc[2] = acc[2].max(s[2]);
+                            }
+                            *dst.add(row + x) = acc;
+                        }
+                    }
+                }
+                (SlopeBlurMode::Max, false) => {
                     for y in y0..y1 {
                         let v0 = (y as f32 + 0.5) * inv_h;
                         let row = y * w;
@@ -3679,20 +4086,63 @@ pub fn eval_warp(src: &Tex2D, gradient: &Tex2D, intensity: f32) -> Tex2D {
     let str = intensity * 0.25;
     if gradient.width == src.width && gradient.height == src.height && w > 0 && h > 0 {
         let gdata = &gradient.data;
+        let pow2 = w.is_power_of_two() && h.is_power_of_two();
+        let w_shift = w.trailing_zeros();
+        let w_mask = w - 1;
+        let h_mask = h - 1;
         parallel_for(h, 16, |y0, y1| unsafe {
             let dst = out_p as *mut [f32; 4];
-            for y in y0..y1 {
-                let v = (y as f32 + 0.5) * inv_h;
-                let row = y * w;
-                let row_u = (if y == 0 { h - 1 } else { y - 1 }) * w;
-                let row_d = (if y + 1 == h { 0 } else { y + 1 }) * w;
-                for x in 0..w {
-                    let u = (x as f32 + 0.5) * inv_w;
-                    let xl = if x == 0 { w - 1 } else { x - 1 };
-                    let xr = if x + 1 == w { 0 } else { x + 1 };
-                    let gx = gdata[row + xr][0] - gdata[row + xl][0];
-                    let gy = gdata[row_d + x][0] - gdata[row_u + x][0];
-                    *dst.add(row + x) = src.sample_wrap(u + gx * str, v + gy * str);
+            if pow2 {
+                for y in y0..y1 {
+                    let v = (y as f32 + 0.5) * inv_h;
+                    let row = y * w;
+                    let row_u = (if y == 0 { h - 1 } else { y - 1 }) * w;
+                    let row_d = (if y + 1 == h { 0 } else { y + 1 }) * w;
+                    if w == 1 {
+                        let gy = gdata[row_d][0] - gdata[row_u][0];
+                        *dst.add(row) = src.sample_wrap_pow2(0.5 * inv_w, v + gy * str, w_shift, w_mask, h_mask);
+                    } else {
+                        let last = w - 1;
+                        let gx0 = gdata[row + 1][0] - gdata[row + last][0];
+                        let gy0 = gdata[row_d][0] - gdata[row_u][0];
+                        *dst.add(row) = src.sample_wrap_pow2(0.5 * inv_w + gx0 * str, v + gy0 * str, w_shift, w_mask, h_mask);
+                        for x in 1..last {
+                            let u = (x as f32 + 0.5) * inv_w;
+                            let gx = gdata[row + x + 1][0] - gdata[row + x - 1][0];
+                            let gy = gdata[row_d + x][0] - gdata[row_u + x][0];
+                            *dst.add(row + x) = src.sample_wrap_pow2(u + gx * str, v + gy * str, w_shift, w_mask, h_mask);
+                        }
+                        let u_last = (last as f32 + 0.5) * inv_w;
+                        let gxl = gdata[row][0] - gdata[row + last - 1][0];
+                        let gyl = gdata[row_d + last][0] - gdata[row_u + last][0];
+                        *dst.add(row + last) = src.sample_wrap_pow2(u_last + gxl * str, v + gyl * str, w_shift, w_mask, h_mask);
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    let v = (y as f32 + 0.5) * inv_h;
+                    let row = y * w;
+                    let row_u = (if y == 0 { h - 1 } else { y - 1 }) * w;
+                    let row_d = (if y + 1 == h { 0 } else { y + 1 }) * w;
+                    if w == 1 {
+                        let gy = gdata[row_d][0] - gdata[row_u][0];
+                        *dst.add(row) = src.sample_wrap(0.5 * inv_w, v + gy * str);
+                    } else {
+                        let last = w - 1;
+                        let gx0 = gdata[row + 1][0] - gdata[row + last][0];
+                        let gy0 = gdata[row_d][0] - gdata[row_u][0];
+                        *dst.add(row) = src.sample_wrap(0.5 * inv_w + gx0 * str, v + gy0 * str);
+                        for x in 1..last {
+                            let u = (x as f32 + 0.5) * inv_w;
+                            let gx = gdata[row + x + 1][0] - gdata[row + x - 1][0];
+                            let gy = gdata[row_d + x][0] - gdata[row_u + x][0];
+                            *dst.add(row + x) = src.sample_wrap(u + gx * str, v + gy * str);
+                        }
+                        let u_last = (last as f32 + 0.5) * inv_w;
+                        let gxl = gdata[row][0] - gdata[row + last - 1][0];
+                        let gyl = gdata[row_d + last][0] - gdata[row_u + last][0];
+                        *dst.add(row + last) = src.sample_wrap(u_last + gxl * str, v + gyl * str);
+                    }
                 }
             }
         });
@@ -3726,15 +4176,31 @@ pub fn eval_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity: f32,
     let inv_h = 1.0 / src.height as f32;
     let dx = angle_rad.cos() * intensity * 0.1;
     let dy = angle_rad.sin() * intensity * 0.1;
+    let pow2 = w.is_power_of_two() && h.is_power_of_two();
+    let w_shift = w.trailing_zeros();
+    let w_mask = w - 1;
+    let h_mask = h - 1;
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = out_p as *mut [f32; 4];
-        for y in y0..y1 {
-            let v = (y as f32 + 0.5) * inv_h;
-            let row = y * w;
-            for x in 0..w {
-                let u = (x as f32 + 0.5) * inv_w;
-                let k = intensity_map.data[row + x][0] - 0.5;
-                *dst.add(row + x) = src.sample_wrap(u + dx * k, v + dy * k);
+        if pow2 {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let row = y * w;
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) * inv_w;
+                    let k = intensity_map.data[row + x][0] - 0.5;
+                    *dst.add(row + x) = src.sample_wrap_pow2(u + dx * k, v + dy * k, w_shift, w_mask, h_mask);
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h;
+                let row = y * w;
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) * inv_w;
+                    let k = intensity_map.data[row + x][0] - 0.5;
+                    *dst.add(row + x) = src.sample_wrap(u + dx * k, v + dy * k);
+                }
             }
         }
     });
@@ -3757,17 +4223,100 @@ pub fn eval_transform_2d(src: &Tex2D, scale: [f32; 2], rotate_rad: f32, offset: 
     let u0 = 0.5 * inv_w - 0.5 - offset[0];
     let du_x = ca * sx * inv_w;
     let dv_x = sa * sy * inv_w;
+    if sa == 0.0 {
+        let w_pow2 = w.is_power_of_two();
+        let w_mask = w.wrapping_sub(1);
+        let wi = w as i32;
+        let h_pow2 = h.is_power_of_two();
+        let h_mask = h.wrapping_sub(1);
+        let hi = h as i32;
+        let w_f = w as f32;
+        let h_f = h as f32;
+        let mut x_taps = Vec::with_capacity(w);
+        let mut ru = u0 * ca * sx + 0.5;
+        for _ in 0..w {
+            let fu = (ru - ru.floor()) * w_f - 0.5;
+            let x0 = fu.floor() as i32;
+            let tx = fu - x0 as f32;
+            let (wx0, wx1) = if w_pow2 {
+                ((x0 as usize) & w_mask, ((x0 + 1) as usize) & w_mask)
+            } else {
+                (x0.rem_euclid(wi) as usize, (x0 + 1).rem_euclid(wi) as usize)
+            };
+            x_taps.push((wx0, wx1, tx));
+            ru += du_x;
+        }
+        let x_taps_ref = &x_taps;
+        let sdata = &src.data;
+        parallel_for(h, 16, |y0, y1| unsafe {
+            let dst = out_p as *mut [f32; 4];
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h - 0.5 - offset[1];
+                let rv = v * ca * sy + 0.5;
+                let fv = (rv - rv.floor()) * h_f - 0.5;
+                let iy0 = fv.floor() as i32;
+                let ty = fv - iy0 as f32;
+                let (wy0, wy1) = if h_pow2 {
+                    ((iy0 as usize) & h_mask, ((iy0 + 1) as usize) & h_mask)
+                } else {
+                    (iy0.rem_euclid(hi) as usize, (iy0 + 1).rem_euclid(hi) as usize)
+                };
+                let srow0 = &sdata[wy0 * w..wy0 * w + w];
+                let srow1 = &sdata[wy1 * w..wy1 * w + w];
+                let row = y * w;
+                for (x, &(wx0, wx1, tx)) in x_taps_ref.iter().enumerate() {
+                    let c00 = srow0[wx0];
+                    let c10 = srow0[wx1];
+                    let c01 = srow1[wx0];
+                    let c11 = srow1[wx1];
+                    let a0 = c00[0] + (c10[0] - c00[0]) * tx;
+                    let a1 = c00[1] + (c10[1] - c00[1]) * tx;
+                    let a2 = c00[2] + (c10[2] - c00[2]) * tx;
+                    let a3 = c00[3] + (c10[3] - c00[3]) * tx;
+                    let b0 = c01[0] + (c11[0] - c01[0]) * tx;
+                    let b1 = c01[1] + (c11[1] - c01[1]) * tx;
+                    let b2 = c01[2] + (c11[2] - c01[2]) * tx;
+                    let b3 = c01[3] + (c11[3] - c01[3]) * tx;
+                    *dst.add(row + x) = [
+                        a0 + (b0 - a0) * ty,
+                        a1 + (b1 - a1) * ty,
+                        a2 + (b2 - a2) * ty,
+                        a3 + (b3 - a3) * ty,
+                    ];
+                }
+            }
+        });
+        return out;
+    }
+    let pow2 = w.is_power_of_two() && h.is_power_of_two();
+    let w_shift = w.trailing_zeros();
+    let w_mask = w.wrapping_sub(1);
+    let h_mask = h.wrapping_sub(1);
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = out_p as *mut [f32; 4];
-        for y in y0..y1 {
-            let v = (y as f32 + 0.5) * inv_h - 0.5 - offset[1];
-            let mut ru = (u0 * ca - v * sa) * sx + 0.5;
-            let mut rv = (u0 * sa + v * ca) * sy + 0.5;
-            let row = y * w;
-            for x in 0..w {
-                *dst.add(row + x) = src.sample_wrap(ru, rv);
-                ru += du_x;
-                rv += dv_x;
+        if pow2 {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h - 0.5 - offset[1];
+                let mut ru = (u0 * ca - v * sa) * sx + 0.5;
+                let mut rv = (u0 * sa + v * ca) * sy + 0.5;
+                let row = y * w;
+                for x in 0..w {
+                    *dst.add(row + x) = src.sample_wrap_pow2(ru, rv, w_shift, w_mask, h_mask);
+                    ru += du_x;
+                    rv += dv_x;
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                let v = (y as f32 + 0.5) * inv_h - 0.5 - offset[1];
+                let mut ru = (u0 * ca - v * sa) * sx + 0.5;
+                let mut rv = (u0 * sa + v * ca) * sy + 0.5;
+                let row = y * w;
+                for x in 0..w {
+                    *dst.add(row + x) = src.sample_wrap(ru, rv);
+                    ru += du_x;
+                    rv += dv_x;
+                }
             }
         }
     });
@@ -3791,11 +4340,9 @@ pub fn eval_bevel(src: &Tex2D, distance: f32, smooth: f32) -> Tex2D {
     let n_strips = w.div_ceil(STRIP);
     parallel_for(n_strips, 1, |s0, s1| unsafe {
         let cd = col_d_p as *mut f32;
-        let mut f_buf = vec![0.0f32; STRIP * h];
+        let mut mask_buf = vec![0u8; STRIP * h];
         let mut d_buf = vec![0.0f32; STRIP * h];
-        let mut arg = vec![0usize; h];
-        let mut v = vec![0usize; h];
-        let mut z = vec![0.0f32; h + 1];
+        let mut scratch = vec![0i32; h];
         for s in s0..s1 {
             let x_beg = s * STRIP;
             let len = (w - x_beg).min(STRIP);
@@ -3803,12 +4350,12 @@ pub fn eval_bevel(src: &Tex2D, distance: f32, smooth: f32) -> Tex2D {
             for y in 0..h {
                 let srow = &src.data[y * w + x_beg..y * w + x_beg + len];
                 for lane in 0..len {
-                    f_buf[lane * h + y] = if srow[lane][0] < 0.5 { 0.0 } else { inf };
+                    mask_buf[lane * h + y] = u8::from(srow[lane][0] < 0.5);
                 }
             }
             for lane in 0..len {
                 let off = lane * h;
-                edt_1d(&f_buf[off..off + h], &mut d_buf[off..off + h], &mut arg, &mut v, &mut z);
+                edt_1d_binary(&mask_buf[off..off + h], &mut d_buf[off..off + h], None, &mut scratch, inf);
             }
             // Row-major scatter writes full 64-byte cache lines into `col_d`.
             for y in 0..h {
@@ -3862,17 +4409,8 @@ pub fn eval_height_to_normal(src: &Tex2D, strength: f32) -> Tex2D {
     let st = strength * 0.25;
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = out_p as *mut [f32; 4];
-        let shade = |r_up: &[[f32; 4]], r_md: &[[f32; 4]], r_dn: &[[f32; 4]], x: usize, xl: usize, xr: usize| -> [f32; 4] {
-            let tl = r_up[xl][0];
-            let t = r_up[x][0];
-            let tr = r_up[xr][0];
-            let l = r_md[xl][0];
-            let r = r_md[xr][0];
-            let bl = r_dn[xl][0];
-            let b = r_dn[x][0];
-            let br = r_dn[xr][0];
-            let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
-            let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+        #[inline(always)]
+        fn normal_from_grad(dx: f32, dy: f32, st: f32) -> [f32; 4] {
             if dx == 0.0 && dy == 0.0 {
                 return [0.5, 0.5, 1.0, 1.0];
             }
@@ -3880,7 +4418,7 @@ pub fn eval_height_to_normal(src: &Tex2D, strength: f32) -> Tex2D {
             let ny = -dy * st;
             let inv_len = 0.5 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
             [nx * inv_len + 0.5, ny * inv_len + 0.5, inv_len + 0.5, 1.0]
-        };
+        }
         for y in y0..y1 {
             let ym1 = if y == 0 { h - 1 } else { y - 1 };
             let yp1 = if y + 1 >= h { 0 } else { y + 1 };
@@ -3889,14 +4427,37 @@ pub fn eval_height_to_normal(src: &Tex2D, strength: f32) -> Tex2D {
             let r_dn = &src.data[yp1 * w..yp1 * w + w];
             let row = y * w;
             if w == 1 {
-                *dst.add(row) = shade(r_up, r_md, r_dn, 0, 0, 0);
+                let (t, b) = (r_up[0][0], r_dn[0][0]);
+                let dy = (3.0 * b + 10.0 * b + 3.0 * b) - (3.0 * t + 10.0 * t + 3.0 * t);
+                *dst.add(row) = normal_from_grad(0.0, dy, st);
             } else {
                 let last = w - 1;
-                *dst.add(row) = shade(r_up, r_md, r_dn, 0, last, 1);
-                for x in 1..last {
-                    *dst.add(row + x) = shade(r_up, r_md, r_dn, x, x - 1, x + 1);
+                let (mut tl, mut l, mut bl) = (r_up[last][0], r_md[last][0], r_dn[last][0]);
+                let (mut t, mut c, mut b) = (r_up[0][0], r_md[0][0], r_dn[0][0]);
+                let mut col_prev = 3.0 * tl + 10.0 * l + 3.0 * bl;
+                let mut col_cur = 3.0 * t + 10.0 * c + 3.0 * b;
+                let col_first = col_cur;
+                let (tr0, r0, br0) = (r_up[0][0], r_md[0][0], r_dn[0][0]);
+                let _ = r0;
+                for x in 0..last {
+                    let (tr, r, br) = (r_up[x + 1][0], r_md[x + 1][0], r_dn[x + 1][0]);
+                    let col_next = 3.0 * tr + 10.0 * r + 3.0 * br;
+                    let dx = col_next - col_prev;
+                    let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                    *dst.add(row + x) = normal_from_grad(dx, dy, st);
+                    tl = t;
+                    l = c;
+                    bl = b;
+                    t = tr;
+                    c = r;
+                    b = br;
+                    col_prev = col_cur;
+                    col_cur = col_next;
                 }
-                *dst.add(row + last) = shade(r_up, r_md, r_dn, last, last - 1, 0);
+                let _ = (l, c);
+                let dx = col_first - col_prev;
+                let dy = (3.0 * bl + 10.0 * b + 3.0 * br0) - (3.0 * tl + 10.0 * t + 3.0 * tr0);
+                *dst.add(row + last) = normal_from_grad(dx, dy, st);
             }
         }
     });
@@ -3922,13 +4483,22 @@ pub fn eval_curvature_from_normal(src: &Tex2D, intensity: f32) -> Tex2D {
             let r_md = &src.data[y * w..y * w + w];
             let r_dn = &src.data[yp1 * w..yp1 * w + w];
             let row = y * w;
-            for x in 0..w {
-                let xl = if x == 0 { w - 1 } else { x - 1 };
-                let xr = if x + 1 >= w { 0 } else { x + 1 };
-                let dx = r_md[xr][0] - r_md[xl][0];
-                let dy = r_dn[x][1] - r_up[x][1];
-                let c = (0.5 + (dx + dy) * scale).clamp(0.0, 1.0);
-                *dst.add(row + x) = [c, c, c, 1.0];
+            if w == 1 {
+                let dy = r_dn[0][1] - r_up[0][1];
+                let c = (0.5 + dy * scale).clamp(0.0, 1.0);
+                *dst.add(row) = [c, c, c, 1.0];
+            } else {
+                let last = w - 1;
+                let c0 = (0.5 + ((r_md[1][0] - r_md[last][0]) + (r_dn[0][1] - r_up[0][1])) * scale).clamp(0.0, 1.0);
+                *dst.add(row) = [c0, c0, c0, 1.0];
+                for x in 1..last {
+                    let dx = r_md[x + 1][0] - r_md[x - 1][0];
+                    let dy = r_dn[x][1] - r_up[x][1];
+                    let c = (0.5 + (dx + dy) * scale).clamp(0.0, 1.0);
+                    *dst.add(row + x) = [c, c, c, 1.0];
+                }
+                let cl = (0.5 + ((r_md[0][0] - r_md[last - 1][0]) + (r_dn[last][1] - r_up[last][1])) * scale).clamp(0.0, 1.0);
+                *dst.add(row + last) = [cl, cl, cl, 1.0];
             }
         }
     });
@@ -4191,37 +4761,58 @@ pub fn eval_height_to_normal_rect(src: &Tex2D, dst: &mut Tex2D, rect: [u32; 4], 
     let dst_p = dst.data.as_mut_ptr() as usize;
     let src_data = &src.data;
     let st = strength * 0.25;
+    let x0u = x0 as usize;
+    let x1u = x1 as usize;
     let run_rows = |r0: usize, r1: usize| unsafe {
         let dptr = dst_p as *mut [f32; 4];
+        #[inline(always)]
+        fn normal_from_grad(dx: f32, dy: f32, st: f32) -> [f32; 4] {
+            if dx == 0.0 && dy == 0.0 {
+                return [0.5, 0.5, 1.0, 1.0];
+            }
+            let nx = -dx * st;
+            let ny = -dy * st;
+            let inv_len = 0.5 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
+            [nx * inv_len + 0.5, ny * inv_len + 0.5, inv_len + 0.5, 1.0]
+        }
+        let inner_end = x1u.min(w.saturating_sub(1));
         for ry in r0..r1 {
             let y = y0 as usize + ry;
             let ym1 = if y == 0 { h - 1 } else { y - 1 };
             let yp1 = if y + 1 >= h { 0 } else { y + 1 };
-            let row_m = ym1 * w;
+            let r_up = &src_data[ym1 * w..ym1 * w + w];
+            let r_md = &src_data[y * w..y * w + w];
+            let r_dn = &src_data[yp1 * w..yp1 * w + w];
             let row = y * w;
-            let row_p = yp1 * w;
-            for x in (x0 as usize)..(x1 as usize) {
-                let xm1 = if x == 0 { w - 1 } else { x - 1 };
-                let xp1 = if x + 1 >= w { 0 } else { x + 1 };
-                let tl = src_data[row_m + xm1][0];
-                let t = src_data[row_m + x][0];
-                let tr = src_data[row_m + xp1][0];
-                let l = src_data[row + xm1][0];
-                let r = src_data[row + xp1][0];
-                let bl = src_data[row_p + xm1][0];
-                let b = src_data[row_p + x][0];
-                let br = src_data[row_p + xp1][0];
-                let dx = (3.0 * tr + 10.0 * r + 3.0 * br) - (3.0 * tl + 10.0 * l + 3.0 * bl);
+            let xl0 = if x0u == 0 { w - 1 } else { x0u - 1 };
+            let (mut tl, mut l, mut bl) = (r_up[xl0][0], r_md[xl0][0], r_dn[xl0][0]);
+            let (mut t, mut c, mut b) = (r_up[x0u][0], r_md[x0u][0], r_dn[x0u][0]);
+            let mut col_prev = 3.0 * tl + 10.0 * l + 3.0 * bl;
+            let mut col_cur = 3.0 * t + 10.0 * c + 3.0 * b;
+            for x in x0u..inner_end {
+                let (tr, r, br) = (r_up[x + 1][0], r_md[x + 1][0], r_dn[x + 1][0]);
+                let col_next = 3.0 * tr + 10.0 * r + 3.0 * br;
+                let dx = col_next - col_prev;
                 let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
-                if dx == 0.0 && dy == 0.0 {
-                    *dptr.add(row + x) = [0.5, 0.5, 1.0, 1.0];
-                    continue;
-                }
-                let nx = -dx * st;
-                let ny = -dy * st;
-                let inv_len = 0.5 / (nx * nx + ny * ny + 1.0).sqrt().max(1e-6);
-                *dptr.add(row + x) = [nx * inv_len + 0.5, ny * inv_len + 0.5, inv_len + 0.5, 1.0];
+                *dptr.add(row + x) = normal_from_grad(dx, dy, st);
+                tl = t;
+                l = c;
+                bl = b;
+                t = tr;
+                c = r;
+                b = br;
+                col_prev = col_cur;
+                col_cur = col_next;
             }
+            if x1u == w && x0u < w {
+                let last = w - 1;
+                let (tr, r, br) = (r_up[0][0], r_md[0][0], r_dn[0][0]);
+                let col_next = 3.0 * tr + 10.0 * r + 3.0 * br;
+                let dx = col_next - col_prev;
+                let dy = (3.0 * bl + 10.0 * b + 3.0 * br) - (3.0 * tl + 10.0 * t + 3.0 * tr);
+                *dptr.add(row + last) = normal_from_grad(dx, dy, st);
+            }
+            let _ = (l, c, col_cur);
         }
     };
     if dirty_px >= 4_096 {
@@ -4616,17 +5207,80 @@ pub fn eval_flood_fill_position(ff: &Tex2D) -> Tex2D {
     })
 }
 
+/// Division-free exact 1D squared Euclidean Distance Transform for binary `{0, inf}` inputs
+/// (matches `edt_1d` bit-for-bit including left tie-breaking on `arg`).
+fn edt_1d_binary(seeds: &[u8], d: &mut [f32], mut arg: Option<&mut [u32]>, dists_i: &mut [i32], inf: f32) {
+    let n = seeds.len();
+    if n == 0 {
+        return;
+    }
+    let mut last_seed: i32 = -1;
+    for y in 0..n {
+        if seeds[y] != 0 {
+            last_seed = y as i32;
+            dists_i[y] = 0;
+            if let Some(a) = arg.as_deref_mut() {
+                a[y] = y as u32;
+            }
+        } else if last_seed >= 0 {
+            dists_i[y] = y as i32 - last_seed;
+            if let Some(a) = arg.as_deref_mut() {
+                a[y] = last_seed as u32;
+            }
+        } else {
+            dists_i[y] = i32::MAX;
+        }
+    }
+    if last_seed < 0 {
+        d.fill(inf);
+        if let Some(a) = arg {
+            a.fill(0);
+        }
+        return;
+    }
+    let mut next_seed: i32 = -1;
+    for y in (0..n).rev() {
+        if seeds[y] != 0 {
+            next_seed = y as i32;
+            d[y] = 0.0;
+        } else {
+            let mut best = dists_i[y];
+            if next_seed >= 0 {
+                let right = next_seed - y as i32;
+                if right < best {
+                    best = right;
+                    if let Some(a) = arg.as_deref_mut() {
+                        a[y] = next_seed as u32;
+                    }
+                }
+            }
+            d[y] = (best as f32) * (best as f32);
+        }
+    }
+}
+
 /// Exact O(W*H) 2D Euclidean Distance Transform (Felzenszwalb-Huttenlocher 1D parabola envelope)!
 fn edt_1d(f: &[f32], d: &mut [f32], arg: &mut [usize], v: &mut [usize], z: &mut [f32]) {
+    const INF_CUTOFF: f32 = 1e11;
     let n = f.len();
+    let Some(first) = f.iter().position(|&val| val < INF_CUTOFF) else {
+        d.fill(if n > 0 { f[0] } else { 0.0 });
+        arg.fill(0);
+        return;
+    };
     let mut k = 0usize;
-    v[0] = 0;
+    v[0] = first;
     z[0] = f32::NEG_INFINITY;
     z[1] = f32::INFINITY;
-    for q in 1..n {
+    for q in (first + 1)..n {
+        let fq = f[q];
+        if fq >= INF_CUTOFF {
+            continue;
+        }
+        let fq_q2 = fq + (q * q) as f32;
         loop {
             let r = v[k];
-            let s = ((f[q] + (q * q) as f32) - (f[r] + (r * r) as f32)) / (2.0 * (q as f32 - r as f32));
+            let s = (fq_q2 - (f[r] + (r * r) as f32)) / (2.0 * (q as f32 - r as f32));
             if s <= z[k] {
                 if k == 0 {
                     v[0] = q;
@@ -4648,9 +5302,10 @@ fn edt_1d(f: &[f32], d: &mut [f32], arg: &mut [usize], v: &mut [usize], z: &mut 
         while z[k + 1] < q as f32 {
             k += 1;
         }
-        let dq = q as f32 - v[k] as f32;
-        d[q] = dq * dq + f[v[k]];
-        arg[q] = v[k];
+        let vk = v[k];
+        let dq = q as f32 - vk as f32;
+        d[q] = dq * dq + f[vk];
+        arg[q] = vk;
     }
 }
 
@@ -4675,31 +5330,57 @@ pub fn eval_distance(mask: &Tex2D, source: Option<&Tex2D>, max_distance: f32, co
         Vec::new()
     };
 
-    // Pass 1: Parallel 1D EDT along every column (disjoint column slices).
+    // Pass 1: Parallel 16-column strip-transposed division-free binary 1D EDT (cache-line friendly).
     let col_d_p = col_d.as_mut_ptr() as usize;
     let col_y_p = col_y.as_mut_ptr() as usize;
-    parallel_for(w, 16, |x0, x1| unsafe {
+    const STRIP: usize = 16;
+    let n_strips = w.div_ceil(STRIP);
+    parallel_for(n_strips, 1, |s0, s1| unsafe {
         let cd = col_d_p as *mut f32;
         let cy = col_y_p as *mut u32;
-        let mut f = vec![0.0f32; h];
-        let mut d = vec![0.0f32; h];
-        let mut arg = vec![0usize; h];
-        let mut v = vec![0usize; h];
-        let mut z = vec![0.0f32; h + 1];
-        for x in x0..x1 {
+        let mut mask_buf = vec![0u8; STRIP * h];
+        let mut d_buf = vec![0.0f32; STRIP * h];
+        let mut arg_buf = if has_source { vec![0u32; STRIP * h] } else { Vec::new() };
+        let mut scratch = vec![0i32; h];
+        for s in s0..s1 {
+            let x_beg = s * STRIP;
+            let len = (w - x_beg).min(STRIP);
             for y in 0..h {
-                f[y] = if mask.data[y * w + x][0] >= 0.5 { 0.0 } else { inf };
+                let srow = &mask.data[y * w + x_beg..y * w + x_beg + len];
+                for lane in 0..len {
+                    mask_buf[lane * h + y] = u8::from(srow[lane][0] >= 0.5);
+                }
             }
-            edt_1d(&f, &mut d, &mut arg, &mut v, &mut z);
+            for lane in 0..len {
+                let off = lane * h;
+                if has_source {
+                    edt_1d_binary(
+                        &mask_buf[off..off + h],
+                        &mut d_buf[off..off + h],
+                        Some(&mut arg_buf[off..off + h]),
+                        &mut scratch,
+                        inf,
+                    );
+                } else {
+                    edt_1d_binary(&mask_buf[off..off + h], &mut d_buf[off..off + h], None, &mut scratch, inf);
+                }
+            }
             if has_source {
                 for y in 0..h {
-                    let idx = y * w + x;
-                    *cd.add(idx) = d[y];
-                    *cy.add(idx) = arg[y] as u32;
+                    let row_off = y * w + x_beg;
+                    let drow = cd.add(row_off);
+                    let yrow = cy.add(row_off);
+                    for lane in 0..len {
+                        *drow.add(lane) = d_buf[lane * h + y];
+                        *yrow.add(lane) = arg_buf[lane * h + y];
+                    }
                 }
             } else {
                 for y in 0..h {
-                    *cd.add(y * w + x) = d[y];
+                    let drow = cd.add(y * w + x_beg);
+                    for lane in 0..len {
+                        *drow.add(lane) = d_buf[lane * h + y];
+                    }
                 }
             }
         }
@@ -4790,6 +5471,7 @@ pub fn eval_tile_sampler(
         cy: f32,
         ca: f32,
         sa: f32,
+        half_w: f32,
         inv_hw: f32,
         inv_hh: f32,
         ix0: i32,
@@ -4827,6 +5509,7 @@ pub fn eval_tile_sampler(
                 cy,
                 ca,
                 sa,
+                half_w: half_w.max(1e-4),
                 inv_hw: 1.0 / half_w.max(1e-4),
                 inv_hh: 1.0 / half_h.max(1e-4),
                 ix0: cx.floor() as i32,
@@ -4860,6 +5543,8 @@ pub fn eval_tile_sampler(
                     continue;
                 }
             }
+            let gx_min_bound = t.ix0 - t.rad;
+            let gx_max_bound = t.ix0 + t.rad;
             for oy in -t.rad..=t.rad {
                 let gy = t.iy0 + oy;
                 let wy = wrap_y(gy);
@@ -4867,11 +5552,39 @@ pub fn eval_tile_sampler(
                     continue;
                 }
                 let dy = (gy as f32 + 0.5 - t.cy) * t.inv_hh;
-                let row = wy * w_us;
                 let neg_dy_sa = -dy * t.sa;
                 let dy_ca = dy * t.ca;
-                for ox in -t.rad..=t.rad {
-                    let gx = t.ix0 + ox;
+                // Clip horizontal scan to the conservative X span where both `pu` and `pv` lie in `[0, 1]`.
+                let mut dx_lo = f32::NEG_INFINITY;
+                let mut dx_hi = f32::INFINITY;
+                if t.ca.abs() > 1e-6 {
+                    let inv_ca = 1.0 / t.ca;
+                    let a = (-1.0 - neg_dy_sa) * inv_ca;
+                    let b = (1.0 - neg_dy_sa) * inv_ca;
+                    dx_lo = dx_lo.max(a.min(b));
+                    dx_hi = dx_hi.min(a.max(b));
+                } else if neg_dy_sa.abs() > 1.0001 {
+                    continue;
+                }
+                if t.sa.abs() > 1e-6 {
+                    let inv_sa = 1.0 / t.sa;
+                    let a = (-1.0 - dy_ca) * inv_sa;
+                    let b = (1.0 - dy_ca) * inv_sa;
+                    dx_lo = dx_lo.max(a.min(b));
+                    dx_hi = dx_hi.min(a.max(b));
+                } else if dy_ca.abs() > 1.0001 {
+                    continue;
+                }
+                if dx_lo > dx_hi {
+                    continue;
+                }
+                let gx_lo = ((dx_lo * t.half_w + t.cx - 0.5).floor() as i32 - 1).max(gx_min_bound);
+                let gx_hi = ((dx_hi * t.half_w + t.cx - 0.5).ceil() as i32 + 1).min(gx_max_bound);
+                if gx_lo > gx_hi {
+                    continue;
+                }
+                let row = wy * w_us;
+                for gx in gx_lo..=gx_hi {
                     let dx = (gx as f32 + 0.5 - t.cx) * t.inv_hw;
                     let pu = (dx * t.ca + neg_dy_sa) * 0.5 + 0.5;
                     let pv = (dx * t.sa + dy_ca) * 0.5 + 0.5;
@@ -5045,55 +5758,87 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
     let mut out = unsafe { Tex2D::new_uninit(src.width, src.height) };
     let dst_p = out.data.as_mut_ptr() as usize;
     let mr = max_radius.clamp(0.5, 16.0);
+    let max_r = mr.round() as i32;
     let w_pow2 = w.is_power_of_two();
     let h_pow2 = h.is_power_of_two();
     let w_mask = w.wrapping_sub(1);
     let h_mask = h.wrapping_sub(1);
+    let wi = w as i32;
+    let hi = h as i32;
     parallel_for(h, 8, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
+        let mut row_offsets = [0usize; 33];
         for y in y0..y1 {
             let row = y * w;
+            let yi = y as i32;
+            for oy in -max_r..=max_r {
+                let wy = if h_pow2 {
+                    ((yi + oy) as usize) & h_mask
+                } else {
+                    (yi + oy).rem_euclid(hi) as usize
+                };
+                row_offsets[(oy + max_r) as usize] = wy * w;
+            }
             for x in 0..w {
                 let rad = (intensity_map.data[row + x][0].clamp(0.0, 1.0) * mr).round() as i32;
                 if rad <= 0 {
                     *dst.add(row + x) = src.data[row + x];
                     continue;
                 }
-                let mut acc = [0.0f32; 4];
+                let rad_u = rad as usize;
                 let step = (rad / 3).max(1);
-                let mut wx_buf = [0usize; 16];
-                let mut wx_len = 0usize;
-                let mut ox = -rad;
-                while ox <= rad {
-                    wx_buf[wx_len] = if w_pow2 {
-                        ((x as i32 + ox) as usize) & w_mask
-                    } else {
-                        (x as i32 + ox).rem_euclid(w as i32) as usize
-                    };
-                    wx_len += 1;
-                    ox += step;
-                }
-                let mut cnt = 0u32;
-                let mut oy = -rad;
-                while oy <= rad {
-                    let wy = if h_pow2 {
-                        ((y as i32 + oy) as usize) & h_mask
-                    } else {
-                        (y as i32 + oy).rem_euclid(h as i32) as usize
-                    };
-                    let srow = &src.data[wy * w..wy * w + w];
-                    for &wx in &wx_buf[..wx_len] {
-                        let c = srow[wx];
-                        acc[0] += c[0];
-                        acc[1] += c[1];
-                        acc[2] += c[2];
-                        acc[3] += c[3];
+                let mut acc = [0.0f32; 4];
+                if x >= rad_u && x + rad_u < w {
+                    let start_x = x - rad_u;
+                    let end_x = x + rad_u;
+                    let step_u = step as usize;
+                    let taps_1d = (end_x - start_x) / step_u + 1;
+                    let mut oy = -rad;
+                    while oy <= rad {
+                        let srow = &src.data[row_offsets[(oy + max_r) as usize]..][..w];
+                        let mut sx = start_x;
+                        while sx <= end_x {
+                            let c = srow[sx];
+                            acc[0] += c[0];
+                            acc[1] += c[1];
+                            acc[2] += c[2];
+                            acc[3] += c[3];
+                            sx += step_u;
+                        }
+                        oy += step;
                     }
-                    cnt += wx_len as u32;
-                    oy += step;
+                    let inv = 1.0 / ((taps_1d * taps_1d).max(1) as f32);
+                    *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+                } else {
+                    let mut wx_buf = [0usize; 16];
+                    let mut wx_len = 0usize;
+                    let mut ox = -rad;
+                    while ox <= rad {
+                        wx_buf[wx_len] = if w_pow2 {
+                            ((x as i32 + ox) as usize) & w_mask
+                        } else {
+                            (x as i32 + ox).rem_euclid(wi) as usize
+                        };
+                        wx_len += 1;
+                        ox += step;
+                    }
+                    let mut cnt = 0u32;
+                    let mut oy = -rad;
+                    while oy <= rad {
+                        let srow = &src.data[row_offsets[(oy + max_r) as usize]..][..w];
+                        for &wx in &wx_buf[..wx_len] {
+                            let c = srow[wx];
+                            acc[0] += c[0];
+                            acc[1] += c[1];
+                            acc[2] += c[2];
+                            acc[3] += c[3];
+                        }
+                        cnt += wx_len as u32;
+                        oy += step;
+                    }
+                    let inv = 1.0 / (cnt.max(1) as f32);
+                    *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
                 }
-                let inv = 1.0 / (cnt.max(1) as f32);
-                *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
             }
         }
     });
@@ -5119,10 +5864,33 @@ pub fn eval_multi_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity
     let inv_h = 1.0 / h as f32;
     let dst_p = out.data.as_mut_ptr() as usize;
     let scale = intensity * 0.08;
+    let pow2 = w.is_power_of_two() && h.is_power_of_two();
+    let w_shift = w.trailing_zeros();
+    let w_mask = w - 1;
+    let h_mask = h - 1;
     parallel_for(h, 16, |y0, y1| unsafe {
         let dst = dst_p as *mut [f32; 4];
-        match mode {
-            SlopeBlurMode::Blur => {
+        match (mode, pow2) {
+            (SlopeBlurMode::Blur, true) => {
+                for y in y0..y1 {
+                    let v = (y as f32 + 0.5) * inv_h;
+                    let row = y * w;
+                    for x in 0..w {
+                        let u = (x as f32 + 0.5) * inv_w;
+                        let k = (intensity_map.data[row + x][0] - 0.5) * scale;
+                        let mut acc = [0.0f32; 4];
+                        for &(dc, ds) in dirs_slice {
+                            let s = src.sample_wrap_pow2(u + dc * k, v + ds * k, w_shift, w_mask, h_mask);
+                            acc[0] += s[0];
+                            acc[1] += s[1];
+                            acc[2] += s[2];
+                            acc[3] += s[3];
+                        }
+                        *dst.add(row + x) = [acc[0] * inv_nd, acc[1] * inv_nd, acc[2] * inv_nd, acc[3] * inv_nd];
+                    }
+                }
+            }
+            (SlopeBlurMode::Blur, false) => {
                 for y in y0..y1 {
                     let v = (y as f32 + 0.5) * inv_h;
                     let row = y * w;
@@ -5141,7 +5909,25 @@ pub fn eval_multi_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity
                     }
                 }
             }
-            SlopeBlurMode::Min => {
+            (SlopeBlurMode::Min, true) => {
+                for y in y0..y1 {
+                    let v = (y as f32 + 0.5) * inv_h;
+                    let row = y * w;
+                    for x in 0..w {
+                        let u = (x as f32 + 0.5) * inv_w;
+                        let k = (intensity_map.data[row + x][0] - 0.5) * scale;
+                        let mut acc = [1.0f32; 4];
+                        for &(dc, ds) in dirs_slice {
+                            let s = src.sample_wrap_pow2(u + dc * k, v + ds * k, w_shift, w_mask, h_mask);
+                            acc[0] = acc[0].min(s[0]);
+                            acc[1] = acc[1].min(s[1]);
+                            acc[2] = acc[2].min(s[2]);
+                        }
+                        *dst.add(row + x) = acc;
+                    }
+                }
+            }
+            (SlopeBlurMode::Min, false) => {
                 for y in y0..y1 {
                     let v = (y as f32 + 0.5) * inv_h;
                     let row = y * w;
@@ -5159,7 +5945,25 @@ pub fn eval_multi_directional_warp(src: &Tex2D, intensity_map: &Tex2D, intensity
                     }
                 }
             }
-            SlopeBlurMode::Max => {
+            (SlopeBlurMode::Max, true) => {
+                for y in y0..y1 {
+                    let v = (y as f32 + 0.5) * inv_h;
+                    let row = y * w;
+                    for x in 0..w {
+                        let u = (x as f32 + 0.5) * inv_w;
+                        let k = (intensity_map.data[row + x][0] - 0.5) * scale;
+                        let mut acc = [0.0f32, 0.0, 0.0, 1.0];
+                        for &(dc, ds) in dirs_slice {
+                            let s = src.sample_wrap_pow2(u + dc * k, v + ds * k, w_shift, w_mask, h_mask);
+                            acc[0] = acc[0].max(s[0]);
+                            acc[1] = acc[1].max(s[1]);
+                            acc[2] = acc[2].max(s[2]);
+                        }
+                        *dst.add(row + x) = acc;
+                    }
+                }
+            }
+            (SlopeBlurMode::Max, false) => {
                 for y in y0..y1 {
                     let v = (y as f32 + 0.5) * inv_h;
                     let row = y * w;
@@ -5294,7 +6098,7 @@ impl TileableValueGrid {
     }
 
     #[inline]
-    fn row(&self, v: f32) -> (&[f32], &[f32], f32) {
+    fn fill_row(&self, v: f32, out: &mut [f32]) {
         let pv_i = self.pv as i32;
         let y = v * self.pv as f32;
         let y0 = y.floor();
@@ -5305,22 +6109,19 @@ impl TileableValueGrid {
         } else {
             (iy0.rem_euclid(pv_i) as usize, (iy0 + 1).rem_euclid(pv_i) as usize)
         };
-        let off0 = wy0 * self.pu;
-        let off1 = wy1 * self.pu;
-        (&self.vals[off0..off0 + self.pu], &self.vals[off1..off1 + self.pu], sy)
+        let row0 = &self.vals[wy0 * self.pu..wy0 * self.pu + self.pu];
+        let row1 = &self.vals[wy1 * self.pu..wy1 * self.pu + self.pu];
+        for i in 0..self.pu {
+            out[i] = row0[i] + (row1[i] - row0[i]) * sy;
+        }
     }
 
-    #[inline]
-    fn sample_col(&self, row0: &[f32], row1: &[f32], sy: f32, x: usize) -> f32 {
+    #[inline(always)]
+    fn sample_folded(&self, blended: &[f32], x: usize) -> f32 {
         let (wx0, wx1, sx) = self.cols[x];
-        let (i0, i1) = (wx0 as usize, wx1 as usize);
-        let n00 = row0[i0];
-        let n10 = row0[i1];
-        let n01 = row1[i0];
-        let n11 = row1[i1];
-        let near = n00 + (n10 - n00) * sx;
-        let far = n01 + (n11 - n01) * sx;
-        near + (far - near) * sy
+        let a = blended[wx0 as usize];
+        let b = blended[wx1 as usize];
+        a + (b - a) * sx
     }
 }
 
@@ -5352,6 +6153,38 @@ pub fn eval_weave(
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
     let row_seed = seed.wrapping_add(977);
+    #[derive(Clone, Copy)]
+    struct WeaveCol {
+        column: i32,
+        inside_x: bool,
+        x: f32,
+        side_x: f32,
+        profile_x: f32,
+        crown_x_top: f32,
+        tone: f32,
+    }
+    let mut col_lut: Vec<WeaveCol> = Vec::with_capacity(wu);
+    let mut last_col = i32::MIN;
+    let mut last_tone = 0.0f32;
+    for x_px in 0..wu {
+        let x = ((x_px as f32 + 0.5) * inv_w) * cols_f;
+        let column = x.floor() as i32;
+        let across_x = (x.fract() - 0.5) * 2.0;
+        let inside_x = across_x.abs() < half;
+        let side_x = across_x * inv_half;
+        let profile_x = if inside_x && output == WeaveOutput::Height {
+            1.0 - roundness * (1.0 - (1.0 - side_x * side_x).max(0.0).sqrt())
+        } else {
+            0.0
+        };
+        let crown_x_top = 0.75 + 0.25 * (1.0 - across_x * across_x);
+        if output == WeaveOutput::ThreadTone && column != last_col {
+            last_col = column;
+            last_tone = (0.25 + 0.75 * hash2_f32(column, 0, seed)).clamp(0.0, 1.0);
+        }
+        col_lut.push(WeaveCol { column, inside_x, x, side_x, profile_x, crown_x_top, tone: last_tone });
+    }
+    let col_lut_ref = &col_lut;
     let mut out = unsafe { Tex2D::new_uninit(w, h) };
     let dst_p = out.data.as_mut_ptr() as usize;
     parallel_for(hu, 16, |y0, y1| {
@@ -5365,40 +6198,18 @@ pub fn eval_weave(
             let inside_y = across_y.abs() < half;
             match output {
                 WeaveOutput::LengthwiseMask => {
-                    for (x_px, pixel) in out_row.iter_mut().enumerate() {
-                        let x = ((x_px as f32 + 0.5) * inv_w) * cols_f;
-                        let column = x.floor() as i32;
-                        let across_x = (x.fract() - 0.5) * 2.0;
-                        let inside_x = across_x.abs() < half;
-                        let lengthwise_top = pattern.lengthwise_on_top(column, row);
-                        let g = if lengthwise_top {
-                            if inside_x { 1.0 } else { 0.0 }
-                        } else if inside_y {
-                            0.0
-                        } else if inside_x {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                    for (col, pixel) in col_lut_ref.iter().zip(out_row.iter_mut()) {
+                        let lengthwise_top = pattern.lengthwise_on_top(col.column, row);
+                        let g = if col.inside_x && (lengthwise_top || !inside_y) { 1.0 } else { 0.0 };
                         *pixel = [g, g, g, 1.0];
                     }
                 }
                 WeaveOutput::ThreadTone => {
                     let row_tone = (0.25 + 0.75 * hash2_f32(row, 0, row_seed)).clamp(0.0, 1.0);
-                    let mut last_col = i32::MIN;
-                    let mut last_col_tone = 0.0f32;
-                    for (x_px, pixel) in out_row.iter_mut().enumerate() {
-                        let x = ((x_px as f32 + 0.5) * inv_w) * cols_f;
-                        let column = x.floor() as i32;
-                        let across_x = (x.fract() - 0.5) * 2.0;
-                        let inside_x = across_x.abs() < half;
-                        let lengthwise_top = pattern.lengthwise_on_top(column, row);
-                        let g = if (lengthwise_top && inside_x) || (!lengthwise_top && !inside_y && inside_x) {
-                            if column != last_col {
-                                last_col = column;
-                                last_col_tone = (0.25 + 0.75 * hash2_f32(column, 0, seed)).clamp(0.0, 1.0);
-                            }
-                            last_col_tone
+                    for (col, pixel) in col_lut_ref.iter().zip(out_row.iter_mut()) {
+                        let lengthwise_top = pattern.lengthwise_on_top(col.column, row);
+                        let g = if col.inside_x && (lengthwise_top || !inside_y) {
+                            col.tone
                         } else if inside_y {
                             row_tone
                         } else {
@@ -5411,14 +6222,10 @@ pub fn eval_weave(
                     let side_y = across_y * inv_half;
                     let profile_y = 1.0 - roundness * (1.0 - (1.0 - side_y * side_y).max(0.0).sqrt());
                     let crown_y_top = 0.75 + 0.25 * (1.0 - across_y * across_y);
-                    for (x_px, pixel) in out_row.iter_mut().enumerate() {
-                        let x = ((x_px as f32 + 0.5) * inv_w) * cols_f;
-                        let column = x.floor() as i32;
-                        let across_x = (x.fract() - 0.5) * 2.0;
-                        let inside_x = across_x.abs() < half;
-                        let lengthwise_top = pattern.lengthwise_on_top(column, row);
+                    for (col, pixel) in col_lut_ref.iter().zip(out_row.iter_mut()) {
+                        let lengthwise_top = pattern.lengthwise_on_top(col.column, row);
                         let lengthwise = if lengthwise_top {
-                            if inside_x {
+                            if col.inside_x {
                                 true
                             } else if inside_y {
                                 false
@@ -5428,7 +6235,7 @@ pub fn eval_weave(
                             }
                         } else if inside_y {
                             false
-                        } else if inside_x {
+                        } else if col.inside_x {
                             true
                         } else {
                             *pixel = [0.0, 0.0, 0.0, 1.0];
@@ -5436,15 +6243,25 @@ pub fn eval_weave(
                         };
                         let on_top = lengthwise == lengthwise_top;
                         let g = if lengthwise {
-                            let side = across_x * inv_half;
-                            let profile = 1.0 - roundness * (1.0 - (1.0 - side * side).max(0.0).sqrt());
                             let crown = if on_top { crown_y_top } else { 0.35 };
-                            let strands = 0.5 + 0.5 * ((side * 1.5 + y) * std::f32::consts::TAU).sin();
-                            (profile * crown * (1.0 - fibers_w * strands)).clamp(0.0, 1.0)
+                            let h_base = col.profile_x * crown;
+                            let shaded = if fibers_w > 0.0 {
+                                let strands = 0.5 + 0.5 * ((col.side_x * 1.5 + y) * std::f32::consts::TAU).sin();
+                                h_base * (1.0 - fibers_w * strands)
+                            } else {
+                                h_base
+                            };
+                            shaded.clamp(0.0, 1.0)
                         } else {
-                            let crown = if on_top { 0.75 + 0.25 * (1.0 - across_x * across_x) } else { 0.35 };
-                            let strands = 0.5 + 0.5 * ((side_y * 1.5 + x) * std::f32::consts::TAU).sin();
-                            (profile_y * crown * (1.0 - fibers_w * strands)).clamp(0.0, 1.0)
+                            let crown = if on_top { col.crown_x_top } else { 0.35 };
+                            let h_base = profile_y * crown;
+                            let shaded = if fibers_w > 0.0 {
+                                let strands = 0.5 + 0.5 * ((side_y * 1.5 + col.x) * std::f32::consts::TAU).sin();
+                                h_base * (1.0 - fibers_w * strands)
+                            } else {
+                                h_base
+                            };
+                            shaded.clamp(0.0, 1.0)
                         };
                         *pixel = [g, g, g, 1.0];
                     }
@@ -5489,13 +6306,18 @@ pub fn eval_wood_grain(w: u32, h: u32, rings: u32, waviness: f32, knots: u32, kn
     let nearest = |d: f32| d - d.round();
     parallel_for(hu, 16, |y0, y1| {
         let mut active_knots = [[0.0f32; 4]; 16];
+        let mut broad_row = [0.0f32; 3];
+        let mut fine_row = [0.0f32; 12];
+        let mut fiber_row = [0.0f32; 160];
         for y in y0..y1 {
             // SAFETY: rows are disjoint between workers and lie inside `out.data`.
             let out_row = unsafe { std::slice::from_raw_parts_mut((dst_p as *mut [f32; 4]).add(y * wu), wu) };
             let v = (y as f32 + 0.5) * inv_h;
-            let (b0, b1, b_sy) = broad_grid.row(v);
-            let (f0, f1, f_sy) = fine_grid.row(v);
-            let fib_row = fiber_grid.as_ref().map(|g| g.row(v));
+            broad_grid.fill_row(v, &mut broad_row);
+            fine_grid.fill_row(v, &mut fine_row);
+            if let Some(g) = &fiber_grid {
+                g.fill_row(v, &mut fiber_row);
+            }
             let mut active_len = 0usize;
             for &[cu, cv, inv_size, inv_size_v, knot_w] in &centers[..knot_count] {
                 let dv = nearest(v - cv) * inv_size_v;
@@ -5508,8 +6330,8 @@ pub fn eval_wood_grain(w: u32, h: u32, rings: u32, waviness: f32, knots: u32, kn
             let row_knots = &active_knots[..active_len];
             for (x, pixel) in out_row.iter_mut().enumerate() {
                 let u = (x as f32 + 0.5) * inv_w;
-                let broad = broad_grid.sample_col(b0, b1, b_sy, x) - 0.5;
-                let fine = fine_grid.sample_col(f0, f1, f_sy, x) - 0.5;
+                let broad = broad_grid.sample_folded(&broad_row, x) - 0.5;
+                let fine = fine_grid.sample_folded(&fine_row, x) - 0.5;
                 let mut phase = u * rings_f + waviness * (broad * rings_f * 0.5 + fine * 0.8);
                 let (mut knot, mut knot_phase) = (0.0f32, 0.0f32);
                 for &[cu, inv_size, knot_w, dv_sq] in row_knots {
@@ -5531,9 +6353,9 @@ pub fn eval_wood_grain(w: u32, h: u32, rings: u32, waviness: f32, knots: u32, kn
                 let t = phase - ring;
                 let late = if t < 0.88 { (t * (1.0 / 0.88)).powi(3) } else { 1.0 - fade5((t - 0.88) * (1.0 / 0.12)) };
                 let tone = ring_tones[(ring as i32).rem_euclid(rings_i) as usize];
-                let fiber = match (&fiber_grid, fib_row) {
-                    (Some(g), Some((r0, r1, sy))) => g.sample_col(r0, r1, sy, x),
-                    _ => 0.0,
+                let fiber = match &fiber_grid {
+                    Some(g) => g.sample_folded(&fiber_row, x),
+                    None => 0.0,
                 };
                 let wood = (0.92 - 0.6 * late) * tone * (1.0 - fibers * 0.35 * fiber);
                 let g = if knot == 0.0 {
@@ -5873,5 +6695,54 @@ mod tests {
         let hb = super::eval_height_blend([&src, &grad], [&src, &grad], 0.5, 0.5, false);
         let hbm = super::eval_height_blend([&src, &grad], [&src, &grad], 0.5, 0.5, true);
         assert_eq!(hb.data.len(), hbm.data.len());
+
+        // Row-folded PerlinGrid matches perlin_2d_tileable reference across odd and power-of-two scales.
+        for scale in [1u32, 3, 4, 7, 16] {
+            let perlin = super::eval_perlin(37, 29, scale, 42);
+            for y in 0..29u32 {
+                let v = (y as f32 + 0.5) / 29.0;
+                for x in 0..37u32 {
+                    let u = (x as f32 + 0.5) / 37.0;
+                    let want = super::perlin_2d_tileable(u, v, scale, 42);
+                    let got = perlin.data[(y * 37 + x) as usize][0];
+                    assert!((got - want).abs() < 1e-5, "perlin s={scale} ({x},{y}): {got} vs {want}");
+                }
+            }
+        }
+
+        // Division-free binary 1D EDT matches Felzenszwalb-Huttenlocher edt_1d bit-for-bit on d and arg.
+        let inf = 1e12f32;
+        for seeds in [
+            vec![0u8; 32],
+            vec![0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0],
+            vec![1, 0, 0, 0, 0, 0, 0, 1],
+        ] {
+            let n = seeds.len();
+            let f: Vec<f32> = seeds.iter().map(|&s| if s != 0 { 0.0 } else { inf }).collect();
+            let (mut d_ref, mut arg_ref, mut v, mut z) = (vec![0.0; n], vec![0usize; n], vec![0usize; n], vec![0.0; n + 1]);
+            super::edt_1d(&f, &mut d_ref, &mut arg_ref, &mut v, &mut z);
+            let (mut d_bin, mut arg_bin, mut scratch) = (vec![0.0; n], vec![0u32; n], vec![0i32; n]);
+            super::edt_1d_binary(&seeds, &mut d_bin, Some(&mut arg_bin), &mut scratch, inf);
+            assert_eq!(d_bin, d_ref);
+            if seeds.iter().any(|&s| s != 0) {
+                for i in 0..n {
+                    assert_eq!(arg_bin[i] as usize, arg_ref[i], "tie-break mismatch at {i}");
+                }
+            }
+        }
+
+        // Precomputed-tap eval_resample matches sample_wrap reference on non-power-of-two sizes.
+        let res = super::eval_resample(&grad, 23, 19);
+        for y in 0..19u32 {
+            let vv = (y as f32 + 0.5) / 19.0;
+            for x in 0..23u32 {
+                let uu = (x as f32 + 0.5) / 23.0;
+                let want = grad.sample_wrap(uu, vv);
+                let got = res.data[(y * 23 + x) as usize];
+                for k in 0..4 {
+                    assert!((got[k] - want[k]).abs() < 1e-6);
+                }
+            }
+        }
     }
 }

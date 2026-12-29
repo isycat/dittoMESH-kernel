@@ -202,23 +202,6 @@ fn green_helps(pixels: &[u32], w: usize) -> bool {
 /// The ways of prediction that are tried, by their numbers in the format.
 const MODES: [u8; 11] = [1, 2, 11, 12, 7, 13, 10, 5, 4, 3, 0];
 
-#[inline(always)]
-fn predict(mode: u8, l: u32, t: u32, tl: u32, tr: u32) -> u32 {
-    match mode {
-        1 => l,
-        2 => t,
-        3 => tr,
-        4 => tl,
-        5 => avg2(avg2(l, tr), t),
-        7 => avg2(l, t),
-        10 => avg2(avg2(l, tl), avg2(t, tr)),
-        11 => select_predictor(l, t, tl),
-        12 => clamp_add_sub_full(l, t, tl),
-        13 => clamp_add_sub_half(avg2(l, t), tl),
-        _ => BLACK,
-    }
-}
-
 /// The best way for each tile of a strip, and the differences that are left.
 fn predict_strip(pixels: &[u32], w: usize, from: usize, to: usize, bits: usize, costs: &[u16; 256]) -> (Vec<u8>, Vec<u32>) {
     let columns = w.div_ceil(1 << bits);
@@ -263,29 +246,188 @@ fn predict_strip(pixels: &[u32], w: usize, from: usize, to: usize, bits: usize, 
 }
 
 fn apply_row_mode(mode: u8, out: &mut [u32], pixels: &[u32], start: usize, left: usize, right: usize, w: usize) {
-    #[inline(always)]
-    fn run(out: &mut [u32], pixels: &[u32], start: usize, left: usize, right: usize, w: usize, mode: u8) {
-        for x in left..right {
-            let at = start + x;
-            // The one after the last of the row above is the first of this row, as the format has it.
-            out[x] = sub_pixels(pixels[at], predict(mode, pixels[at - 1], pixels[at - w], pixels[at - w - 1], pixels[at - w + 1]));
+    if left >= right {
+        return;
+    }
+    let dst = &mut out[left..right];
+    let cur = &pixels[start + left..start + right];
+    match mode {
+        0 => {
+            for (d, &c) in dst.iter_mut().zip(cur) {
+                *d = sub_pixels(c, BLACK);
+            }
+        }
+        1 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            for ((d, &c), &l) in dst.iter_mut().zip(cur).zip(l_s) {
+                *d = sub_pixels(c, l);
+            }
+        }
+        2 => {
+            let t_s = &pixels[start - w + left..start - w + right];
+            for ((d, &c), &t) in dst.iter_mut().zip(cur).zip(t_s) {
+                *d = sub_pixels(c, t);
+            }
+        }
+        3 => {
+            let tr_s = &pixels[start - w + left + 1..start - w + right + 1];
+            for ((d, &c), &tr) in dst.iter_mut().zip(cur).zip(tr_s) {
+                *d = sub_pixels(c, tr);
+            }
+        }
+        4 => {
+            let tl_s = &pixels[start - w + left - 1..start - w + right - 1];
+            for ((d, &c), &tl) in dst.iter_mut().zip(cur).zip(tl_s) {
+                *d = sub_pixels(c, tl);
+            }
+        }
+        7 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            for (((d, &c), &l), &t) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s) {
+                *d = sub_pixels(c, avg2(l, t));
+            }
+        }
+        11 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            let tl_s = &pixels[start - w + left - 1..start - w + right - 1];
+            for ((((d, &c), &l), &t), &tl) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s).zip(tl_s) {
+                *d = sub_pixels(c, select_predictor(l, t, tl));
+            }
+        }
+        12 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            let tl_s = &pixels[start - w + left - 1..start - w + right - 1];
+            for ((((d, &c), &l), &t), &tl) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s).zip(tl_s) {
+                *d = sub_pixels(c, clamp_add_sub_full(l, t, tl));
+            }
+        }
+        13 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            let tl_s = &pixels[start - w + left - 1..start - w + right - 1];
+            for ((((d, &c), &l), &t), &tl) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s).zip(tl_s) {
+                *d = sub_pixels(c, clamp_add_sub_half(avg2(l, t), tl));
+            }
+        }
+        5 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            let tr_s = &pixels[start - w + left + 1..start - w + right + 1];
+            for ((((d, &c), &l), &t), &tr) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s).zip(tr_s) {
+                *d = sub_pixels(c, avg2(avg2(l, tr), t));
+            }
+        }
+        10 => {
+            let l_s = &pixels[start + left - 1..start + right - 1];
+            let t_s = &pixels[start - w + left..start - w + right];
+            let tl_s = &pixels[start - w + left - 1..start - w + right - 1];
+            let tr_s = &pixels[start - w + left + 1..start - w + right + 1];
+            for (((((d, &c), &l), &t), &tl), &tr) in dst.iter_mut().zip(cur).zip(l_s).zip(t_s).zip(tl_s).zip(tr_s) {
+                *d = sub_pixels(c, avg2(avg2(l, tl), avg2(t, tr)));
+            }
+        }
+        _ => {
+            for (d, &c) in dst.iter_mut().zip(cur) {
+                *d = sub_pixels(c, BLACK);
+            }
         }
     }
-    macro_rules! each {
-        ($($number:literal)*) => { match mode { $($number => run(out, pixels, start, left, right, w, $number),)* _ => run(out, pixels, start, left, right, w, 0) } };
-    }
-    each!(1 2 3 4 5 7 10 11 12 13)
 }
 
 fn row_cost(mode: u8, pixels: &[u32], range: std::ops::Range<usize>, w: usize, costs: &[u16; 256]) -> u32 {
-    #[inline(always)]
-    fn sum(pixels: &[u32], range: std::ops::Range<usize>, w: usize, costs: &[u16; 256], mode: u8) -> u32 {
-        range.map(|at| cost_of(sub_pixels(pixels[at], predict(mode, pixels[at - 1], pixels[at - w], pixels[at - w - 1], pixels[at - w + 1])), costs)).sum()
+    if range.start >= range.end {
+        return 0;
     }
-    macro_rules! each {
-        ($($number:literal)*) => { match mode { $($number => sum(pixels, range, w, costs, $number),)* _ => sum(pixels, range, w, costs, 0) } };
+    let cur = &pixels[range.start..range.end];
+    let mut total = 0u32;
+    match mode {
+        0 => {
+            for &c in cur {
+                total += cost_of(sub_pixels(c, BLACK), costs);
+            }
+        }
+        1 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            for (&c, &l) in cur.iter().zip(l_s) {
+                total += cost_of(sub_pixels(c, l), costs);
+            }
+        }
+        2 => {
+            let t_s = &pixels[range.start - w..range.end - w];
+            for (&c, &t) in cur.iter().zip(t_s) {
+                total += cost_of(sub_pixels(c, t), costs);
+            }
+        }
+        3 => {
+            let tr_s = &pixels[range.start - w + 1..range.end - w + 1];
+            for (&c, &tr) in cur.iter().zip(tr_s) {
+                total += cost_of(sub_pixels(c, tr), costs);
+            }
+        }
+        4 => {
+            let tl_s = &pixels[range.start - w - 1..range.end - w - 1];
+            for (&c, &tl) in cur.iter().zip(tl_s) {
+                total += cost_of(sub_pixels(c, tl), costs);
+            }
+        }
+        7 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            for ((&c, &l), &t) in cur.iter().zip(l_s).zip(t_s) {
+                total += cost_of(sub_pixels(c, avg2(l, t)), costs);
+            }
+        }
+        11 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            let tl_s = &pixels[range.start - w - 1..range.end - w - 1];
+            for (((&c, &l), &t), &tl) in cur.iter().zip(l_s).zip(t_s).zip(tl_s) {
+                total += cost_of(sub_pixels(c, select_predictor(l, t, tl)), costs);
+            }
+        }
+        12 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            let tl_s = &pixels[range.start - w - 1..range.end - w - 1];
+            for (((&c, &l), &t), &tl) in cur.iter().zip(l_s).zip(t_s).zip(tl_s) {
+                total += cost_of(sub_pixels(c, clamp_add_sub_full(l, t, tl)), costs);
+            }
+        }
+        13 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            let tl_s = &pixels[range.start - w - 1..range.end - w - 1];
+            for (((&c, &l), &t), &tl) in cur.iter().zip(l_s).zip(t_s).zip(tl_s) {
+                total += cost_of(sub_pixels(c, clamp_add_sub_half(avg2(l, t), tl)), costs);
+            }
+        }
+        5 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            let tr_s = &pixels[range.start - w + 1..range.end - w + 1];
+            for (((&c, &l), &t), &tr) in cur.iter().zip(l_s).zip(t_s).zip(tr_s) {
+                total += cost_of(sub_pixels(c, avg2(avg2(l, tr), t)), costs);
+            }
+        }
+        10 => {
+            let l_s = &pixels[range.start - 1..range.end - 1];
+            let t_s = &pixels[range.start - w..range.end - w];
+            let tl_s = &pixels[range.start - w - 1..range.end - w - 1];
+            let tr_s = &pixels[range.start - w + 1..range.end - w + 1];
+            for ((((&c, &l), &t), &tl), &tr) in cur.iter().zip(l_s).zip(t_s).zip(tl_s).zip(tr_s) {
+                total += cost_of(sub_pixels(c, avg2(avg2(l, tl), avg2(t, tr))), costs);
+            }
+        }
+        _ => {
+            for &c in cur {
+                total += cost_of(sub_pixels(c, BLACK), costs);
+            }
+        }
     }
-    each!(1 2 3 4 5 7 10 11 12 13)
+    total
 }
 
 /// A pixel, or a repetition of `length` pixels from `distance` before.
@@ -303,6 +445,119 @@ struct Counts {
     blue: [u32; 256],
     alpha: [u32; 256],
     distance: [u32; DISTANCES],
+}
+
+/// Fixed-size stack bit-cost table matching [`Counts`] with zero heap allocations.
+struct BitCosts {
+    green: [f32; GREENS],
+    red: [f32; 256],
+    blue: [f32; 256],
+    alpha: [f32; 256],
+    distance: [f32; DISTANCES],
+}
+
+impl BitCosts {
+    fn parts(&self) -> [&[f32]; 5] {
+        [&self.green, &self.red, &self.blue, &self.alpha, &self.distance]
+    }
+}
+
+/// Non-zero `(symbol, count as f32)` entries per channel for fast exact cost evaluation of sparse tiles.
+struct SparseTile {
+    entries: Vec<(u16, f32)>,
+    offsets: [usize; 6],
+}
+
+impl SparseTile {
+    fn from_counts(counts: &Counts) -> Self {
+        let mut entries = Vec::with_capacity(64);
+        let mut offsets = [0usize; 6];
+        for (pi, part) in counts.parts().iter().enumerate() {
+            offsets[pi] = entries.len();
+            for (sym, &c) in part.iter().enumerate() {
+                if c > 0 {
+                    entries.push((sym as u16, c as f32));
+                }
+            }
+        }
+        offsets[5] = entries.len();
+        Self { entries, offsets }
+    }
+
+    fn cost(&self, bits: &BitCosts) -> f32 {
+        let bparts = bits.parts();
+        let mut sum = 0.0f32;
+        for pi in 0..5 {
+            let b = bparts[pi];
+            let mut psum = 0.0f32;
+            for &(sym, cnt) in &self.entries[self.offsets[pi]..self.offsets[pi + 1]] {
+                psum += cnt * b[sym as usize];
+            }
+            sum += psum;
+        }
+        sum
+    }
+}
+
+fn fill_part_bits(part: &[u32], out: &mut [f32]) {
+    let mut total = 0u32;
+    let mut used = 0usize;
+    for &c in part {
+        total += c;
+        if c > 0 {
+            used += 1;
+        }
+    }
+    let least = if used < 2 { 0.0 } else { 1.0 };
+    let all = (total as f32).max(1.0).log2();
+    let missing = all + 4.0;
+    for (&c, dst) in part.iter().zip(out.iter_mut()) {
+        *dst = if c == 0 { missing } else { (all - (c as f32).log2()).clamp(least, 15.0) };
+    }
+}
+
+fn part_self_cost(part: &[u32]) -> f32 {
+    let mut total = 0u32;
+    let mut used = 0usize;
+    for &c in part {
+        total += c;
+        if c > 0 {
+            used += 1;
+        }
+    }
+    let least = if used < 2 { 0.0 } else { 1.0 };
+    let all = (total as f32).max(1.0).log2();
+    let mut sum = 0.0f32;
+    for &c in part {
+        if c > 0 {
+            let cf = c as f32;
+            sum += cf * (all - cf.log2()).clamp(least, 15.0);
+        }
+    }
+    sum
+}
+
+fn part_joined_cost_and_used(a: &[u32], b: &[u32]) -> (f32, usize) {
+    let mut total = 0u32;
+    let mut used = 0usize;
+    for (&ca, &cb) in a.iter().zip(b) {
+        let c = ca + cb;
+        total += c;
+        if c > 0 {
+            used += 1;
+        }
+    }
+    let least = if used < 2 { 0.0 } else { 1.0 };
+    let all = (total as f32).max(1.0).log2();
+    let mut sum = 0.0f32;
+    for (&ca, &cb) in a.iter().zip(b) {
+        let c = ca + cb;
+        if c > 0 {
+            let cf = c as f32;
+            sum += cf * (all - cf.log2()).clamp(least, 15.0);
+        }
+    }
+    (sum, used)
 }
 
 impl Counts {
@@ -337,18 +592,36 @@ impl Counts {
     }
 
     /// The bits that each code would take. One that isn't used takes more than all others.
-    fn bits(&self) -> [Vec<f32>; 5] {
-        self.parts().map(|part| {
-            let total: u32 = part.iter().sum();
-            let used = part.iter().filter(|&&count| count > 0).count();
-            let least = if used < 2 { 0.0 } else { 1.0 };
-            let all = (total as f32).max(1.0).log2();
-            part.iter().map(|&count| if count == 0 { all + 4.0 } else { (all - (count as f32).log2()).clamp(least, 15.0) }).collect()
-        })
+    fn bits(&self) -> BitCosts {
+        let mut out = BitCosts {
+            green: [0.0; GREENS],
+            red: [0.0; 256],
+            blue: [0.0; 256],
+            alpha: [0.0; 256],
+            distance: [0.0; DISTANCES],
+        };
+        fill_part_bits(&self.green, &mut out.green);
+        fill_part_bits(&self.red, &mut out.red);
+        fill_part_bits(&self.blue, &mut out.blue);
+        fill_part_bits(&self.alpha, &mut out.alpha);
+        fill_part_bits(&self.distance, &mut out.distance);
+        out
     }
 
-    fn cost(&self, bits: &[Vec<f32>; 5]) -> f32 {
-        self.parts().iter().zip(bits).map(|(part, bits)| part.iter().zip(bits).filter(|(count, _)| **count > 0).map(|(&count, bits)| count as f32 * bits).sum::<f32>()).sum()
+    fn whole_cost(&self) -> f32 {
+        let cost: f32 = self.parts().iter().map(|part| part_self_cost(part)).sum();
+        cost + self.head()
+    }
+
+    fn joined_whole_cost(&self, other: &Self) -> f32 {
+        let mut cost = 0.0f32;
+        let mut head = 0.0f32;
+        for (a, b) in self.parts().iter().zip(other.parts()) {
+            let (c, used) = part_joined_cost_and_used(a, b);
+            cost += c;
+            head += 20.0 + 3.5 * used as f32;
+        }
+        cost + head
     }
 
     /// About the bits that the lengths of the codes take in the file.
@@ -498,20 +771,21 @@ fn share_codes(tiles: &[Counts]) -> (Vec<Counts>, Vec<u8>) {
     if tiles.len() < 2 {
         return one;
     }
+    let sparse: Vec<SparseTile> = tiles.iter().map(SparseTile::from_counts).collect();
     // Begins with the tiles in the order of how dear they are, in equal parts.
     let bits = all.bits();
-    let mut order: Vec<(f32, usize)> = tiles.iter().enumerate().map(|(i, tile)| (tile.cost(&bits), i)).collect();
+    let mut order: Vec<(f32, usize)> = sparse.iter().enumerate().map(|(i, tile)| (tile.cost(&bits), i)).collect();
     order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let count = GROUPS.min(tiles.len().div_ceil(4));
     let mut of_tile = vec![0u8; tiles.len()];
     order.iter().enumerate().for_each(|(place, &(_, tile))| of_tile[tile] = (place * count / tiles.len()) as u8);
-    let mut groups = Vec::new();
+    let mut groups = vec![Counts::NONE; count];
     for _ in 0..4 {
-        groups = vec![Counts::NONE; count];
+        groups.fill(Counts::NONE);
         tiles.iter().zip(&of_tile).for_each(|(tile, &group)| groups[usize::from(group)].merge(tile));
-        let bits: Vec<_> = groups.iter().map(Counts::bits).collect();
+        let bits: Vec<BitCosts> = groups.iter().map(Counts::bits).collect();
         of_tile = parallel_map(tiles.len(), |i| {
-            let costs = bits.iter().map(|bits| tiles[i].cost(bits));
+            let costs = bits.iter().map(|bits| sparse[i].cost(bits));
             costs.enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(group, _)| group as u8)
         });
     }
@@ -520,28 +794,23 @@ fn share_codes(tiles: &[Counts]) -> (Vec<Counts>, Vec<u8>) {
 
     // Joins groups that save less than their codes take.
     let mut target: Vec<usize> = (0..count).collect();
-    let whole = |counts: &Counts| counts.cost(&counts.bits()) + counts.head();
-    let mut sizes: Vec<f32> = groups.iter().map(whole).collect();
+    let mut sizes: Vec<f32> = groups.iter().map(Counts::whole_cost).collect();
     let mut alive: Vec<usize> = (0..count).filter(|&g| groups[g].green.iter().any(|&n| n > 0)).collect();
-    let joined = |a: &Counts, b: &Counts| {
-        let mut both = a.clone();
-        both.merge(b);
-        both
-    };
     let mut gains: Vec<(usize, usize, f32)> = Vec::new();
     for (i, &a) in alive.iter().enumerate() {
-        gains.extend(alive[i + 1..].iter().map(|&b| (a, b, sizes[a] + sizes[b] - whole(&joined(&groups[a], &groups[b])))));
+        gains.extend(alive[i + 1..].iter().map(|&b| (a, b, sizes[a] + sizes[b] - groups[a].joined_whole_cost(&groups[b]))));
     }
     while let Some(&(a, b, gain)) = gains.iter().max_by(|x, y| x.2.total_cmp(&y.2)) {
         if gain <= 0.0 {
             break;
         }
-        groups[a] = joined(&groups[a], &groups[b]);
-        sizes[a] = whole(&groups[a]);
+        let merged = groups[b].clone();
+        groups[a].merge(&merged);
+        sizes[a] = groups[a].whole_cost();
         target.iter_mut().filter(|t| **t == b).for_each(|t| *t = a);
         alive.retain(|&g| g != b);
         gains.retain(|&(x, y, _)| ![x, y].contains(&a) && ![x, y].contains(&b));
-        gains.extend(alive.iter().filter(|&&g| g != a).map(|&g| (a, g, sizes[a] + sizes[g] - whole(&joined(&groups[a], &groups[g])))));
+        gains.extend(alive.iter().filter(|&&g| g != a).map(|&g| (a, g, sizes[a] + sizes[g] - groups[a].joined_whole_cost(&groups[g]))));
     }
     if alive.len() < 2 {
         return one;
@@ -555,7 +824,11 @@ fn pixel_costs(pixels: &[u32]) -> Vec<u64> {
     let mut counts = Counts::NONE;
     let near = Near::of(1);
     pixels.iter().step_by(1 + (pixels.len() >> 20)).for_each(|&px| counts.add(Token::Pixel(px), &near));
-    let [green, red, blue, alpha, _] = counts.bits().map(|part| part.into_iter().map(|bits| (bits * 16.0) as u64).collect::<Vec<_>>());
+    let bc = counts.bits();
+    let green: [u64; 256] = std::array::from_fn(|i| (bc.green[i] * 16.0) as u64);
+    let red: [u64; 256] = std::array::from_fn(|i| (bc.red[i] * 16.0) as u64);
+    let blue: [u64; 256] = std::array::from_fn(|i| (bc.blue[i] * 16.0) as u64);
+    let alpha: [u64; 256] = std::array::from_fn(|i| (bc.alpha[i] * 16.0) as u64);
     let cost = |px: &u32| {
         let [b, g, r, a] = px.to_le_bytes().map(usize::from);
         // Without any cost no match would save anything, and pixels that are all the same would be looked at again and again.
@@ -616,9 +889,32 @@ impl Finder<'_> {
                     return false;
                 }
             }
-            let length = self.pixels[at..at + most].iter().zip(&self.pixels[from..]).take_while(|(a, b)| a == b).count();
-            if length < 2 {
+            if self.pixels[from] != self.pixels[at] || self.pixels[from + 1] != self.pixels[at + 1] {
                 return false;
+            }
+            let a = &self.pixels[at..at + most];
+            let b = &self.pixels[from..from + most];
+            let mut length = 2usize;
+            while length + 4 <= most {
+                if a[length] != b[length] {
+                    break;
+                }
+                if a[length + 1] != b[length + 1] {
+                    length += 1;
+                    break;
+                }
+                if a[length + 2] != b[length + 2] {
+                    length += 2;
+                    break;
+                }
+                if a[length + 3] != b[length + 3] {
+                    length += 3;
+                    break;
+                }
+                length += 4;
+            }
+            while length < most && a[length] == b[length] {
+                length += 1;
             }
             let own = self.costs[at + length] - self.costs[at];
             // The codes for length and distance take about 6 and 5 bits, and more for large numbers.

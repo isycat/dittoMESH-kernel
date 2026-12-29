@@ -452,8 +452,12 @@ pub fn uv_unwrap_lscm(
                 let e = row_ptr[vi + 1] as usize;
                 let cols = &col_idx[s..e];
                 for j in 0..3 {
-                    let off = cols.binary_search(&lt.lv[j]).unwrap_or(0);
-                    let slot = &mut a_ck[s + off];
+                    let slot_idx = if i == j {
+                        diag_pos[vi] as usize
+                    } else {
+                        s + cols.binary_search(&lt.lv[j]).unwrap_or(0)
+                    };
+                    let slot = &mut a_ck[slot_idx];
                     slot[0] += lt.c[i][j];
                     slot[1] += lt.k[i][j];
                 }
@@ -464,6 +468,7 @@ pub fn uv_unwrap_lscm(
         let mut rhs = vec![[0.0f64; 2]; nl];
         let mut inv_diag = vec![0.0f64; nl];
         let reg = (total_area / nl.max(1) as f64) * 1e-9;
+        let mut b2 = 0.0f64;
         for i in 0..nl {
             if is_pinned[i] { continue; }
             let dpos = diag_pos[i] as usize;
@@ -483,11 +488,15 @@ pub fn uv_unwrap_lscm(
                 }
             }
             rhs[i] = [bx, by];
+            b2 += bx * bx + by * by;
         }
 
         // Solve exact global SPD LSCM system via `f64` SSOR-PCG (parallel Chunked-SSOR + SpMV for large single islands!).
         let use_par_lscm = allow_inner_par && nl >= 12_000;
-        let apply_ssor = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]]| {
+        const CG_CHUNK: usize = 2048;
+        let n_cg_chunks = if use_par_lscm { nl.div_ceil(CG_CHUNK) } else { 0 };
+        let mut chunk_sums = vec![0.0f64; n_cg_chunks];
+        let apply_ssor_rz = |r_in: &[[f64; 2]], z_out: &mut [[f64; 2]], sums: &mut [f64]| -> f64 {
             if use_par_lscm {
                 let rp_p = row_ptr.as_ptr() as usize;
                 let dp_p = diag_pos.as_ptr() as usize;
@@ -497,7 +506,8 @@ pub fn uv_unwrap_lscm(
                 let ip_p = is_pinned.as_ptr() as usize;
                 let ri_p = r_in.as_ptr() as usize;
                 let zo_p = z_out.as_mut_ptr() as usize;
-                crate::pool::parallel_for(nl, 2048, |beg, end| unsafe {
+                let cs_p = sums.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n_cg_chunks, 1, |cb, ce| unsafe {
                     let rp = rp_p as *const u32;
                     let dp = dp_p as *const u32;
                     let ci = ci_p as *const u32;
@@ -506,45 +516,55 @@ pub fn uv_unwrap_lscm(
                     let ip = ip_p as *const bool;
                     let ri = ri_p as *const [f64; 2];
                     let zo = zo_p as *mut [f64; 2];
-                    for i in beg..end {
-                        if *ip.add(i) { *zo.add(i) = [0.0, 0.0]; continue; }
-                        let s = *rp.add(i) as usize;
-                        let dpos = *dp.add(i) as usize;
-                        let r0 = *ri.add(i);
-                        let (mut sx, mut sy) = (r0[0], r0[1]);
-                        for idx in s..dpos {
-                            let nb = *ci.add(idx) as usize;
-                            if nb >= beg && !*ip.add(nb) {
-                                let [c, k] = *ac.add(idx);
-                                let v = *zo.add(nb);
-                                sx -= c * v[0] - k * v[1];
-                                sy -= k * v[0] + c * v[1];
+                    let cs = cs_p as *mut f64;
+                    for ch in cb..ce {
+                        let beg = ch * CG_CHUNK;
+                        let end = (beg + CG_CHUNK).min(nl);
+                        for i in beg..end {
+                            if *ip.add(i) { *zo.add(i) = [0.0, 0.0]; continue; }
+                            let s = *rp.add(i) as usize;
+                            let dpos = *dp.add(i) as usize;
+                            let r0 = *ri.add(i);
+                            let (mut sx, mut sy) = (r0[0], r0[1]);
+                            for idx in s..dpos {
+                                let nb = *ci.add(idx) as usize;
+                                if nb >= beg && !*ip.add(nb) {
+                                    let [c, k] = *ac.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= c * v[0] - k * v[1];
+                                    sy -= k * v[0] + c * v[1];
+                                }
                             }
+                            let inv = *id.add(i);
+                            *zo.add(i) = [sx * inv, sy * inv];
                         }
-                        let inv = *id.add(i);
-                        *zo.add(i) = [sx * inv, sy * inv];
-                    }
-                    for i in (beg..end).rev() {
-                        if *ip.add(i) { continue; }
-                        let dpos = *dp.add(i) as usize;
-                        let e = *rp.add(i + 1) as usize;
-                        let dc = (*ac.add(dpos))[0];
-                        let zi = *zo.add(i);
-                        let (mut sx, mut sy) = (dc * zi[0], dc * zi[1]);
-                        for idx in (dpos + 1)..e {
-                            let nb = *ci.add(idx) as usize;
-                            if nb < end && !*ip.add(nb) {
-                                let [c, k] = *ac.add(idx);
-                                let v = *zo.add(nb);
-                                sx -= c * v[0] - k * v[1];
-                                sy -= k * v[0] + c * v[1];
+                        let mut local_rz = 0.0f64;
+                        for i in (beg..end).rev() {
+                            if *ip.add(i) { continue; }
+                            let dpos = *dp.add(i) as usize;
+                            let e = *rp.add(i + 1) as usize;
+                            let dc = (*ac.add(dpos))[0];
+                            let zi = *zo.add(i);
+                            let (mut sx, mut sy) = (dc * zi[0], dc * zi[1]);
+                            for idx in (dpos + 1)..e {
+                                let nb = *ci.add(idx) as usize;
+                                if nb < end && !*ip.add(nb) {
+                                    let [c, k] = *ac.add(idx);
+                                    let v = *zo.add(nb);
+                                    sx -= c * v[0] - k * v[1];
+                                    sy -= k * v[0] + c * v[1];
+                                }
                             }
+                            let inv = *id.add(i);
+                            let out = [sx * inv, sy * inv];
+                            *zo.add(i) = out;
+                            let r0 = *ri.add(i);
+                            local_rz += r0[0] * out[0] + r0[1] * out[1];
                         }
-                        let inv = *id.add(i);
-                        *zo.add(i) = [sx * inv, sy * inv];
+                        *cs.add(ch) = local_rz;
                     }
                 });
-                return;
+                return sums.iter().sum();
             }
             for i in 0..nl {
                 if is_pinned[i] { z_out[i] = [0.0, 0.0]; continue; }
@@ -563,6 +583,7 @@ pub fn uv_unwrap_lscm(
                 let inv = inv_diag[i];
                 z_out[i] = [sx * inv, sy * inv];
             }
+            let mut rz_sum = 0.0f64;
             for i in (0..nl).rev() {
                 if is_pinned[i] { continue; }
                 let dpos = diag_pos[i] as usize;
@@ -579,27 +600,20 @@ pub fn uv_unwrap_lscm(
                     }
                 }
                 let inv = inv_diag[i];
-                z_out[i] = [sx * inv, sy * inv];
+                let out = [sx * inv, sy * inv];
+                z_out[i] = out;
+                rz_sum += r_in[i][0] * out[0] + r_in[i][1] * out[1];
             }
+            rz_sum
         };
 
-        let mut r = rhs.clone();
+        let mut r = rhs;
         let mut z = vec![[0.0f64; 2]; nl];
-        apply_ssor(&r, &mut z);
+        let mut rz = apply_ssor_rz(&r, &mut z, &mut chunk_sums);
         let mut p = z.clone();
         let mut ap = vec![[0.0f64; 2]; nl];
-        let mut rz = 0.0f64;
-        let mut b2 = 0.0f64;
-        for i in 0..nl {
-            if is_pinned[i] { continue; }
-            rz += r[i][0] * z[i][0] + r[i][1] * z[i][1];
-            b2 += rhs[i][0] * rhs[i][0] + rhs[i][1] * rhs[i][1];
-        }
         let r_tol2 = (b2 * 1e-8).max(1e-20);
         let max_cg = (relax_iters as usize * 12).clamp(100, 320);
-        const CG_CHUNK: usize = 2048;
-        let n_cg_chunks = if use_par_lscm { nl.div_ceil(CG_CHUNK) } else { 0 };
-        let mut chunk_sums = vec![0.0f64; n_cg_chunks];
         for _ in 0..max_cg {
             let mut pap = 0.0f64;
             if use_par_lscm {
@@ -715,39 +729,7 @@ pub fn uv_unwrap_lscm(
                 sum
             };
             if r2 <= r_tol2 { break; }
-            apply_ssor(&r, &mut z);
-            let new_rz: f64 = if use_par_lscm {
-                let ip_p = is_pinned.as_ptr() as usize;
-                let rr_p = r.as_ptr() as usize;
-                let zz_p = z.as_ptr() as usize;
-                let cs_p = chunk_sums.as_mut_ptr() as usize;
-                crate::pool::parallel_for(n_cg_chunks, 1, |cb, ce| unsafe {
-                    let ip = ip_p as *const bool;
-                    let rp = rr_p as *const [f64; 2];
-                    let zp = zz_p as *const [f64; 2];
-                    let cs = cs_p as *mut f64;
-                    for ch in cb..ce {
-                        let beg = ch * CG_CHUNK;
-                        let end = (beg + CG_CHUNK).min(nl);
-                        let mut local_rz = 0.0f64;
-                        for i in beg..end {
-                            if *ip.add(i) { continue; }
-                            let ri = *rp.add(i);
-                            let zi = *zp.add(i);
-                            local_rz += ri[0] * zi[0] + ri[1] * zi[1];
-                        }
-                        *cs.add(ch) = local_rz;
-                    }
-                });
-                chunk_sums.iter().sum()
-            } else {
-                let mut sum = 0.0f64;
-                for i in 0..nl {
-                    if is_pinned[i] { continue; }
-                    sum += r[i][0] * z[i][0] + r[i][1] * z[i][1];
-                }
-                sum
-            };
+            let new_rz = apply_ssor_rz(&r, &mut z, &mut chunk_sums);
             let beta = if rz > 1e-28 { new_rz / rz } else { 0.0 };
             if use_par_lscm {
                 let ip_p = is_pinned.as_ptr() as usize;
@@ -1024,19 +1006,24 @@ pub fn uv_project_box(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &
             let fnx = (e1[1] * e2[2] - e1[2] * e2[1]).abs();
             let fny = (e1[2] * e2[0] - e1[0] * e2[2]).abs();
             let fnz = (e1[0] * e2[1] - e1[1] * e2[0]).abs();
-            for (k, &vi) in [a, b, d].iter().enumerate() {
-                let px = (geom.px[vi] - c[0]) * inv_span + 0.5;
-                let py = (geom.py[vi] - c[1]) * inv_span + 0.5;
-                let pz = (geom.pz[vi] - c[2]) * inv_span + 0.5;
-                let uv = if fnx >= fny && fnx >= fnz {
-                    [pz, py]
-                } else if fny >= fnx && fny >= fnz {
-                    [px, pz]
-                } else {
-                    [px, py]
-                };
-                // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
-                unsafe { *dst.add(tb + k) = uv };
+            if fnx >= fny && fnx >= fnz {
+                for (k, &vi) in [a, b, d].iter().enumerate() {
+                    let uv = [(geom.pz[vi] - c[2]) * inv_span + 0.5, (geom.py[vi] - c[1]) * inv_span + 0.5];
+                    // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+                    unsafe { *dst.add(tb + k) = uv };
+                }
+            } else if fny >= fnx && fny >= fnz {
+                for (k, &vi) in [a, b, d].iter().enumerate() {
+                    let uv = [(geom.px[vi] - c[0]) * inv_span + 0.5, (geom.pz[vi] - c[2]) * inv_span + 0.5];
+                    // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+                    unsafe { *dst.add(tb + k) = uv };
+                }
+            } else {
+                for (k, &vi) in [a, b, d].iter().enumerate() {
+                    let uv = [(geom.px[vi] - c[0]) * inv_span + 0.5, (geom.py[vi] - c[1]) * inv_span + 0.5];
+                    // SAFETY: disjoint `[beg..end)` triangle ranges within `0..tc * 3`.
+                    unsafe { *dst.add(tb + k) = uv };
+                }
             }
         }
     });
@@ -1364,8 +1351,12 @@ pub(crate) fn pack_boxes_tight(
                     let mut max_y = sky[si].2;
                     let mut rem = bw;
                     let mut k = si;
+                    let max_allowed_y = (best_y + 1e-6).min(bin_h + 1e-5) - bh;
                     while rem > 1e-6 && k < sky.len() {
                         max_y = max_y.max(sky[k].2);
+                        if max_y > max_allowed_y {
+                            break;
+                        }
                         rem -= sky[k].1;
                         k += 1;
                     }

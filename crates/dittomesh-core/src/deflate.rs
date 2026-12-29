@@ -40,7 +40,33 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
     const RUN: usize = 5552;
     let (mut a, mut b) = (1u32, 0u32);
     for run in data.chunks(RUN) {
-        for &byte in run {
+        let mut chunks = run.chunks_exact(16);
+        for c in &mut chunks {
+            let (c0, c1, c2, c3) = (u32::from(c[0]), u32::from(c[1]), u32::from(c[2]), u32::from(c[3]));
+            let (c4, c5, c6, c7) = (u32::from(c[4]), u32::from(c[5]), u32::from(c[6]), u32::from(c[7]));
+            let (c8, c9, c10, c11) = (u32::from(c[8]), u32::from(c[9]), u32::from(c[10]), u32::from(c[11]));
+            let (c12, c13, c14, c15) = (u32::from(c[12]), u32::from(c[13]), u32::from(c[14]), u32::from(c[15]));
+            let sum = c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11 + c12 + c13 + c14 + c15;
+            let weighted = 16 * c0
+                + 15 * c1
+                + 14 * c2
+                + 13 * c3
+                + 12 * c4
+                + 11 * c5
+                + 10 * c6
+                + 9 * c7
+                + 8 * c8
+                + 7 * c9
+                + 6 * c10
+                + 5 * c11
+                + 4 * c12
+                + 3 * c13
+                + 2 * c14
+                + c15;
+            b += 16 * a + weighted;
+            a += sum;
+        }
+        for &byte in chunks.remainder() {
             a += u32::from(byte);
             b += a;
         }
@@ -93,18 +119,24 @@ fn filter_row(row: &[u8], above: &[u8], bpp: usize, out: &mut [u8], tried: &mut 
         return;
     }
 
-    // Filter 1 (Sub): fuse residual write + SAD sum in one pass.
+    // Filter 1 (Sub): fuse residual write + SAD sum in 64-byte blocks with early abort when beaten.
     {
         let mut size = 0u64;
-        for x in 0..bpp {
-            let v = row[x];
-            tried[x] = v;
+        for (dst, &v) in tried[..bpp].iter_mut().zip(&row[..bpp]) {
+            *dst = v;
             size += u64::from((v as i8).unsigned_abs());
         }
-        for x in bpp..row.len() {
-            let d = row[x].wrapping_sub(row[x - bpp]);
-            tried[x] = d;
-            size += u64::from((d as i8).unsigned_abs());
+        let mut x = bpp;
+        while x < row.len() && size < least {
+            let end = (x + 64).min(row.len());
+            let mut blk = 0u32;
+            for ((dst, &cur), &left) in tried[x..end].iter_mut().zip(&row[x..end]).zip(&row[x - bpp..end - bpp]) {
+                let d = cur.wrapping_sub(left);
+                *dst = d;
+                blk += u32::from((d as i8).unsigned_abs());
+            }
+            size += u64::from(blk);
+            x = end;
         }
         if size < least {
             least = size;
@@ -116,13 +148,20 @@ fn filter_row(row: &[u8], above: &[u8], bpp: usize, out: &mut [u8], tried: &mut 
         }
     }
 
-    // Filter 2 (Up): fuse residual write + SAD sum in one pass.
+    // Filter 2 (Up): fuse residual write + SAD sum in 64-byte blocks with early abort when beaten.
     {
         let mut size = 0u64;
-        for x in 0..row.len() {
-            let d = row[x].wrapping_sub(above[x]);
-            tried[x] = d;
-            size += u64::from((d as i8).unsigned_abs());
+        let mut x = 0;
+        while x < row.len() && size < least {
+            let end = (x + 64).min(row.len());
+            let mut blk = 0u32;
+            for ((dst, &cur), &up) in tried[x..end].iter_mut().zip(&row[x..end]).zip(&above[x..end]) {
+                let d = cur.wrapping_sub(up);
+                *dst = d;
+                blk += u32::from((d as i8).unsigned_abs());
+            }
+            size += u64::from(blk);
+            x = end;
         }
         if size < least {
             least = size;
@@ -134,18 +173,31 @@ fn filter_row(row: &[u8], above: &[u8], bpp: usize, out: &mut [u8], tried: &mut 
         }
     }
 
-    // Filter 4 (Paeth): fuse residual write + SAD sum in one pass.
+    // Filter 4 (Paeth): fuse residual write + SAD sum in 64-byte blocks with early abort when beaten.
     {
         let mut size = 0u64;
-        for x in 0..bpp {
-            let d = row[x].wrapping_sub(above[x]);
-            tried[x] = d;
+        for ((dst, &cur), &up) in tried[..bpp].iter_mut().zip(&row[..bpp]).zip(&above[..bpp]) {
+            let d = cur.wrapping_sub(up);
+            *dst = d;
             size += u64::from((d as i8).unsigned_abs());
         }
-        for x in bpp..row.len() {
-            let d = row[x].wrapping_sub(paeth(row[x - bpp], above[x], above[x - bpp]));
-            tried[x] = d;
-            size += u64::from((d as i8).unsigned_abs());
+        let mut x = bpp;
+        while x < row.len() && size < least {
+            let end = (x + 64).min(row.len());
+            let mut blk = 0u32;
+            for ((((dst, &cur), &left), &up), &ul) in tried[x..end]
+                .iter_mut()
+                .zip(&row[x..end])
+                .zip(&row[x - bpp..end - bpp])
+                .zip(&above[x..end])
+                .zip(&above[x - bpp..end - bpp])
+            {
+                let d = cur.wrapping_sub(paeth(left, up, ul));
+                *dst = d;
+                blk += u32::from((d as i8).unsigned_abs());
+            }
+            size += u64::from(blk);
+            x = end;
         }
         if size < least {
             *kind = 4;
@@ -223,16 +275,23 @@ impl Finder {
 
 #[inline]
 fn common(data: &[u8], a: usize, b: usize, most: usize) -> usize {
-    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
-    let mut n = 0;
-    while n + 8 <= most {
-        let differs = word(a + n) ^ word(b + n);
+    let a_s = &data[a..a + most];
+    let b_s = &data[b..b + most];
+    let mut n = 0usize;
+    let ac = a_s.chunks_exact(8);
+    let bc = b_s.chunks_exact(8);
+    let (ar, br) = (ac.remainder(), bc.remainder());
+    for (aw, bw) in ac.zip(bc) {
+        let differs = u64::from_le_bytes(aw.try_into().unwrap()) ^ u64::from_le_bytes(bw.try_into().unwrap());
         if differs != 0 {
             return n + differs.trailing_zeros() as usize / 8;
         }
         n += 8;
     }
-    while n < most && data[a + n] == data[b + n] {
+    for (&x, &y) in ar.iter().zip(br) {
+        if x != y {
+            break;
+        }
         n += 1;
     }
     n

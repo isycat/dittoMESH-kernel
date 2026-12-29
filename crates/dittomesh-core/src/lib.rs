@@ -80,6 +80,7 @@ mod sculpt_brush_tests;
 pub mod selection;
 pub mod shapekeys;
 pub mod skin;
+mod rig_move;
 mod skin_rest;
 #[cfg(test)]
 mod edit_attr_tests;

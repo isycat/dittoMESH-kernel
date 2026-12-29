@@ -6,7 +6,7 @@ use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::geometry::GeometryStore;
 use crate::io_scene::{attach_face_slots, attach_polygon_corner_uvs, expand_polygon_corners_to_triangles};
 use crate::own_normals;
-use crate::pool::parallel_for;
+use crate::pool::{map_parts, parallel_for};
 use crate::scene::Mesh;
 
 /// Parses Wavefront `.obj` text into a `Mesh`, preserving arbitrary n-gons.
@@ -159,29 +159,78 @@ fn listed<T: Copy>(list: &[T], number: &str) -> Option<T> {
 
 /// Exports a `Mesh` to Wavefront `.obj` text (preserving n-gon faces when topology is present).
 pub fn export_obj(mesh: &Mesh) -> String {
-    let mut out = String::with_capacity(mesh.geom.vertex_count() * 32);
+    let vc = mesh.geom.vertex_count();
+    let tc = mesh.geom.tri_count();
+    let mut out = String::with_capacity(vc * 32 + tc * 20 + 64);
     let _ = writeln!(out, "# Exported by dittomesh");
     let _ = writeln!(out, "o {}", mesh.name);
-    for v in 0..mesh.geom.vertex_count() {
-        let _ = writeln!(
-            out,
-            "v {:.6} {:.6} {:.6}",
-            mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]
-        );
+    if vc >= 8192 {
+        let g = &mesh.geom;
+        let v_bytes = map_parts(vc, 4096, |range| {
+            let mut buf = String::with_capacity((range.end - range.start) * 32);
+            for v in range {
+                let _ = writeln!(buf, "v {:.6} {:.6} {:.6}", g.px[v], g.py[v], g.pz[v]);
+            }
+            buf.into_bytes()
+        });
+        // SAFETY: `v_bytes` contains strictly ASCII formatted floats and newlines.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&v_bytes) });
+    } else {
+        for v in 0..vc {
+            let _ = writeln!(
+                out,
+                "v {:.6} {:.6} {:.6}",
+                mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]
+            );
+        }
     }
     if let Some(topo) = &mesh.topo {
-        let mut ring = Vec::with_capacity(16);
-        for f in topo.face_alive.iter_ones() {
-            topo.face_vertices(f, &mut ring);
-            if ring.len() < 3 {
-                continue;
+        let faces: Vec<u32> = topo.face_alive.iter_ones().collect();
+        if faces.len() >= 8192 {
+            let f_bytes = map_parts(faces.len(), 4096, |range| {
+                let mut buf = String::with_capacity((range.end - range.start) * 24);
+                let mut ring = Vec::with_capacity(16);
+                for &f in &faces[range] {
+                    topo.face_vertices(f, &mut ring);
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    buf.push('f');
+                    for &v in &ring {
+                        let _ = write!(buf, " {}", v + 1);
+                    }
+                    buf.push('\n');
+                }
+                buf.into_bytes()
+            });
+            // SAFETY: `f_bytes` contains strictly ASCII digits, spaces, `'f'`, and `'\n'`.
+            out.push_str(unsafe { std::str::from_utf8_unchecked(&f_bytes) });
+        } else {
+            let mut ring = Vec::with_capacity(16);
+            for f in faces {
+                topo.face_vertices(f, &mut ring);
+                if ring.len() < 3 {
+                    continue;
+                }
+                out.push('f');
+                for &v in &ring {
+                    let _ = write!(out, " {}", v + 1);
+                }
+                out.push('\n');
             }
-            out.push('f');
-            for &v in &ring {
-                let _ = write!(out, " {}", v + 1);
-            }
-            out.push('\n');
         }
+    } else if tc >= 8192 {
+        let tris = &mesh.geom.tri_indices;
+        let f_bytes = map_parts(tc, 4096, |range| {
+            let mut buf = String::with_capacity((range.end - range.start) * 24);
+            for t in range {
+                let b = t * 3;
+                let _ = writeln!(buf, "f {} {} {}", tris[b] + 1, tris[b + 1] + 1, tris[b + 2] + 1);
+            }
+            buf.into_bytes()
+        });
+        // SAFETY: `f_bytes` contains strictly ASCII digits, spaces, `'f'`, and `'\n'`.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&f_bytes) });
     } else {
         for tri in mesh.geom.tri_indices.chunks_exact(3) {
             let _ = writeln!(out, "f {} {} {}", tri[0] + 1, tri[1] + 1, tri[2] + 1);
@@ -244,11 +293,14 @@ fn parse_f32(tok: Option<&str>, line_no: usize) -> Result<f32, String> {
 /// STL files say neither their unit nor which way is up. Slicers and CAD programs take them as millimeters with Z up,
 /// while a scene is in meters with Y up.
 const STL_UNITS_PER_METER: f32 = 1000.0;
+const INV_STL_UNITS_PER_METER: f32 = 1.0 / STL_UNITS_PER_METER;
 
+#[inline]
 fn stl_to_scene([x, y, z]: [f32; 3]) -> [f32; 3] {
-    [x / STL_UNITS_PER_METER, z / STL_UNITS_PER_METER, -y / STL_UNITS_PER_METER]
+    [x * INV_STL_UNITS_PER_METER, z * INV_STL_UNITS_PER_METER, -y * INV_STL_UNITS_PER_METER]
 }
 
+#[inline]
 fn scene_to_stl([x, y, z]: [f32; 3]) -> [f32; 3] {
     [x * STL_UNITS_PER_METER, -z * STL_UNITS_PER_METER, y * STL_UNITS_PER_METER]
 }
@@ -257,22 +309,29 @@ fn scene_to_stl([x, y, z]: [f32; 3]) -> [f32; 3] {
 struct StlWelder {
     geom: GeometryStore,
     known: DetHashMap<[i64; 3], u32>,
-    cell: f64,
+    inv_cell: f64,
 }
 
 impl StlWelder {
     /// `largest` is the largest coordinate of the file. Numbers that differ by rounding only are one position, at any size.
     fn new(largest: f32, triangles: usize) -> Self {
+        let cell = (f64::from(largest) * 2f64.powi(-21)).max(f64::from(f32::MIN_POSITIVE));
         Self {
             geom: GeometryStore::with_capacity(triangles / 2 + 16, triangles),
             known: det_map_with_capacity(triangles),
-            cell: (f64::from(largest) * 2f64.powi(-21)).max(f64::from(f32::MIN_POSITIVE)),
+            inv_cell: 1.0 / cell,
         }
     }
 
+    #[inline]
     fn add(&mut self, corners: [[f32; 3]; 3], face: u32) -> bool {
+        let inv = self.inv_cell;
         let ids = corners.map(|p| {
-            let key = p.map(|c| (f64::from(c) / self.cell).round() as i64);
+            let key = [
+                (f64::from(p[0]) * inv).round() as i64,
+                (f64::from(p[1]) * inv).round() as i64,
+                (f64::from(p[2]) * inv).round() as i64,
+            ];
             *self.known.entry(key).or_insert_with(|| self.geom.push_vertex(stl_to_scene(p)))
         });
         let whole = ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0];
@@ -341,7 +400,23 @@ pub fn import_stl_binary(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> 
     let (triangles, _) = bytes.get(84..84usize.checked_add(count.checked_mul(50)?)?)?.as_chunks::<50>();
     let coordinate = |t: &[u8; 50], at: usize| f32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]);
     // A normal comes first.
-    let largest = largest(triangles.iter().flat_map(|t| (0..9).map(move |k| coordinate(t, 12 + k * 4))));
+    let largest = if triangles.len() >= 16_384 {
+        let maxes = map_parts(triangles.len(), 4096, |range| {
+            let mut m = 0.0f32;
+            for t in &triangles[range] {
+                for k in 0..9 {
+                    let a = coordinate(t, 12 + k * 4).abs();
+                    if a.is_finite() && a > m {
+                        m = a;
+                    }
+                }
+            }
+            vec![m]
+        });
+        maxes.into_iter().fold(0.0f32, f32::max)
+    } else {
+        largest(triangles.iter().flat_map(|t| (0..9).map(move |k| coordinate(t, 12 + k * 4))))
+    };
     let mut mesh = StlWelder::new(largest, count);
     for (face, t) in triangles.iter().enumerate() {
         mesh.add(std::array::from_fn(|c| std::array::from_fn(|k| coordinate(t, 12 + c * 12 + k * 4))), face as u32);

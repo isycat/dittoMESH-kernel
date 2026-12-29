@@ -100,41 +100,62 @@ impl Move {
         let (out, turned_out) = (SendPtr(src.texels.as_mut_ptr()), SendPtr(turned.as_mut_ptr()));
         let copied = AtomicU64::new(0);
         let found = AtomicU64::new(0);
+        let inv_new_tile = [1.0 / new_tile[0], 1.0 / new_tile[1]];
+        let old_grid_f = [f64::from(old.grid.0), f64::from(old.grid.1)];
+        let tile_cols = src.cols;
+        let tile_mask = (1usize << TILE_SHIFT) - 1;
+        let has_turns = !turned.is_empty();
         parallel_for(h, 16, |from, to| {
             let (out, turned_out) = (out, turned_out);
-            let (mut exact, mut all) = (0, 0);
-            let mut last = (FREE, [[0.0; 2]; 3], [[0.0; 2]; 3], Turn::NONE);
-            for (y, x) in (from..to).flat_map(|y| (0..w).map(move |x| (y, x))) {
-                let centre = [x as f64 + 0.5, y as f64 + 0.5];
-                let t = owner.get(y * w + x).map_or(FREE, |t| t.load(Ordering::Relaxed));
-                let mut turn = Turn::NONE;
-                let at = if t != FREE {
-                    if last.0 != t {
-                        let (a, b) = (old.corners(was(t as usize) as usize), new.corners(t as usize));
-                        last = (t, a, b, if turned.is_empty() { Turn::NONE } else { turn_of(geom, t as usize, &a, &b) });
+            let (mut exact, mut all) = (0u64, 0u64);
+            let mut last_t = FREE;
+            let mut last_carry = CarryAffine::IDENTITY;
+            let mut last_turn = Turn::NONE;
+            for y in from..to {
+                let cy = y as f64 + 0.5;
+                let y_row = y * w;
+                let tile_row = (y >> TILE_SHIFT) * tile_cols;
+                let ly_off = (y & tile_mask) << TILE_SHIFT;
+                let stay_tile_y = (cy * inv_new_tile[1]).floor();
+                let stay_y_ok = stay_tile_y < old_grid_f[1];
+                let stay_y = (cy * inv_new_tile[1]) * old_tile[1];
+                for x in 0..w {
+                    let cx = x as f64 + 0.5;
+                    let t = if whole { FREE } else { owner[y_row + x].load(Ordering::Relaxed) };
+                    let mut turn = Turn::NONE;
+                    let at = if t != FREE {
+                        if last_t != t {
+                            let (a, b) = (old.corners(was(t as usize) as usize), new.corners(t as usize));
+                            last_t = t;
+                            last_carry = if a == b && old.size == new.size {
+                                CarryAffine::IDENTITY
+                            } else {
+                                CarryAffine::new(&a, &b)
+                            };
+                            last_turn = if has_turns { turn_of(geom, t as usize, &a, &b) } else { Turn::NONE };
+                        }
+                        turn = last_turn;
+                        Some(last_carry.apply([cx, cy]))
+                    } else if stays && stay_y_ok {
+                        let tx = cx * inv_new_tile[0];
+                        (tx.floor() < old_grid_f[0]).then_some([tx * old_tile[0], stay_y])
+                    } else {
+                        None
+                    };
+                    let Some(mut at) = at.filter(|at| at[0].is_finite() && at[1].is_finite()) else { continue };
+                    all += 1;
+                    let near = [at[0].floor() + 0.5, at[1].floor() + 0.5];
+                    if (at[0] - near[0]).abs() < SNAP && (at[1] - near[1]).abs() < SNAP {
+                        at = near;
+                        exact += 1;
                     }
-                    let (_, a, b, turned) = last;
-                    turn = turned;
-                    if a == b && old.size == new.size { Some(centre) } else { Some(carry(&a, &b, centre)) }
-                } else if stays {
-                    let tile = [(centre[0] / new_tile[0]).floor(), (centre[1] / new_tile[1]).floor()];
-                    (tile[0] < f64::from(old.grid.0) && tile[1] < f64::from(old.grid.1))
-                        .then(|| [0, 1].map(|k| (tile[k] + centre[k] / new_tile[k] - tile[k]) * old_tile[k]))
-                } else {
-                    None
-                };
-                let Some(mut at) = at.filter(|at| at.iter().all(|c| c.is_finite())) else { continue };
-                all += 1;
-                let near = at.map(|c| c.floor() + 0.5);
-                if (0..2).all(|k| (at[k] - near[k]).abs() < SNAP) {
-                    at = near;
-                    exact += 1;
-                }
-                if let Some(i) = src.index(x, y) {
+                    // `TexelMap::whole` lays out tiles in row-major order `slot = tile_row + (x >> TILE_SHIFT)`.
+                    let slot = tile_row + (x >> TILE_SHIFT);
+                    let i = (slot << (2 * TILE_SHIFT)) | ly_off | (x & tile_mask);
                     // SAFETY: each row is written by one thread, and both maps outlive the loop.
                     unsafe {
-                        *out.0.add(i) = at.map(|c| c as f32);
-                        if !turned.is_empty() {
+                        *out.0.add(i) = [at[0] as f32, at[1] as f32];
+                        if has_turns {
                             *turned_out.0.add(i) = turn;
                         }
                     }
@@ -203,13 +224,50 @@ impl Move {
     }
 }
 
-/// The point of triangle `old` that lies where `at` lies in `new`.
-fn carry(old: &[[f64; 2]; 3], new: &[[f64; 2]; 3], at: [f64; 2]) -> [f64; 2] {
-    let (b, c) = ([new[1][0] - new[0][0], new[1][1] - new[0][1]], [new[2][0] - new[0][0], new[2][1] - new[0][1]]);
-    let p = [at[0] - new[0][0], at[1] - new[0][1]];
-    let area = b[0] * c[1] - b[1] * c[0];
-    let (s, t) = ((p[0] * c[1] - p[1] * c[0]) / area, (b[0] * p[1] - b[1] * p[0]) / area);
-    std::array::from_fn(|k| old[0][k] + (old[1][k] - old[0][k]) * s + (old[2][k] - old[0][k]) * t)
+/// Precomputed affine map from triangle `new` to triangle `old`, avoiding per-texel divisions.
+#[derive(Clone, Copy)]
+struct CarryAffine {
+    identity: bool,
+    new0: [f64; 2],
+    old0: [f64; 2],
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+}
+
+impl CarryAffine {
+    const IDENTITY: Self = Self { identity: true, new0: [0.0; 2], old0: [0.0; 2], m00: 1.0, m01: 0.0, m10: 0.0, m11: 1.0 };
+
+    #[inline]
+    fn new(old: &[[f64; 2]; 3], new: &[[f64; 2]; 3]) -> Self {
+        let (b0, b1) = (new[1][0] - new[0][0], new[1][1] - new[0][1]);
+        let (c0, c1) = (new[2][0] - new[0][0], new[2][1] - new[0][1]);
+        let inv_area = 1.0 / (b0 * c1 - b1 * c0);
+        let (sx, sy) = (c1 * inv_area, -c0 * inv_area);
+        let (tx, ty) = (-b1 * inv_area, b0 * inv_area);
+        let (o1x, o1y) = (old[1][0] - old[0][0], old[1][1] - old[0][1]);
+        let (o2x, o2y) = (old[2][0] - old[0][0], old[2][1] - old[0][1]);
+        Self {
+            identity: false,
+            new0: new[0],
+            old0: old[0],
+            m00: o1x * sx + o2x * tx,
+            m01: o1x * sy + o2x * ty,
+            m10: o1y * sx + o2y * tx,
+            m11: o1y * sy + o2y * ty,
+        }
+    }
+
+    #[inline(always)]
+    fn apply(self, at: [f64; 2]) -> [f64; 2] {
+        if self.identity {
+            return at;
+        }
+        let px = at[0] - self.new0[0];
+        let py = at[1] - self.new0[1];
+        [self.old0[0] + self.m00 * px + self.m01 * py, self.old0[1] + self.m10 * px + self.m11 * py]
+    }
 }
 
 fn reduce_layers(layers: &mut [MaterialLayer], by: &Reduce) {
@@ -318,17 +376,91 @@ fn alike<const N: usize>(a: &TiledTex<N>, b: &TiledTex<N>, tile: usize, reach: u
     within(a, b, tile, reach) && within(b, a, tile, reach)
 }
 
+/// Computes O(1)-per-element sliding-window `[min, max]` over `src[0..len]` with radius `reach`
+/// using the van Herk / Gil-Werman block prefix/suffix algorithm (exact for all window positions).
+fn sliding_min_max_1d<const N: usize>(
+    src_lo: &[[f32; N]],
+    src_hi: &[[f32; N]],
+    reach: usize,
+    pre_lo: &mut Vec<[f32; N]>,
+    pre_hi: &mut Vec<[f32; N]>,
+    suf_lo: &mut Vec<[f32; N]>,
+    suf_hi: &mut Vec<[f32; N]>,
+) {
+    let len = src_lo.len();
+    let win = (2 * reach + 1).max(1);
+    pre_lo.resize(len, [0.0; N]);
+    pre_hi.resize(len, [0.0; N]);
+    suf_lo.resize(len, [0.0; N]);
+    suf_hi.resize(len, [0.0; N]);
+    let mut start = 0;
+    while start < len {
+        let end = (start + win).min(len);
+        pre_lo[start] = src_lo[start];
+        pre_hi[start] = src_hi[start];
+        for i in (start + 1)..end {
+            for c in 0..N {
+                pre_lo[i][c] = pre_lo[i - 1][c].min(src_lo[i][c]);
+                pre_hi[i][c] = pre_hi[i - 1][c].max(src_hi[i][c]);
+            }
+        }
+        suf_lo[end - 1] = src_lo[end - 1];
+        suf_hi[end - 1] = src_hi[end - 1];
+        for i in (start..end - 1).rev() {
+            for c in 0..N {
+                suf_lo[i][c] = suf_lo[i + 1][c].min(src_lo[i][c]);
+                suf_hi[i][c] = suf_hi[i + 1][c].max(src_hi[i][c]);
+            }
+        }
+        start = end;
+    }
+}
+
+#[inline(always)]
+fn query_sliding_window<const N: usize>(
+    l: usize,
+    r: usize,
+    win: usize,
+    pre_lo: &[[f32; N]],
+    pre_hi: &[[f32; N]],
+    suf_lo: &[[f32; N]],
+    suf_hi: &[[f32; N]],
+) -> ([f32; N], [f32; N]) {
+    if l / win == r / win {
+        if l.is_multiple_of(win) {
+            (pre_lo[r], pre_hi[r])
+        } else {
+            (suf_lo[l], suf_hi[l])
+        }
+    } else {
+        let mut lo = [0.0; N];
+        let mut hi = [0.0; N];
+        for c in 0..N {
+            lo[c] = suf_lo[l][c].min(pre_lo[r][c]);
+            hi[c] = suf_hi[l][c].max(pre_hi[r][c]);
+        }
+        (lo, hi)
+    }
+}
+
 fn within<const N: usize>(a: &TiledTex<N>, b: &TiledTex<N>, tile: usize, reach: usize) -> bool {
     let (w, h) = (a.width as usize, a.height as usize);
     let cols = w.div_ceil(1 << TILE_SHIFT);
     let (x0, y0) = ((tile % cols) << TILE_SHIFT, (tile / cols) << TILE_SHIFT);
     let (x1, y1) = ((x0 + (1 << TILE_SHIFT)).min(w), (y0 + (1 << TILE_SHIFT)).min(h));
     let (from, to) = (y0.saturating_sub(reach), (y1 + reach).min(h));
-    // The least and the most of `b` around each texel, first along the rows and then across them.
     let width = x1 - x0;
-    let mut rows = vec![([f32::MAX; N], [f32::MIN; N]); width * (to - from)];
+    let row_count = to - from;
+    let win = (2 * reach + 1).max(1);
     let around = (x0.saturating_sub(reach), (x1 + reach).min(w));
     let mut line = Vec::with_capacity(around.1 - around.0);
+    let mut pre_lo = Vec::with_capacity(around.1 - around.0);
+    let mut pre_hi = Vec::with_capacity(around.1 - around.0);
+    let mut suf_lo = Vec::with_capacity(around.1 - around.0);
+    let mut suf_hi = Vec::with_capacity(around.1 - around.0);
+    // Horizontal O(1)/texel van Herk sliding min/max stored column-major (`i * row_count + r`) for contiguous vertical pass.
+    let mut col_lo = vec![[0.0f32; N]; width * row_count];
+    let mut col_hi = vec![[0.0f32; N]; width * row_count];
     for y in from..to {
         line.clear();
         let mut x = around.0;
@@ -337,24 +469,49 @@ fn within<const N: usize>(a: &TiledTex<N>, b: &TiledTex<N>, tile: usize, reach: 
             line.extend_from_slice(b.data.span(y, x, end));
             x = end;
         }
-        for (i, (lo, hi)) in rows[(y - from) * width..(y - from + 1) * width].iter_mut().enumerate() {
+        sliding_min_max_1d(&line, &line, reach, &mut pre_lo, &mut pre_hi, &mut suf_lo, &mut suf_hi);
+        let ry = y - from;
+        let line_last = line.len() - 1;
+        for i in 0..width {
             let at = x0 + i - around.0;
-            for px in &line[at.saturating_sub(reach)..(at + reach + 1).min(line.len())] {
-                for c in 0..N {
-                    lo[c] = lo[c].min(px[c]);
-                    hi[c] = hi[c].max(px[c]);
+            let l = at.saturating_sub(reach);
+            let r = (at + reach).min(line_last);
+            let (lo, hi) = query_sliding_window(l, r, win, &pre_lo, &pre_hi, &suf_lo, &suf_hi);
+            let dst = i * row_count + ry;
+            col_lo[dst] = lo;
+            col_hi[dst] = hi;
+        }
+    }
+    // Vertical O(1)/texel van Herk sliding min/max per column, checking `a` immediately with early exit.
+    let tile_h = y1 - y0;
+    let mut a_rows: Vec<&[[f32; N]]> = Vec::with_capacity(tile_h);
+    for y in y0..y1 {
+        a_rows.push(a.data.span(y, x0, x1));
+    }
+    let row_last = row_count - 1;
+    for i in 0..width {
+        let base = i * row_count;
+        sliding_min_max_1d(
+            &col_lo[base..base + row_count],
+            &col_hi[base..base + row_count],
+            reach,
+            &mut pre_lo,
+            &mut pre_hi,
+            &mut suf_lo,
+            &mut suf_hi,
+        );
+        for (ty, y) in (y0..y1).enumerate() {
+            let ry = y - from;
+            let l = ry.saturating_sub(reach);
+            let r = (ry + reach).min(row_last);
+            let (lo, hi) = query_sliding_window(l, r, win, &pre_lo, &pre_hi, &suf_lo, &suf_hi);
+            let px = &a_rows[ty][i];
+            for c in 0..N {
+                if px[c] < lo[c] - ALIKE || px[c] > hi[c] + ALIKE {
+                    return false;
                 }
             }
         }
     }
-    (y0..y1).all(|y| {
-        let near = y.saturating_sub(reach).max(from)..(y + reach + 1).min(to);
-        a.data.span(y, x0, x1).iter().enumerate().all(|(i, px)| {
-            (0..N).all(|c| {
-                let least = near.clone().map(|row| rows[(row - from) * width + i].0[c]).fold(f32::MAX, f32::min);
-                let most = near.clone().map(|row| rows[(row - from) * width + i].1[c]).fold(f32::MIN, f32::max);
-                (least - ALIKE..=most + ALIKE).contains(&px[c])
-            })
-        })
-    })
+    true
 }

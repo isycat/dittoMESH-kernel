@@ -218,6 +218,22 @@ impl PrefixTree {
         Ok(Self { single_symbol: None, max_bits, root_mask, table })
     }
 
+    /// Single-level fast decode when `self.max_bits <= ROOT_BITS` and caller ensured `br.bits >= self.max_bits`.
+    #[inline(always)]
+    fn decode_root_fast(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        if let Some(s) = self.single_symbol {
+            return Ok(s);
+        }
+        let entry = self.table[(br.buf & self.root_mask) as usize];
+        let len = entry & 0xFF;
+        if len == 0 {
+            return Err("invalid VP8L Huffman symbol".into());
+        }
+        br.buf >>= len;
+        br.bits -= len;
+        Ok((entry >> 8) as u16)
+    }
+
     #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
         if let Some(s) = self.single_symbol {
@@ -348,16 +364,20 @@ struct HuffmanGroup {
     blue: PrefixTree,
     alpha: PrefixTree,
     dist: PrefixTree,
+    fast_rgba: bool,
 }
 
 fn read_huffman_group(br: &mut BitReader<'_>, cache_size: usize) -> Result<HuffmanGroup, String> {
-    Ok(HuffmanGroup {
-        green: read_prefix_tree(br, 256 + 24 + cache_size)?,
-        red: read_prefix_tree(br, 256)?,
-        blue: read_prefix_tree(br, 256)?,
-        alpha: read_prefix_tree(br, 256)?,
-        dist: read_prefix_tree(br, 40)?,
-    })
+    let green = read_prefix_tree(br, 256 + 24 + cache_size)?;
+    let red = read_prefix_tree(br, 256)?;
+    let blue = read_prefix_tree(br, 256)?;
+    let alpha = read_prefix_tree(br, 256)?;
+    let dist = read_prefix_tree(br, 40)?;
+    let fast_rgba = green.max_bits <= ROOT_BITS
+        && red.max_bits <= ROOT_BITS
+        && blue.max_bits <= ROOT_BITS
+        && alpha.max_bits <= ROOT_BITS;
+    Ok(HuffmanGroup { green, red, blue, alpha, dist, fast_rgba })
 }
 
 fn decode_vp8l_image_data(
@@ -427,6 +447,76 @@ fn decode_vp8l_image_data(
             g = &groups[group_ids[mi] as usize];
             let tile_end_x = ((x | tile_mask) + 1).min(width);
             next_switch = idx + (tile_end_x - x);
+        }
+
+        if g.fast_rgba && (br.bits >= 36 || br.pos + 8 <= br.data.len()) {
+            if br.bits < 36 {
+                br.fill();
+            }
+            let sym = g.green.decode_root_fast(br)? as u32;
+            if sym < 256 {
+                let r = g.red.decode_root_fast(br)? as u32;
+                let b = g.blue.decode_root_fast(br)? as u32;
+                let a = g.alpha.decode_root_fast(br)? as u32;
+                let argb = (a << 24) | (r << 16) | (sym << 8) | b;
+                out[idx] = argb;
+                if cache_size > 0 {
+                    let key = (argb.wrapping_mul(0x1e35_a7bd) >> cache_shift) as usize;
+                    color_cache[key] = argb;
+                }
+                idx += 1;
+                continue;
+            }
+            if sym >= 256 + 24 {
+                let ci = (sym - 280) as usize;
+                if ci >= color_cache.len() {
+                    return Err("VP8L color cache index out of bounds".into());
+                }
+                out[idx] = color_cache[ci];
+                idx += 1;
+                continue;
+            }
+            let len = decode_prefix_val(br, sym - 256)?;
+            let dist_sym = g.dist.decode(br)? as u32;
+            let dist_code = decode_prefix_val(br, dist_sym)?;
+            let dist = if dist_code > 120 {
+                dist_code - 120
+            } else {
+                let (xi, yi) = DISTANCE_MAP[dist_code - 1];
+                (xi + yi * (width as i32)).max(1) as usize
+            };
+            if dist == 0 || dist > idx || idx + len > total {
+                return Err("VP8L LZ77 back-reference out of bounds".into());
+            }
+            if dist == 1 {
+                let argb = out[idx - 1];
+                out[idx..idx + len].fill(argb);
+                if cache_size > 0 {
+                    let key = (argb.wrapping_mul(0x1e35_a7bd) >> cache_shift) as usize;
+                    color_cache[key] = argb;
+                }
+                idx += len;
+            } else if cache_size == 0 && dist >= len {
+                out.copy_within(idx - dist..idx - dist + len, idx);
+                idx += len;
+            } else if cache_size == 0 {
+                let mut copied = 0usize;
+                while copied < len {
+                    let chunk = (len - copied).min(dist);
+                    out.copy_within(idx - dist..idx - dist + chunk, idx);
+                    idx += chunk;
+                    copied += chunk;
+                }
+            } else {
+                for _ in 0..len {
+                    let argb = out[idx - dist];
+                    out[idx] = argb;
+                    let key = (argb.wrapping_mul(0x1e35_a7bd) >> cache_shift) as usize;
+                    color_cache[key] = argb;
+                    idx += 1;
+                }
+            }
+            continue;
         }
 
         let sym = g.green.decode(br)? as u32;
@@ -511,6 +601,27 @@ fn add_pixels(a: u32, b: u32) -> u32 {
 }
 
 #[inline(always)]
+fn predict_mode<const MODE: u32>(l: u32, t: u32, tl: u32, tr: u32) -> u32 {
+    match MODE {
+        0 => 0xFF00_0000,
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => avg2(avg2(l, tr), t),
+        6 => avg2(l, tl),
+        7 => avg2(l, t),
+        8 => avg2(tl, t),
+        9 => avg2(t, tr),
+        10 => avg2(avg2(l, tl), avg2(t, tr)),
+        11 => select_predictor(l, t, tl),
+        12 => clamp_add_sub_full(l, t, tl),
+        13 => clamp_add_sub_half(avg2(l, t), tl),
+        _ => 0xFF00_0000,
+    }
+}
+
+#[inline(always)]
 fn undo_predictor_span<const MODE: u32>(
     cur: &mut [u32],
     prev: &[u32],
@@ -520,28 +631,19 @@ fn undo_predictor_span<const MODE: u32>(
 ) {
     let row0 = cur[0];
     let mut l = cur[x_start - 1];
-    for x in x_start..x_end {
+    let body_end = x_end.min(w.saturating_sub(1));
+    for x in x_start..body_end {
         let t = prev[x];
         let tl = prev[x - 1];
-        let tr = if x + 1 < w { prev[x + 1] } else { row0 };
-        let pred = match MODE {
-            0 => 0xFF00_0000,
-            1 => l,
-            2 => t,
-            3 => tr,
-            4 => tl,
-            5 => avg2(avg2(l, tr), t),
-            6 => avg2(l, tl),
-            7 => avg2(l, t),
-            8 => avg2(tl, t),
-            9 => avg2(t, tr),
-            10 => avg2(avg2(l, tl), avg2(t, tr)),
-            11 => select_predictor(l, t, tl),
-            12 => clamp_add_sub_full(l, t, tl),
-            13 => clamp_add_sub_half(avg2(l, t), tl),
-            _ => 0xFF00_0000,
-        };
-        l = add_pixels(cur[x], pred);
+        let tr = prev[x + 1];
+        l = add_pixels(cur[x], predict_mode::<MODE>(l, t, tl, tr));
+        cur[x] = l;
+    }
+    if x_end == w && body_end >= x_start && body_end < w {
+        let x = w - 1;
+        let t = prev[x];
+        let tl = prev[x - 1];
+        l = add_pixels(cur[x], predict_mode::<MODE>(l, t, tl, row0));
         cur[x] = l;
     }
 }
@@ -587,9 +689,8 @@ pub(crate) fn select_predictor(l: u32, t: u32, tl: u32) -> u32 {
         let vl = ((l >> shift) & 0xFF) as i32;
         let vt = ((t >> shift) & 0xFF) as i32;
         let vtl = ((tl >> shift) & 0xFF) as i32;
-        let p = vl + vt - vtl;
-        pa += (p - vl).abs();
-        pb += (p - vt).abs();
+        pa += (vt - vtl).abs();
+        pb += (vl - vtl).abs();
     }
     if pa < pb { l } else { t }
 }
@@ -695,11 +796,9 @@ pub fn decode_webp(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
                     let dst = px_p as *mut u32;
                     for i in s..e {
                         let p = *dst.add(i);
-                        let a = p & 0xFF00_0000;
                         let g = (p >> 8) & 0xFF;
-                        let r = ((p >> 16) & 0xFF).wrapping_add(g) & 0xFF;
-                        let b = (p & 0xFF).wrapping_add(g) & 0xFF;
-                        *dst.add(i) = a | (r << 16) | (g << 8) | b;
+                        let rb = (p & 0x00FF_00FF).wrapping_add((g << 16) | g) & 0x00FF_00FF;
+                        *dst.add(i) = (p & 0xFF00_FF00) | rb;
                     }
                 });
             }
@@ -781,19 +880,43 @@ pub fn decode_webp(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
                 let ppb = 1usize << width_bits;
                 let bits_per_idx = 8u32 >> width_bits;
                 let mask = (1u32 << bits_per_idx) - 1;
+                let mut pal_lut = [0u32; 256];
+                let copy_len = palette.len().min(256);
+                pal_lut[..copy_len].copy_from_slice(&palette[..copy_len]);
                 let dst_p = unpacked.as_mut_ptr() as usize;
                 let src_ref = &pixels;
-                let pal_ref = &palette;
+                let pal_ref = &pal_lut;
                 crate::pool::parallel_for(height, 16, |y_beg, y_end| unsafe {
                     let dst = dst_p as *mut u32;
-                    for y in y_beg..y_end {
-                        let srow = y * w;
-                        let drow = y * ow;
-                        for x in 0..ow {
-                            let packed = (src_ref[srow + (x >> width_bits)] >> 8) & 0xFF;
-                            let shift = ((x & (ppb - 1)) as u32) * bits_per_idx;
-                            let pi = ((packed >> shift) & mask) as usize;
-                            *dst.add(drow + x) = pal_ref.get(pi).copied().unwrap_or(0);
+                    if width_bits == 0 {
+                        for y in y_beg..y_end {
+                            let srow = &src_ref[y * w..y * w + ow];
+                            let drow = dst.add(y * ow);
+                            for (x, &px) in srow.iter().enumerate() {
+                                *drow.add(x) = pal_ref[((px >> 8) & 0xFF) as usize];
+                            }
+                        }
+                    } else {
+                        let full_groups = ow / ppb;
+                        let tail_start = full_groups * ppb;
+                        for y in y_beg..y_end {
+                            let srow = &src_ref[y * w..];
+                            let drow = dst.add(y * ow);
+                            for g in 0..full_groups {
+                                let mut packed = (srow[g] >> 8) & 0xFF;
+                                let base = g * ppb;
+                                for k in 0..ppb {
+                                    *drow.add(base + k) = pal_ref[(packed & mask) as usize];
+                                    packed >>= bits_per_idx;
+                                }
+                            }
+                            if tail_start < ow {
+                                let mut packed = (srow[full_groups] >> 8) & 0xFF;
+                                for x in tail_start..ow {
+                                    *drow.add(x) = pal_ref[(packed & mask) as usize];
+                                    packed >>= bits_per_idx;
+                                }
+                            }
                         }
                     }
                 });

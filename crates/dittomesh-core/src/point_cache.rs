@@ -35,9 +35,22 @@ impl MeshPointCache {
         if vc != self.vertex_count || !time_sec.is_finite() {
             return false;
         }
-        let mut pts = Vec::with_capacity(vc);
-        for i in 0..vc {
-            pts.push([mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]]);
+        let mut pts = vec![[0.0f32; 3]; vc];
+        if vc >= 16_384 {
+            let dst_p = pts.as_mut_ptr() as usize;
+            let px = &mesh.geom.px;
+            let py = &mesh.geom.py;
+            let pz = &mesh.geom.pz;
+            crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+                let dp = dst_p as *mut [f32; 3];
+                for i in beg..end {
+                    *dp.add(i) = [px[i], py[i], pz[i]];
+                }
+            });
+        } else {
+            for i in 0..vc {
+                pts[i] = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
+            }
         }
         self.timestamps.push(time_sec);
         self.frames.push(pts);
@@ -66,10 +79,28 @@ impl MeshPointCache {
         };
         let pa = &self.frames[fa];
         let pb = &self.frames[fb];
-        for i in 0..self.vertex_count {
-            mesh.geom.px[i] = pa[i][0] + (pb[i][0] - pa[i][0]) * alpha;
-            mesh.geom.py[i] = pa[i][1] + (pb[i][1] - pa[i][1]) * alpha;
-            mesh.geom.pz[i] = pa[i][2] + (pb[i][2] - pa[i][2]) * alpha;
+        if self.vertex_count >= 16_384 {
+            let px_p = mesh.geom.px.as_mut_ptr() as usize;
+            let py_p = mesh.geom.py.as_mut_ptr() as usize;
+            let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+            crate::pool::parallel_for(self.vertex_count, 4096, |beg, end| unsafe {
+                let px = px_p as *mut f32;
+                let py = py_p as *mut f32;
+                let pz = pz_p as *mut f32;
+                for i in beg..end {
+                    let a = pa[i];
+                    let b = pb[i];
+                    *px.add(i) = a[0] + (b[0] - a[0]) * alpha;
+                    *py.add(i) = a[1] + (b[1] - a[1]) * alpha;
+                    *pz.add(i) = a[2] + (b[2] - a[2]) * alpha;
+                }
+            });
+        } else {
+            for i in 0..self.vertex_count {
+                mesh.geom.px[i] = pa[i][0] + (pb[i][0] - pa[i][0]) * alpha;
+                mesh.geom.py[i] = pa[i][1] + (pb[i][1] - pa[i][1]) * alpha;
+                mesh.geom.pz[i] = pa[i][2] + (pb[i][2] - pa[i][2]) * alpha;
+            }
         }
         mesh.geom.recompute_normals_full();
         mesh.geom.recompute_aabb();
@@ -83,17 +114,40 @@ impl MeshPointCache {
     pub fn export_mdd(&self) -> Vec<u8> {
         let nf = self.frames.len();
         let np = self.vertex_count;
-        let mut out = Vec::with_capacity(8 + nf * 4 + nf * np * 12);
-        out.extend_from_slice(&(nf as i32).to_be_bytes());
-        out.extend_from_slice(&(np as i32).to_be_bytes());
-        for &t in &self.timestamps {
-            out.extend_from_slice(&t.to_be_bytes());
+        let header_len = 8 + nf * 4;
+        let frame_bytes = np * 12;
+        let mut out = vec![0u8; header_len + nf * frame_bytes];
+        out[0..4].copy_from_slice(&(nf as i32).to_be_bytes());
+        out[4..8].copy_from_slice(&(np as i32).to_be_bytes());
+        for (i, &t) in self.timestamps.iter().enumerate() {
+            let off = 8 + i * 4;
+            out[off..off + 4].copy_from_slice(&t.to_be_bytes());
         }
-        for fr in &self.frames {
-            for p in fr {
-                out.extend_from_slice(&p[0].to_be_bytes());
-                out.extend_from_slice(&p[1].to_be_bytes());
-                out.extend_from_slice(&p[2].to_be_bytes());
+        if nf * np >= 16_384 && nf > 0 {
+            let out_p = out.as_mut_ptr() as usize;
+            let frames = &self.frames;
+            crate::pool::parallel_for(nf, 1, |f_beg, f_end| unsafe {
+                let dst = out_p as *mut u8;
+                for f in f_beg..f_end {
+                    let base = header_len + f * frame_bytes;
+                    let fr = &frames[f];
+                    for (vi, p) in fr.iter().enumerate() {
+                        let off = base + vi * 12;
+                        std::ptr::copy_nonoverlapping(p[0].to_be_bytes().as_ptr(), dst.add(off), 4);
+                        std::ptr::copy_nonoverlapping(p[1].to_be_bytes().as_ptr(), dst.add(off + 4), 4);
+                        std::ptr::copy_nonoverlapping(p[2].to_be_bytes().as_ptr(), dst.add(off + 8), 4);
+                    }
+                }
+            });
+        } else {
+            let mut off = header_len;
+            for fr in &self.frames {
+                for p in fr {
+                    out[off..off + 4].copy_from_slice(&p[0].to_be_bytes());
+                    out[off + 4..off + 8].copy_from_slice(&p[1].to_be_bytes());
+                    out[off + 8..off + 12].copy_from_slice(&p[2].to_be_bytes());
+                    off += 12;
+                }
             }
         }
         out
@@ -122,18 +176,40 @@ impl MeshPointCache {
             timestamps.push(f32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()));
             pos += 4;
         }
-        let mut frames = Vec::with_capacity(nf);
-        for _ in 0..nf {
-            let mut fr = Vec::with_capacity(np);
-            for _ in 0..np {
-                let x = f32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-                let y = f32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
-                let z = f32::from_be_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
-                fr.push([x, y, z]);
-                pos += 12;
+        let data_start = pos;
+        let frame_bytes = np * 12;
+        let frames: Vec<Vec<[f32; 3]>> = if nf * np >= 16_384 {
+            crate::pool::map_parts(nf, 1, |f_range| {
+                let mut part = Vec::with_capacity(f_range.len());
+                for f in f_range {
+                    let mut fr = Vec::with_capacity(np);
+                    let mut off = data_start + f * frame_bytes;
+                    for _ in 0..np {
+                        let x = f32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+                        let y = f32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                        let z = f32::from_be_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+                        fr.push([x, y, z]);
+                        off += 12;
+                    }
+                    part.push(fr);
+                }
+                part
+            })
+        } else {
+            let mut frames = Vec::with_capacity(nf);
+            for _ in 0..nf {
+                let mut fr = Vec::with_capacity(np);
+                for _ in 0..np {
+                    let x = f32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+                    let y = f32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+                    let z = f32::from_be_bytes(bytes[pos + 8..pos + 12].try_into().unwrap());
+                    fr.push([x, y, z]);
+                    pos += 12;
+                }
+                frames.push(fr);
             }
-            frames.push(fr);
-        }
+            frames
+        };
         let fps = if nf >= 2 && timestamps[1] > timestamps[0] {
             1.0 / (timestamps[1] - timestamps[0])
         } else {

@@ -271,14 +271,13 @@ impl ClothSim {
                     let pb = [mesh.geom.px[b], mesh.geom.py[b], mesh.geom.pz[b]];
                     let pc = [mesh.geom.px[c], mesh.geom.py[c], mesh.geom.pz[c]];
                     let cr = cross3(sub3(pb, pa), sub3(pc, pa));
-                    let area2 = len3(cr);
-                    if area2 < 1e-8 {
+                    let area2_sq = dot3(cr, cr);
+                    if area2_sq < 1e-16 {
                         continue;
                     }
-                    let n = scale3(cr, 1.0 / area2);
                     let v_avg = scale3(add3(add3(self.velocities[a], self.velocities[b]), self.velocities[c]), INV_3);
                     let v_rel = sub3(self.params.wind, v_avg);
-                    let impulse = scale3(n, wind_k * area2 * dot3(v_rel, n));
+                    let impulse = scale3(cr, wind_k * dot3(v_rel, cr) / area2_sq.sqrt());
                     for &vi in &[a, b, c] {
                         let w = self.inv_mass[vi];
                         if w > 0.0 {
@@ -764,8 +763,9 @@ impl RigidBody {
     /// Copies transformed rest-pose `base_mesh` vertices into `out_mesh` using this body's pose!
     pub fn apply_to_mesh(&self, base_mesh: &Mesh, out_mesh: &mut Mesh) {
         let vc = base_mesh.geom.vertex_count().min(out_mesh.geom.vertex_count());
+        let [c0, c1, c2] = quat_to_mat3(self.rot);
+        let pos = self.pos;
         if vc >= 4096 {
-            let (rot, pos) = (self.rot, self.pos);
             let bg = &base_mesh.geom;
             let ox_p = out_mesh.geom.px.as_mut_ptr() as usize;
             let oy_p = out_mesh.geom.py.as_mut_ptr() as usize;
@@ -777,28 +777,38 @@ impl RigidBody {
                 let (ox, oy, oz) = (ox_p as *mut f32, oy_p as *mut f32, oz_p as *mut f32);
                 let (onx, ony, onz) = (onx_p as *mut f32, ony_p as *mut f32, onz_p as *mut f32);
                 for i in s..e {
-                    let rp = add3(quat_rotate(rot, [bg.px[i], bg.py[i], bg.pz[i]]), pos);
-                    let rn = norm3(quat_rotate(rot, [bg.nx[i], bg.ny[i], bg.nz[i]]));
-                    *ox.add(i) = rp[0];
-                    *oy.add(i) = rp[1];
-                    *oz.add(i) = rp[2];
+                    let (px, py, pz) = (bg.px[i], bg.py[i], bg.pz[i]);
+                    *ox.add(i) = c0[0] * px + c1[0] * py + c2[0] * pz + pos[0];
+                    *oy.add(i) = c0[1] * px + c1[1] * py + c2[1] * pz + pos[1];
+                    *oz.add(i) = c0[2] * px + c1[2] * py + c2[2] * pz + pos[2];
+                    let (nx, ny, nz) = (bg.nx[i], bg.ny[i], bg.nz[i]);
+                    let rn = norm3([
+                        c0[0] * nx + c1[0] * ny + c2[0] * nz,
+                        c0[1] * nx + c1[1] * ny + c2[1] * nz,
+                        c0[2] * nx + c1[2] * ny + c2[2] * nz,
+                    ]);
                     *onx.add(i) = rn[0];
                     *ony.add(i) = rn[1];
                     *onz.add(i) = rn[2];
                 }
             });
         } else {
+            let bg = &base_mesh.geom;
+            let og = &mut out_mesh.geom;
             for i in 0..vc {
-                let p = [base_mesh.geom.px[i], base_mesh.geom.py[i], base_mesh.geom.pz[i]];
-                let n = [base_mesh.geom.nx[i], base_mesh.geom.ny[i], base_mesh.geom.nz[i]];
-                let rp = add3(quat_rotate(self.rot, p), self.pos);
-                let rn = norm3(quat_rotate(self.rot, n));
-                out_mesh.geom.px[i] = rp[0];
-                out_mesh.geom.py[i] = rp[1];
-                out_mesh.geom.pz[i] = rp[2];
-                out_mesh.geom.nx[i] = rn[0];
-                out_mesh.geom.ny[i] = rn[1];
-                out_mesh.geom.nz[i] = rn[2];
+                let (px, py, pz) = (bg.px[i], bg.py[i], bg.pz[i]);
+                og.px[i] = c0[0] * px + c1[0] * py + c2[0] * pz + pos[0];
+                og.py[i] = c0[1] * px + c1[1] * py + c2[1] * pz + pos[1];
+                og.pz[i] = c0[2] * px + c1[2] * py + c2[2] * pz + pos[2];
+                let (nx, ny, nz) = (bg.nx[i], bg.ny[i], bg.nz[i]);
+                let rn = norm3([
+                    c0[0] * nx + c1[0] * ny + c2[0] * nz,
+                    c0[1] * nx + c1[1] * ny + c2[1] * nz,
+                    c0[2] * nx + c1[2] * ny + c2[2] * nz,
+                ]);
+                og.nx[i] = rn[0];
+                og.ny[i] = rn[1];
+                og.nz[i] = rn[2];
             }
         }
         out_mesh.geom.recompute_aabb();
@@ -853,16 +863,30 @@ impl RigidBodyWorld {
             if n_bodies > 16 { Vec::with_capacity(n_bodies) } else { Vec::new() };
         let mut cand_pairs: Vec<(usize, usize)> =
             if n_bodies > 16 { Vec::with_capacity(n_bodies * 4) } else { Vec::new() };
+        // Precompute substep damping factors once instead of calling powf(h) per body per substep.
+        let dampings: Vec<(f32, f32)> = self
+            .bodies
+            .iter()
+            .map(|b| {
+                if b.inv_mass <= 0.0 {
+                    (1.0, 1.0)
+                } else {
+                    (
+                        (1.0 - b.linear_damping.clamp(0.0, 0.99)).powf(h),
+                        (1.0 - b.angular_damping.clamp(0.0, 0.99)).powf(h),
+                    )
+                }
+            })
+            .collect();
+        let grav_h = scale3(self.gravity, h);
 
         for _ in 0..steps {
             // 1. Symplectic Euler velocity integration.
-            for b in &mut self.bodies {
+            for (b, &(ld, ad)) in self.bodies.iter_mut().zip(&dampings) {
                 if b.inv_mass <= 0.0 {
                     continue;
                 }
-                let ld = (1.0 - b.linear_damping.clamp(0.0, 0.99)).powf(h);
-                let ad = (1.0 - b.angular_damping.clamp(0.0, 0.99)).powf(h);
-                b.vel = scale3(add3(b.vel, scale3(self.gravity, h)), ld);
+                b.vel = scale3(add3(b.vel, grav_h), ld);
                 b.ang_vel = scale3(b.ang_vel, ad);
             }
 
@@ -876,8 +900,9 @@ impl RigidBodyWorld {
                 let w_len = len3(w);
                 if w_len > 1e-7 {
                     let half = 0.5 * w_len * h;
-                    let s = half.sin() / w_len;
-                    let dq = [w[0] * s, w[1] * s, w[2] * s, half.cos()];
+                    let (sh, ch) = half.sin_cos();
+                    let s = sh / w_len;
+                    let dq = [w[0] * s, w[1] * s, w[2] * s, ch];
                     b.rot = quat_norm(quat_mul(dq, b.rot));
                 }
             }
@@ -898,16 +923,26 @@ impl RigidBodyWorld {
                             }
                         }
                         RigidShape::Box { half_extents: he } => {
+                            let [rx, ry, rz] = quat_to_mat3(self.bodies[bi].rot);
+                            let ex = scale3(rx, he[0]);
+                            let ey = scale3(ry, he[1]);
+                            let ez = scale3(rz, he[2]);
+                            let pos = self.bodies[bi].pos;
+                            if pos[1] - (ex[1].abs() + ey[1].abs() + ez[1].abs()) >= gy {
+                                continue;
+                            }
                             let mut deepest = 0.0f32;
                             let mut contacts = [([0.0f32; 3], 0.0f32); 8];
                             let mut n_contacts = 0usize;
                             for sx in [-1.0f32, 1.0] {
+                                let bx = [pos[0] + sx * ex[0], pos[1] + sx * ex[1], pos[2] + sx * ex[2]];
                                 for sy in [-1.0f32, 1.0] {
+                                    let bxy = [bx[0] + sy * ey[0], bx[1] + sy * ey[1], bx[2] + sy * ey[2]];
                                     for sz in [-1.0f32, 1.0] {
-                                        let local = [sx * he[0], sy * he[1], sz * he[2]];
-                                        let wp = add3(self.bodies[bi].pos, quat_rotate(self.bodies[bi].rot, local));
-                                        let pen = gy - wp[1];
+                                        let wy = bxy[1] + sz * ez[1];
+                                        let pen = gy - wy;
                                         if pen > 0.0 {
+                                            let wp = [bxy[0] + sz * ez[0], wy, bxy[2] + sz * ez[2]];
                                             deepest = deepest.max(pen);
                                             contacts[n_contacts] = (wp, pen);
                                             n_contacts += 1;
@@ -1048,10 +1083,10 @@ impl RigidBodyWorld {
                                 let eff_r = match self.bodies[bi].shape {
                                     RigidShape::Sphere { radius } => radius,
                                     RigidShape::Box { half_extents } => {
-                                        let ax = quat_rotate(self.bodies[bi].rot, [half_extents[0], 0.0, 0.0]);
-                                        let ay = quat_rotate(self.bodies[bi].rot, [0.0, half_extents[1], 0.0]);
-                                        let az = quat_rotate(self.bodies[bi].rot, [0.0, 0.0, half_extents[2]]);
-                                        dot3(ax, n).abs() + dot3(ay, n).abs() + dot3(az, n).abs()
+                                        let [ax, ay, az] = quat_to_mat3(self.bodies[bi].rot);
+                                        dot3(ax, n).abs() * half_extents[0]
+                                            + dot3(ay, n).abs() * half_extents[1]
+                                            + dot3(az, n).abs() * half_extents[2]
                                     }
                                 };
                                 let dist = dot3(sub3(self.bodies[bi].pos, *origin), n);
@@ -1111,9 +1146,10 @@ fn detect_pair_contact(a: &RigidBody, b: &RigidBody) -> Option<([f32; 3], [f32; 
     match (a.shape, b.shape) {
         (RigidShape::Sphere { radius: ra }, RigidShape::Sphere { radius: rb }) => {
             let diff = sub3(b.pos, a.pos);
-            let d = len3(diff);
             let r_sum = ra + rb;
-            if d < r_sum {
+            let d2 = dot3(diff, diff);
+            if d2 < r_sum * r_sum {
+                let d = d2.sqrt();
                 let n = if d > 1e-6 { scale3(diff, 1.0 / d) } else { [0.0, 1.0, 0.0] };
                 let cp = add3(a.pos, scale3(n, ra - 0.5 * (r_sum - d)));
                 Some((cp, n, r_sum - d))
@@ -1144,51 +1180,81 @@ fn obb_vs_obb_sat(
     qb: [f32; 4],
     hb: [f32; 3],
 ) -> Option<([f32; 3], [f32; 3], f32)> {
-    let ax = [
-        quat_rotate(qa, [1.0, 0.0, 0.0]),
-        quat_rotate(qa, [0.0, 1.0, 0.0]),
-        quat_rotate(qa, [0.0, 0.0, 1.0]),
-    ];
-    let bx = [
-        quat_rotate(qb, [1.0, 0.0, 0.0]),
-        quat_rotate(qb, [0.0, 1.0, 0.0]),
-        quat_rotate(qb, [0.0, 0.0, 1.0]),
-    ];
+    let ax = quat_to_mat3(qa);
+    let bx = quat_to_mat3(qb);
     let t = sub3(pb, pa);
+    let t_a = [dot3(t, ax[0]), dot3(t, ax[1]), dot3(t, ax[2])];
+    let mut r_mat = [[0.0f32; 3]; 3];
+    let mut abs_r = [[0.0f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let rij = dot3(ax[i], bx[j]);
+            r_mat[i][j] = rij;
+            abs_r[i][j] = rij.abs();
+        }
+    }
+
     let mut min_pen = f32::INFINITY;
     let mut best_axis = [0.0, 1.0, 0.0];
 
-    let mut test_axis = |axis: [f32; 3]| -> bool {
-        let al = len3(axis);
-        if al < 1e-5 {
-            return true; // Parallel edges: skip degenerate cross-product axis
-        }
-        let n = scale3(axis, 1.0 / al);
-        let ra = ha[0] * dot3(ax[0], n).abs() + ha[1] * dot3(ax[1], n).abs() + ha[2] * dot3(ax[2], n).abs();
-        let rb = hb[0] * dot3(bx[0], n).abs() + hb[1] * dot3(bx[1], n).abs() + hb[2] * dot3(bx[2], n).abs();
-        let dist = dot3(t, n);
+    // 3 face axes of A (unit length, zero sqrt/div).
+    for i in 0..3 {
+        let ra = ha[i];
+        let rb = hb[0] * abs_r[i][0] + hb[1] * abs_r[i][1] + hb[2] * abs_r[i][2];
+        let dist = t_a[i];
         let pen = (ra + rb) - dist.abs();
         if pen <= 0.0 {
-            return false; // Separating axis found!
+            return None;
         }
         if pen < min_pen {
             min_pen = pen;
-            best_axis = if dist >= 0.0 { n } else { scale3(n, -1.0) };
+            best_axis = if dist >= 0.0 { ax[i] } else { scale3(ax[i], -1.0) };
         }
-        true
-    };
-
-    // 3 face axes of A + 3 face axes of B
-    for i in 0..3 {
-        if !test_axis(ax[i]) { return None; }
     }
+    // 3 face axes of B (unit length, zero sqrt/div).
     for j in 0..3 {
-        if !test_axis(bx[j]) { return None; }
+        let ra = ha[0] * abs_r[0][j] + ha[1] * abs_r[1][j] + ha[2] * abs_r[2][j];
+        let rb = hb[j];
+        let dist = dot3(t, bx[j]);
+        let pen = (ra + rb) - dist.abs();
+        if pen <= 0.0 {
+            return None;
+        }
+        if pen < min_pen {
+            min_pen = pen;
+            best_axis = if dist >= 0.0 { bx[j] } else { scale3(bx[j], -1.0) };
+        }
     }
-    // 9 edge cross-product axes A_i x B_j
+    // 9 edge cross-product axes A_i x B_j (defer cross3 & sqrt unless actually improving min_pen).
     for i in 0..3 {
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
         for j in 0..3 {
-            if !test_axis(cross3(ax[i], bx[j])) { return None; }
+            let rij = r_mat[i][j];
+            let al2 = 1.0 - rij * rij;
+            if al2 < 1e-10 {
+                continue;
+            }
+            let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+            let ra_u = ha[i1] * abs_r[i2][j] + ha[i2] * abs_r[i1][j];
+            let rb_u = hb[j1] * abs_r[i][j2] + hb[j2] * abs_r[i][j1];
+            let dist_u = t_a[i2] * r_mat[i1][j] - t_a[i1] * r_mat[i2][j];
+            let pen_u = (ra_u + rb_u) - dist_u.abs();
+            if pen_u <= 0.0 {
+                return None;
+            }
+            if pen_u * pen_u < min_pen * min_pen * al2 {
+                let axis = cross3(ax[i], bx[j]);
+                let al = len3(axis);
+                if al >= 1e-5 {
+                    let inv_al = 1.0 / al;
+                    let pen = pen_u * inv_al;
+                    if pen < min_pen {
+                        min_pen = pen;
+                        let s = if dist_u >= 0.0 { inv_al } else { -inv_al };
+                        best_axis = scale3(axis, s);
+                    }
+                }
+            }
         }
     }
 
@@ -1212,20 +1278,31 @@ fn sphere_vs_box(
     brot: [f32; 4],
     he: [f32; 3],
 ) -> Option<([f32; 3], [f32; 3], f32)> {
-    let local = quat_rotate(quat_conj(brot), sub3(sp, bp));
+    let [bx, by, bz] = quat_to_mat3(brot);
+    let rel = sub3(sp, bp);
+    let local = [dot3(bx, rel), dot3(by, rel), dot3(bz, rel)];
     let clamped = [
         local[0].clamp(-he[0], he[0]),
         local[1].clamp(-he[1], he[1]),
         local[2].clamp(-he[2], he[2]),
     ];
     let diff = sub3(local, clamped);
-    let d = len3(diff);
-    if d >= radius {
+    let d2 = dot3(diff, diff);
+    if d2 >= radius * radius {
         return None;
     }
+    let d = d2.sqrt();
     let n_local = if d > 1e-6 { scale3(diff, 1.0 / d) } else { [0.0, 1.0, 0.0] };
-    let n_world = norm3(quat_rotate(brot, n_local));
-    let cp = add3(bp, quat_rotate(brot, clamped));
+    let n_world = norm3([
+        bx[0] * n_local[0] + by[0] * n_local[1] + bz[0] * n_local[2],
+        bx[1] * n_local[0] + by[1] * n_local[1] + bz[1] * n_local[2],
+        bx[2] * n_local[0] + by[2] * n_local[1] + bz[2] * n_local[2],
+    ]);
+    let cp = [
+        bp[0] + bx[0] * clamped[0] + by[0] * clamped[1] + bz[0] * clamped[2],
+        bp[1] + bx[1] * clamped[0] + by[1] * clamped[1] + bz[1] * clamped[2],
+        bp[2] + bx[2] * clamped[0] + by[2] * clamped[1] + bz[2] * clamped[2],
+    ];
     Some((cp, n_world, radius - d))
 }
 
@@ -1266,13 +1343,25 @@ fn resolve_pair_contact(a: &mut RigidBody, b: &mut RigidBody, cp: [f32; 3], n: [
 // Vector Helpers
 // ============================================================================
 
+#[inline]
+fn quat_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, yy, zz) = (x * x2, y * y2, z * z2);
+    let (xy, xz, yz) = (x * y2, x * z2, y * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    [
+        [1.0 - (yy + zz), xy + wz, xz - wy],
+        [xy - wz, 1.0 - (xx + zz), yz + wx],
+        [xz + wy, yz - wx, 1.0 - (xx + yy)],
+    ]
+}
+
 fn body_world_aabb(b: &RigidBody) -> ([f32; 3], [f32; 3]) {
     let ext = match b.shape {
         RigidShape::Sphere { radius } => [radius, radius, radius],
         RigidShape::Box { half_extents: he } => {
-            let rx = quat_rotate(b.rot, [1.0, 0.0, 0.0]);
-            let ry = quat_rotate(b.rot, [0.0, 1.0, 0.0]);
-            let rz = quat_rotate(b.rot, [0.0, 0.0, 1.0]);
+            let [rx, ry, rz] = quat_to_mat3(b.rot);
             [
                 rx[0].abs() * he[0] + ry[0].abs() * he[1] + rz[0].abs() * he[2],
                 rx[1].abs() * he[0] + ry[1].abs() * he[1] + rz[1].abs() * he[2],
@@ -1352,5 +1441,26 @@ mod sap_tests {
         assert!(world.bodies[ia].vel[0] < 0.0, "sphere A must bounce left, got {}", world.bodies[ia].vel[0]);
         assert!(world.bodies[ib].vel[0] > 0.0, "sphere B must bounce right, got {}", world.bodies[ib].vel[0]);
         assert!(world.bodies[ib].pos[0] - world.bodies[ia].pos[0] >= 0.49);
+    }
+
+    #[test]
+    fn rotated_obb_sat_and_mat3_match_quaternion_rotations() {
+        let qa = crate::rigging::quat_from_axis_angle([0.3, 0.8, -0.5], 0.7);
+        let qb = crate::rigging::quat_from_axis_angle([-0.6, 0.2, 0.77], 1.1);
+        let [c0, c1, c2] = quat_to_mat3(qa);
+        for (col, basis) in [(c0, [1.0, 0.0, 0.0]), (c1, [0.0, 1.0, 0.0]), (c2, [0.0, 0.0, 1.0])] {
+            let ref_v = quat_rotate(qa, basis);
+            for k in 0..3 {
+                assert!((col[k] - ref_v[k]).abs() < 1e-6);
+            }
+        }
+        // Edge-edge penetrating rotated boxes
+        let hit = obb_vs_obb_sat([0.0, 0.0, 0.0], qa, [0.5, 0.5, 0.5], [0.85, 0.1, 0.05], qb, [0.5, 0.5, 0.5]);
+        assert!(hit.is_some(), "overlapping rotated OBBs must collide");
+        let (_, n, pen) = hit.unwrap();
+        assert!(pen > 0.0 && (len3(n) - 1.0).abs() < 1e-4);
+        // Clearly separated rotated boxes
+        let miss = obb_vs_obb_sat([0.0, 0.0, 0.0], qa, [0.5, 0.5, 0.5], [2.5, 0.0, 0.0], qb, [0.5, 0.5, 0.5]);
+        assert!(miss.is_none(), "separated rotated OBBs must not collide");
     }
 }

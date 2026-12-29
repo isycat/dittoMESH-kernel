@@ -63,9 +63,8 @@ pub(crate) fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: u
     let quality = quality.clamp(1, 100);
     let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 };
     let steps = STEPS.map(|table| table.map(|step| ((u32::from(step) * scale + 50) / 100).clamp(1, 255) as u8));
-    let inv_steps = steps.map(|table| table.map(|step| 1.0 / f32::from(step)));
-    let cosines = cosines();
-    let rows = parallel_map(h.div_ceil(8), |row| row_of_blocks(rgba, w, h, row, &inv_steps, &cosines));
+    let inv_steps = steps.map(|table| scaled_inv_steps(&table.map(|step| 1.0 / f32::from(step))));
+    let rows = parallel_map(h.div_ceil(8), |row| row_of_blocks(rgba, w, h, row, &inv_steps));
 
     let mut out = Vec::with_capacity((w * h / 4).max(4096));
     out.extend_from_slice(&[0xFF, 0xD8]);
@@ -138,15 +137,30 @@ fn codes(counts: &[u8; 16], meanings: &[u8]) -> [(u32, u32); 256] {
 
 struct Bits {
     out: Vec<u8>,
-    held: u32,
+    held: u64,
     count: u32,
 }
 
 impl Bits {
     #[inline(always)]
     fn put(&mut self, value: u32, count: u32) {
-        self.held = self.held << count | value;
+        self.held = (self.held << count) | u64::from(value);
         self.count += count;
+        while self.count >= 32 {
+            self.count -= 32;
+            let word = (self.held >> self.count) as u32;
+            // Fast 4-byte emit when none of the four bytes is 0xFF (SWAR has_zero(!word)).
+            if ((!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080) == 0 {
+                self.out.extend_from_slice(&word.to_be_bytes());
+            } else {
+                for byte in word.to_be_bytes() {
+                    self.out.push(byte);
+                    if byte == 0xFF {
+                        self.out.push(0);
+                    }
+                }
+            }
+        }
         while self.count >= 8 {
             self.count -= 8;
             let byte = (self.held >> self.count) as u8;
@@ -155,7 +169,7 @@ impl Bits {
                 self.out.push(0);
             }
         }
-        self.held &= (1 << self.count) - 1;
+        self.held &= (1u64 << self.count) - 1;
     }
 
     #[inline(always)]
@@ -167,21 +181,26 @@ impl Bits {
     #[inline(always)]
     fn number(&mut self, codes: &[(u32, u32); 256], more: usize, value: i32) {
         let size = 32 - value.unsigned_abs().leading_zeros();
-        self.code(codes[more | size as usize]);
-        let value = if value < 0 { value - 1 } else { value };
-        self.put(value as u32 & ((1 << size) - 1), size);
+        let (code, length) = codes[more | size as usize];
+        let bits = if value < 0 { value - 1 } else { value } as u32 & ((1u32 << size) - 1);
+        self.put((code << size) | bits, length + size);
     }
 }
 
-fn cosines() -> [[f32; 8]; 8] {
-    std::array::from_fn(|u| {
-        let scale = if u == 0 { 0.125f64.sqrt() } else { 0.5 };
-        std::array::from_fn(|x| (scale * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos()) as f32)
-    })
+/// Folds the 2D AAN post-scaling factors into the inverse quantization table so the 1D DCT needs only 5 multiplies.
+fn scaled_inv_steps(inv_steps: &[f32; 64]) -> [f32; 64] {
+    let aan: [f64; 8] = std::array::from_fn(|u| {
+        if u == 0 {
+            1.0 / (2.0 * std::f64::consts::SQRT_2)
+        } else {
+            1.0 / (4.0 * (u as f64 * std::f64::consts::PI / 16.0).cos())
+        }
+    });
+    std::array::from_fn(|at| (f64::from(inv_steps[at]) * aan[at >> 3] * aan[at & 7]) as f32)
 }
 
 /// The blocks of one row for light and both parts of the colour in turn, with their numbers in the order of the file.
-fn row_of_blocks(rgba: &[u8], w: usize, h: usize, row: usize, inv_steps: &[[f32; 64]; 2], cosines: &[[f32; 8]; 8]) -> Vec<[i16; 64]> {
+fn row_of_blocks(rgba: &[u8], w: usize, h: usize, row: usize, inv_steps: &[[f32; 64]; 2]) -> Vec<[i16; 64]> {
     let mut out = Vec::with_capacity(w.div_ceil(8) * 3);
     let y_base = row * 8;
     let full_y = y_base + 8 <= h;
@@ -213,7 +232,7 @@ fn row_of_blocks(rgba: &[u8], w: usize, h: usize, row: usize, inv_steps: &[[f32;
             }
         }
         for (part, values) in parts.iter().enumerate() {
-            let turned = transform(&transform(values, cosines), cosines);
+            let turned = aan_transform(&aan_transform(values));
             let inv = &inv_steps[usize::from(part > 0)];
             out.push(ZIGZAG.map(|at| (turned[at >> 3][at & 7] * inv[at]).round() as i16));
         }
@@ -221,17 +240,49 @@ fn row_of_blocks(rgba: &[u8], w: usize, h: usize, row: usize, inv_steps: &[[f32;
     out
 }
 
-/// The cosine transform of every row, with rows and columns changed over.
-fn transform(rows: &[[f32; 8]; 8], cosines: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+/// Fast AAN 1D DCT of every row, transposed into columns (5 multiplies per 8-point transform; scale folded into `inv_steps`).
+#[inline]
+fn aan_transform(rows: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    const C4: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const C6: f32 = 0.382_683_43;
+    const C2_MINUS_C6: f32 = 0.541_196_1;
+    const C2_PLUS_C6: f32 = 1.306_563;
     let mut out = [[0f32; 8]; 8];
-    for (y, row) in rows.iter().enumerate() {
-        // Both halves of a row take the same numbers but for the sign.
-        let sums: [f32; 4] = std::array::from_fn(|x| row[x] + row[7 - x]);
-        let differences: [f32; 4] = std::array::from_fn(|x| row[x] - row[7 - x]);
-        for (u, wave) in cosines.iter().enumerate() {
-            let half = if u % 2 == 0 { &sums } else { &differences };
-            out[u][y] = half.iter().zip(wave).map(|(v, c)| v * c).sum();
-        }
+    for (y, r) in rows.iter().enumerate() {
+        let tmp0 = r[0] + r[7];
+        let tmp7 = r[0] - r[7];
+        let tmp1 = r[1] + r[6];
+        let tmp6 = r[1] - r[6];
+        let tmp2 = r[2] + r[5];
+        let tmp5 = r[2] - r[5];
+        let tmp3 = r[3] + r[4];
+        let tmp4 = r[3] - r[4];
+
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+
+        out[0][y] = tmp10 + tmp11;
+        out[4][y] = tmp10 - tmp11;
+        let z1 = (tmp12 + tmp13) * C4;
+        out[2][y] = tmp13 + z1;
+        out[6][y] = tmp13 - z1;
+
+        let tmp10 = tmp4 + tmp5;
+        let tmp11 = tmp5 + tmp6;
+        let tmp12 = tmp6 + tmp7;
+        let z5 = (tmp10 - tmp12) * C6;
+        let z2 = C2_MINUS_C6 * tmp10 + z5;
+        let z4 = C2_PLUS_C6 * tmp12 + z5;
+        let z3 = tmp11 * C4;
+        let z11 = tmp7 + z3;
+        let z13 = tmp7 - z3;
+
+        out[5][y] = z13 + z2;
+        out[3][y] = z13 - z2;
+        out[1][y] = z11 + z4;
+        out[7][y] = z11 - z4;
     }
     out
 }
@@ -253,9 +304,32 @@ mod tests {
     #[test]
     fn a_plain_picture_is_one_number_for_each_part() {
         // Gray of 192 is 64 above the middle, which is 8 times as much in a block of 64.
-        let inv_steps = [[1.0f32; 64]; 2];
-        let blocks = row_of_blocks(&[192; 8 * 8 * 4], 8, 8, 0, &inv_steps, &cosines());
+        let inv_steps = [scaled_inv_steps(&[1.0f32; 64]); 2];
+        let blocks = row_of_blocks(&[192; 8 * 8 * 4], 8, 8, 0, &inv_steps);
         assert_eq!(blocks.iter().map(|block| block[0]).collect::<Vec<_>>(), [512, 0, 0]);
         assert!(blocks.iter().all(|block| block[1..].iter().all(|&v| v == 0)));
+    }
+
+    #[test]
+    fn aan_dct_matches_reference_orthonormal_dct() {
+        let cosines: [[f64; 8]; 8] = std::array::from_fn(|u| {
+            let scale = if u == 0 { 0.125f64.sqrt() } else { 0.5 };
+            std::array::from_fn(|x| scale * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos())
+        });
+        let block: [[f32; 8]; 8] = std::array::from_fn(|y| std::array::from_fn(|x| (((y * 13 + x * 29) % 256) as f32) - 128.0));
+        let aan = aan_transform(&aan_transform(&block));
+        let scale = scaled_inv_steps(&[1.0f32; 64]);
+        for v in 0..8 {
+            for u in 0..8 {
+                let mut exact = 0.0f64;
+                for y in 0..8 {
+                    for x in 0..8 {
+                        exact += f64::from(block[y][x]) * cosines[v][y] * cosines[u][x];
+                    }
+                }
+                let got = f64::from(aan[v][u] * scale[v * 8 + u]);
+                assert!((got - exact).abs() < 1e-3, "mismatch at ({v},{u}): got {got}, exact {exact}");
+            }
+        }
     }
 }

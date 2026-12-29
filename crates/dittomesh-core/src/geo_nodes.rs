@@ -935,8 +935,10 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
     let inv_cell = 1.0 / min_distance.max(1e-4);
     let min_d2 = min_distance * min_distance;
     let cap = count as usize;
-    let mut grid: DetHashMap<(i32, i32, i32), Vec<usize>> =
+    // Intrusive spatial hash list eliminates up to `cap` per-cell Vec heap allocations.
+    let mut grid_head: DetHashMap<(i32, i32, i32), u32> =
         DetHashMap::with_capacity_and_hasher(if use_poisson { cap } else { 0 }, Default::default());
+    let mut grid_next: Vec<u32> = Vec::with_capacity(if use_poisson { cap } else { 0 });
     let max_attempts = if use_poisson { (count as usize).saturating_mul(12).min(500_000) } else { count as usize };
     pc.positions.reserve(cap);
     pc.normals.reserve(cap);
@@ -971,13 +973,15 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
             'check: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &oi in bucket {
-                                let d = sub3(pos, pc.positions[oi]);
+                        if let Some(&head) = grid_head.get(&(cx + dx, cy + dy, cz + dz)) {
+                            let mut cur = head;
+                            while cur != u32::MAX {
+                                let d = sub3(pos, pc.positions[cur as usize]);
                                 if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < min_d2 {
                                     too_close = true;
                                     break 'check;
                                 }
+                                cur = grid_next[cur as usize];
                             }
                         }
                     }
@@ -986,8 +990,9 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
             if too_close {
                 continue;
             }
-            let idx = pc.positions.len();
-            grid.entry((cx, cy, cz)).or_default().push(idx);
+            let idx = pc.positions.len() as u32;
+            let prev = grid_head.insert((cx, cy, cz), idx).unwrap_or(u32::MAX);
+            grid_next.push(prev);
         }
         let pa = [src.geom.px[a], src.geom.py[a], src.geom.pz[a]];
         let pb = [src.geom.px[b], src.geom.py[b], src.geom.pz[b]];

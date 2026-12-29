@@ -1572,13 +1572,6 @@ impl<'a> Router<'a> {
             }
         }
         let geom = self.charts.geom;
-        let turn_at = |from: u32, mid: u32, to: u32| -> f32 {
-            let (fu, mu, tu) = (from as usize, mid as usize, to as usize);
-            let a = [geom.px[mu] - geom.px[fu], geom.py[mu] - geom.py[fu], geom.pz[mu] - geom.pz[fu]];
-            let b = [geom.px[tu] - geom.px[mu], geom.py[tu] - geom.py[mu], geom.pz[tu] - geom.pz[mu]];
-            let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-20);
-            (1.0 - cos).max(0.0)
-        };
         let mut last = None;
         while let Some(Reached { cost, state }) = self.heap.pop() {
             let st = state as usize;
@@ -1590,7 +1583,12 @@ impl<'a> Router<'a> {
                 last = Some(state);
                 break;
             }
-            let mu = mid as usize;
+            let (fu, mu) = (from as usize, mid as usize);
+            let mx = geom.px[mu];
+            let my = geom.py[mu];
+            let mz = geom.pz[mu];
+            let a = [mx - geom.px[fu], my - geom.py[fu], mz - geom.pz[fu]];
+            let aa = dot(a, a);
             for &e in &edges_flat[edges_starts[mu] as usize..edges_starts[mu + 1] as usize] {
                 let eu = e as usize;
                 if data.edge_face_cnt[eu] != 2 || is_seam[eu] {
@@ -1600,7 +1598,11 @@ impl<'a> Router<'a> {
                 if to == from || !open(to) {
                     continue;
                 }
-                let turned = cost + price(next, to) + turn_scale * turn_at(from, mid, to);
+                let tu = to as usize;
+                let b = [geom.px[tu] - mx, geom.py[tu] - my, geom.pz[tu] - mz];
+                let cos = dot(a, b) / (aa * dot(b, b)).sqrt().max(1e-20);
+                let turn = (1.0 - cos).max(0.0);
+                let turned = cost + price(next, to) + turn_scale * turn;
                 let nxt = next as usize;
                 if self.best_stamp[nxt] != rg || turned < self.best_cost[nxt] {
                     self.best_stamp[nxt] = rg;

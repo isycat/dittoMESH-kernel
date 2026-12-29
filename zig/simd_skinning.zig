@@ -212,9 +212,9 @@ pub export fn dm_zig_dqs_deform(
         }
 
         // Extract translation t = 2 * (dual * conj(real))
-        const tx = 2.0 * (bdx * brw - bdw * brx + bdy * brz - bdz * bry);
-        const ty = 2.0 * (bdy * brw - bdw * bry + bdz * brx - bdx * brz);
-        const tz = 2.0 * (bdz * brw - bdw * brz + bdx * bry - bdy * brx);
+        const tx = 2.0 * (bdx * brw - bdw * brx - bdy * brz + bdz * bry);
+        const ty = 2.0 * (bdy * brw - bdw * bry - bdz * brx + bdx * brz);
+        const tz = 2.0 * (bdz * brw - bdw * brz - bdx * bry + bdy * brx);
 
         // Rotate rest position: p' = p + 2 * cross(q.xyz, cross(q.xyz, p) + q.w * p) + t
         const rpx = rest_px[v];

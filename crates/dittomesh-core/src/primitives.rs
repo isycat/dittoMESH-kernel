@@ -97,32 +97,102 @@ pub fn make_sculpt_grid(width: f32, depth: f32, cols: u32, rows: u32) -> Mesh {
     let v_count = vx * vz;
     let t_count = (cols as usize) * (rows as usize) * 2;
 
-    let mut geom = GeometryStore::with_capacity(v_count, t_count);
-    for iz in 0..vz {
-        let v = iz as f32 / rows as f32;
-        let z = (v - 0.5) * depth;
-        for ix in 0..vx {
-            let u = ix as f32 / cols as f32;
-            let x = (u - 0.5) * width;
-            geom.px.push(x);
-            geom.py.push(0.0);
-            geom.pz.push(z);
-            geom.nx.push(0.0);
-            geom.ny.push(1.0);
-            geom.nz.push(0.0);
+    let cols_u = cols as usize;
+    let rows_u = rows as usize;
+    let mut geom = GeometryStore::default();
+    if v_count >= 16_384 {
+        let mut px = vec![0.0f32; v_count];
+        let mut pz = vec![0.0f32; v_count];
+        let px_ptr = px.as_mut_ptr() as usize;
+        let pz_ptr = pz.as_mut_ptr() as usize;
+        let inv_cols = 1.0 / cols as f32;
+        let inv_rows = 1.0 / rows as f32;
+        crate::pool::parallel_for(vz, 8, |z_beg, z_end| unsafe {
+            let pxp = px_ptr as *mut f32;
+            let pzp = pz_ptr as *mut f32;
+            for iz in z_beg..z_end {
+                let z = (iz as f32 * inv_rows - 0.5) * depth;
+                let row_off = iz * vx;
+                for ix in 0..vx {
+                    let x = (ix as f32 * inv_cols - 0.5) * width;
+                    *pxp.add(row_off + ix) = x;
+                    *pzp.add(row_off + ix) = z;
+                }
+            }
+        });
+        let mut tri_indices = vec![0u32; t_count * 3];
+        let idx_ptr = tri_indices.as_mut_ptr() as usize;
+        crate::pool::parallel_for(rows_u, 8, |z_beg, z_end| unsafe {
+            let ip = idx_ptr as *mut u32;
+            for iz in z_beg..z_end {
+                let row_v0 = iz * vx;
+                let row_v1 = (iz + 1) * vx;
+                let row_i = iz * cols_u * 6;
+                for ix in 0..cols_u {
+                    let a = (row_v0 + ix) as u32;
+                    let b = a + 1;
+                    let d = (row_v1 + ix) as u32;
+                    let c = d + 1;
+                    let off = row_i + ix * 6;
+                    *ip.add(off) = a;
+                    *ip.add(off + 1) = d;
+                    *ip.add(off + 2) = c;
+                    *ip.add(off + 3) = a;
+                    *ip.add(off + 4) = c;
+                    *ip.add(off + 5) = b;
+                }
+            }
+        });
+        let mut tri_to_face = vec![0u32; t_count];
+        let tf_ptr = tri_to_face.as_mut_ptr() as usize;
+        crate::pool::parallel_for(t_count, 16_384, |beg, end| unsafe {
+            let tp = tf_ptr as *mut u32;
+            for i in beg..end {
+                *tp.add(i) = i as u32;
+            }
+        });
+        geom.px = px;
+        geom.py = vec![0.0; v_count];
+        geom.pz = pz;
+        geom.nx = vec![0.0; v_count];
+        geom.ny = vec![1.0; v_count];
+        geom.nz = vec![0.0; v_count];
+        geom.tri_indices = tri_indices;
+        geom.tri_to_face = tri_to_face;
+        let hx = 0.5 * width;
+        let hz = 0.5 * depth;
+        geom.aabb = crate::geometry::Aabb {
+            min: [(-hx).min(hx), 0.0, (-hz).min(hz)],
+            max: [(-hx).max(hx), 0.0, (-hz).max(hz)],
+        };
+    } else {
+        geom = GeometryStore::with_capacity(v_count, t_count);
+        for iz in 0..vz {
+            let v = iz as f32 / rows as f32;
+            let z = (v - 0.5) * depth;
+            for ix in 0..vx {
+                let u = ix as f32 / cols as f32;
+                let x = (u - 0.5) * width;
+                geom.px.push(x);
+                geom.py.push(0.0);
+                geom.pz.push(z);
+                geom.nx.push(0.0);
+                geom.ny.push(1.0);
+                geom.nz.push(0.0);
+            }
         }
-    }
-    for iz in 0..rows as usize {
-        for ix in 0..cols as usize {
-            let a = (iz * vx + ix) as u32;
-            let b = a + 1;
-            let c = ((iz + 1) * vx + ix + 1) as u32;
-            let d = ((iz + 1) * vx + ix) as u32;
-            geom.tri_indices.extend_from_slice(&[a, d, c, a, c, b]);
+        for iz in 0..rows_u {
+            for ix in 0..cols_u {
+                let a = (iz * vx + ix) as u32;
+                let b = a + 1;
+                let c = ((iz + 1) * vx + ix + 1) as u32;
+                let d = ((iz + 1) * vx + ix) as u32;
+                geom.tri_indices.extend_from_slice(&[a, d, c, a, c, b]);
+            }
         }
+        geom.tri_to_face = (0..t_count as u32).collect();
+        geom.recompute_aabb();
     }
-    geom.tri_to_face = (0..t_count as u32).collect();
-    geom.recompute_aabb();
     Mesh::from_parts("SculptGrid", geom, None)
 }
 
@@ -172,20 +242,75 @@ pub fn make_icosphere(radius: f32, subdivisions: u32) -> Mesh {
         tris = next_tris;
     }
 
-    let mut geom = GeometryStore::with_capacity(verts.len(), tris.len());
-    for p in &verts {
-        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
-        geom.px.push(p[0]);
-        geom.py.push(p[1]);
-        geom.pz.push(p[2]);
-        geom.nx.push(p[0] / len);
-        geom.ny.push(p[1] / len);
-        geom.nz.push(p[2] / len);
-    }
-    for [a, b, c] in &tris {
-        geom.tri_indices.extend_from_slice(&[*a, *b, *c]);
-    }
-    geom.tri_to_face = (0..tris.len() as u32).collect();
+    let v_count = verts.len();
+    let t_count = tris.len();
+    let mut geom = if v_count >= 16_384 {
+        let mut g = GeometryStore::default();
+        let mut px = vec![0.0f32; v_count];
+        let mut py = vec![0.0f32; v_count];
+        let mut pz = vec![0.0f32; v_count];
+        let mut nx = vec![0.0f32; v_count];
+        let mut ny = vec![0.0f32; v_count];
+        let mut nz = vec![0.0f32; v_count];
+        let pxp = px.as_mut_ptr() as usize;
+        let pyp = py.as_mut_ptr() as usize;
+        let pzp = pz.as_mut_ptr() as usize;
+        let nxp = nx.as_mut_ptr() as usize;
+        let nyp = ny.as_mut_ptr() as usize;
+        let nzp = nz.as_mut_ptr() as usize;
+        crate::pool::parallel_for(v_count, 4096, |beg, end| unsafe {
+            for i in beg..end {
+                let p = verts[i];
+                let inv_len = 1.0 / (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
+                *(pxp as *mut f32).add(i) = p[0];
+                *(pyp as *mut f32).add(i) = p[1];
+                *(pzp as *mut f32).add(i) = p[2];
+                *(nxp as *mut f32).add(i) = p[0] * inv_len;
+                *(nyp as *mut f32).add(i) = p[1] * inv_len;
+                *(nzp as *mut f32).add(i) = p[2] * inv_len;
+            }
+        });
+        let mut tri_indices = vec![0u32; t_count * 3];
+        let mut tri_to_face = vec![0u32; t_count];
+        let ip = tri_indices.as_mut_ptr() as usize;
+        let tfp = tri_to_face.as_mut_ptr() as usize;
+        crate::pool::parallel_for(t_count, 8192, |beg, end| unsafe {
+            let idx = ip as *mut u32;
+            let tf = tfp as *mut u32;
+            for i in beg..end {
+                let [a, b, c] = tris[i];
+                *idx.add(i * 3) = a;
+                *idx.add(i * 3 + 1) = b;
+                *idx.add(i * 3 + 2) = c;
+                *tf.add(i) = i as u32;
+            }
+        });
+        g.px = px;
+        g.py = py;
+        g.pz = pz;
+        g.nx = nx;
+        g.ny = ny;
+        g.nz = nz;
+        g.tri_indices = tri_indices;
+        g.tri_to_face = tri_to_face;
+        g
+    } else {
+        let mut g = GeometryStore::with_capacity(v_count, t_count);
+        for p in &verts {
+            let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
+            g.px.push(p[0]);
+            g.py.push(p[1]);
+            g.pz.push(p[2]);
+            g.nx.push(p[0] / len);
+            g.ny.push(p[1] / len);
+            g.nz.push(p[2] / len);
+        }
+        for [a, b, c] in &tris {
+            g.tri_indices.extend_from_slice(&[*a, *b, *c]);
+        }
+        g.tri_to_face = (0..t_count as u32).collect();
+        g
+    };
     geom.recompute_aabb();
     let topo = if subdivisions <= 4 {
         Some(HalfEdgeMesh::from_triangles(verts.len(), &geom.tri_indices))

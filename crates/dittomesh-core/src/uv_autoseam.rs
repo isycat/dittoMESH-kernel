@@ -928,7 +928,8 @@ fn analyze_chart_topo_with_scratch(
     }
 
     let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
-    let mut bnd_out: DetHashMap<usize, Vec<usize>> = DetHashMap::default();
+    let mut bnd_next: Vec<usize> = Vec::new();
+    let mut bnd_head: DetHashMap<usize, (usize, usize)> = DetHashMap::default();
     let mut bnd_verts: DetHashSet<u32> = DetHashSet::default();
 
     for (ci, &lf) in chart_faces.iter().enumerate() {
@@ -944,7 +945,17 @@ fn analyze_chart_topo_with_scratch(
                 let rb = uf.find(base + nk);
                 let idx = bnd_he.len();
                 bnd_he.push((ra, rb, vs[k], vs[nk]));
-                bnd_out.entry(ra).or_default().push(idx);
+                bnd_next.push(usize::MAX);
+                match bnd_head.entry(ra) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((idx, idx));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let (_, tail) = slot.get_mut();
+                        bnd_next[*tail] = idx;
+                        *tail = idx;
+                    }
+                }
                 bnd_verts.insert(vs[k]);
                 bnd_verts.insert(vs[nk]);
             }
@@ -972,9 +983,16 @@ fn analyze_chart_topo_with_scratch(
             bnd_vert_loop.entry(va).or_insert(loop_id);
             bnd_vert_loop.entry(vb).or_insert(loop_id);
             guard += 1;
-            let next_opt = bnd_out
-                .get(&rb)
-                .and_then(|outs| outs.iter().copied().find(|&ni| !he_visited[ni]));
+            let mut next_opt = None;
+            if let Some(&(mut ni, _)) = bnd_head.get(&rb) {
+                while ni != usize::MAX {
+                    if !he_visited[ni] {
+                        next_opt = Some(ni);
+                        break;
+                    }
+                    ni = bnd_next[ni];
+                }
+            }
             match next_opt {
                 Some(ni) => cur = ni,
                 None => break,
@@ -1408,27 +1426,24 @@ fn cut_closed_high_genus_ew(
         }
     }
 
-    let mut cut_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nv];
+    let mut cut_edges_local: Vec<(u32, u32, u32)> = Vec::new();
     for &e in &ct.interior_edges {
         let eu = e as usize;
         if scratch.edge_stamp[eu] != dual_stamp {
             let lu = scratch.vert_to_local[data.edge_v0[eu] as usize];
             let lv = scratch.vert_to_local[data.edge_v1[eu] as usize];
             if lu != u32::MAX && lv != u32::MAX {
-                cut_adj[lu as usize].push((lv, e));
-                cut_adj[lv as usize].push((lu, e));
+                cut_edges_local.push((lu, lv, e));
             }
         }
     }
-    prune_cut_graph_leaves_dense(&mut cut_adj, None);
+    let alive = prune_cut_graph_leaves_csr(nv, &cut_edges_local, None);
 
     let mut cut_any = false;
-    for nbs in &cut_adj {
-        for &(_, e) in nbs {
-            if !is_seam[e as usize] {
-                is_seam[e as usize] = true;
-                cut_any = true;
-            }
+    for (&(_, _, e), &keep) in cut_edges_local.iter().zip(&alive) {
+        if keep && !is_seam[e as usize] {
+            is_seam[e as usize] = true;
+            cut_any = true;
         }
     }
     g.clear_map(&mut scratch.vert_to_local);
@@ -1497,20 +1512,13 @@ fn cut_punctured_high_genus_dual_mst(
             cut_edges_local.push((lu, lv, e));
         }
     }
-    let mut cut_adj: Vec<Vec<(u32, u32)>> = vec![Vec::new(); local_verts.len()];
-    for &(lu, lv, e) in &cut_edges_local {
-        cut_adj[lu as usize].push((lv, e));
-        cut_adj[lv as usize].push((lu, e));
-    }
-    prune_cut_graph_leaves_dense(&mut cut_adj, Some((&scratch.edge_stamp, cut_stamp)));
+    let alive = prune_cut_graph_leaves_csr(local_verts.len(), &cut_edges_local, Some((&scratch.edge_stamp, cut_stamp)));
 
     let mut cut_any = false;
-    for nbs in &cut_adj {
-        for &(_, e) in nbs {
-            if scratch.edge_stamp[e as usize] != cut_stamp && !is_seam[e as usize] {
-                is_seam[e as usize] = true;
-                cut_any = true;
-            }
+    for (&(_, _, e), &keep) in cut_edges_local.iter().zip(&alive) {
+        if keep && scratch.edge_stamp[e as usize] != cut_stamp && !is_seam[e as usize] {
+            is_seam[e as usize] = true;
+            cut_any = true;
         }
     }
     for gv in local_verts {
@@ -1519,53 +1527,108 @@ fn cut_punctured_high_genus_dual_mst(
     cut_any
 }
 
-fn prune_cut_graph_leaves_dense(cut_adj: &mut [Vec<(u32, u32)>], protected: Option<(&[u32], u32)>) {
-    let mut leaf_q: Vec<u32> = (0..cut_adj.len())
-        .filter(|&v| cut_adj[v].len() == 1)
-        .map(|v| v as u32)
-        .collect();
+/// Flat CSR degree-1 leaf pruner (zero per-vertex heap Vecs and zero `Vec::retain` scans).
+fn prune_cut_graph_leaves_csr(
+    nv: usize,
+    edges: &[(u32, u32, u32)],
+    protected: Option<(&[u32], u32)>,
+) -> Vec<bool> {
+    let ne = edges.len();
+    let mut alive = vec![true; ne];
+    if nv == 0 || ne == 0 {
+        return alive;
+    }
+    let mut deg = vec![0u32; nv];
+    for &(u, v, _) in edges {
+        deg[u as usize] += 1;
+        deg[v as usize] += 1;
+    }
+    let mut off = vec![0u32; nv + 1];
+    for v in 0..nv {
+        off[v + 1] = off[v] + deg[v];
+    }
+    let mut adj = vec![(0u32, 0u32); ne * 2];
+    let mut cur = off[..nv].to_vec();
+    for (ei, &(u, v, _)) in edges.iter().enumerate() {
+        let pu = cur[u as usize] as usize;
+        cur[u as usize] += 1;
+        adj[pu] = (v, ei as u32);
+        let pv = cur[v as usize] as usize;
+        cur[v as usize] += 1;
+        adj[pv] = (u, ei as u32);
+    }
+    let mut leaf_q: Vec<u32> = (0..nv).filter(|&v| deg[v] == 1).map(|v| v as u32).collect();
     while let Some(leaf) = leaf_q.pop() {
         let lu = leaf as usize;
-        if cut_adj[lu].len() != 1 {
+        if deg[lu] != 1 {
             continue;
         }
-        let (nb, e) = cut_adj[lu][0];
-        if let Some((stamps, st)) = protected {
-            if stamps[e as usize] == st {
+        let s = off[lu] as usize;
+        let e_end = off[lu + 1] as usize;
+        for &(nb, ei_u32) in &adj[s..e_end] {
+            let ei = ei_u32 as usize;
+            if !alive[ei] {
                 continue;
             }
-        }
-        cut_adj[lu].clear();
-        let nnbs = &mut cut_adj[nb as usize];
-        nnbs.retain(|&(v, edge)| !(v == leaf && edge == e));
-        if nnbs.len() == 1 {
-            leaf_q.push(nb);
+            if let Some((stamps, st)) = protected {
+                if stamps[edges[ei].2 as usize] == st {
+                    break;
+                }
+            }
+            alive[ei] = false;
+            deg[lu] = 0;
+            let nbu = nb as usize;
+            deg[nbu] = deg[nbu].saturating_sub(1);
+            if deg[nbu] == 1 {
+                leaf_q.push(nb);
+            }
+            break;
         }
     }
+    alive
 }
 
 /// Takes back creases that end nowhere, unless they end at the border of the mesh or at a sharp tip.
 fn prune_dead_end_seams(data: &MeshSeamData, is_seam: &mut [bool]) {
     let vc = data.is_bnd_vert.len();
-    let mut adj: Vec<Vec<(u32, usize)>> = vec![Vec::new(); vc];
+    let mut seam_edges: Vec<(u32, u32, usize)> = Vec::new();
+    let mut deg = vec![0u32; vc];
     for e in 0..is_seam.len() {
         if is_seam[e] && data.edge_alive[e] {
-            let u = data.edge_v0[e] as usize;
-            let v = data.edge_v1[e] as usize;
-            adj[u].push((v as u32, e));
-            adj[v].push((u as u32, e));
+            let u = data.edge_v0[e];
+            let v = data.edge_v1[e];
+            seam_edges.push((u, v, e));
+            deg[u as usize] += 1;
+            deg[v as usize] += 1;
         }
+    }
+    if seam_edges.is_empty() {
+        return;
+    }
+    let mut off = vec![0u32; vc + 1];
+    for v in 0..vc {
+        off[v + 1] = off[v] + deg[v];
+    }
+    let mut adj = vec![(0u32, 0usize); seam_edges.len() * 2];
+    let mut cur = off[..vc].to_vec();
+    for &(u, v, e) in &seam_edges {
+        let pu = cur[u as usize] as usize;
+        cur[u as usize] += 1;
+        adj[pu] = (v, e);
+        let pv = cur[v as usize] as usize;
+        cur[v as usize] += 1;
+        adj[pv] = (u, e);
     }
 
     let mut q: VecDeque<usize> = VecDeque::new();
     for v in 0..vc {
-        if adj[v].len() == 1 {
+        if deg[v] == 1 {
             q.push_back(v);
         }
     }
 
     while let Some(v) = q.pop_front() {
-        if adj[v].len() != 1 {
+        if deg[v] != 1 {
             continue;
         }
         if data.is_bnd_vert[v] {
@@ -1574,13 +1637,20 @@ fn prune_dead_end_seams(data: &MeshSeamData, is_seam: &mut [bool]) {
         if data.vert_gauss_k[v] >= PRUNE_CONE_KEEP_K {
             continue;
         }
-        let (nb_u32, e) = adj[v][0];
-        let nb = nb_u32 as usize;
-        is_seam[e] = false;
-        adj[v].clear();
-        adj[nb].retain(|&(_, eid)| eid != e);
-        if adj[nb].len() == 1 {
-            q.push_back(nb);
+        let s = off[v] as usize;
+        let e_end = off[v + 1] as usize;
+        for &(nb_u32, e) in &adj[s..e_end] {
+            if !is_seam[e] {
+                continue;
+            }
+            is_seam[e] = false;
+            deg[v] = 0;
+            let nb = nb_u32 as usize;
+            deg[nb] = deg[nb].saturating_sub(1);
+            if deg[nb] == 1 {
+                q.push_back(nb);
+            }
+            break;
         }
     }
 }

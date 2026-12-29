@@ -1072,6 +1072,12 @@ int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uin
 int32_t dm_skeleton_place_bone(DmSkeleton* skel, uint16_t bone_id, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
 /* Makes the pose of a skeleton its rest. The meshes it moves take their shape as theirs with dm_skin_capture_rest_pose. */
 int32_t dm_skeleton_apply_pose(DmSkeleton* skel);
+/* Moves, turns and scales all bones at rest with a column-major matrix. They keep their pose. A mesh that is moved with
+   them keeps its own with dm_skin_transform. 0, with nothing changed, if the matrix flattens space. */
+int32_t dm_skeleton_transform(DmSkeleton* skel, const float* mat4);
+/* Tells a mesh that its bones were moved with it, by the matrix that its vertices were just moved with. Undo takes this
+   back as part of the edit that is open, so call it between dm_mesh_begin_edit and dm_mesh_end_edit. */
+int32_t dm_skin_transform(DmScene* scene, DmMeshId mesh_id, const float* mat4);
 /* Takes a bone out of use: no name, no weights when binding, its children go to its parent. Its number stays. */
 int32_t dm_skeleton_retire_bone(DmSkeleton* skel, uint16_t bone_id);
 /* The rolls at rest in radians. Returns how many it wrote. */

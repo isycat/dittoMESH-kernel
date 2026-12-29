@@ -1294,6 +1294,25 @@ mod tests {
     }
 
     #[test]
+    fn dual_quaternions_take_a_stiff_mesh_where_its_bone_goes() {
+        let mut linear = crate::primitives::make_cylinder(0.3, 2.0, 12, true);
+        let mut skel = crate::rigging::Skeleton::new("Rig");
+        let bone = skel.add_bone("Bone", None, [3.0, -1.0, 2.0], [2.0, 1.0, 0.5], 0.3);
+        assert!(skel.compute_heat_weights(&mut linear.geom, &mut linear.attrs, 6));
+        linear.skin.capture_rest_pose(&linear.geom);
+        let mut dual = linear.clone();
+        // A turn about more than one axis, away from the middle of the scene.
+        skel.bones[usize::from(bone)].pose_rotation = crate::rigging::quat_from_axis_angle([0.48, 0.6, 0.64], 1.2);
+        let pose = skel.evaluate();
+        assert!(linear.evaluate_skin_lbs(&pose.skin_lbs) && dual.evaluate_skin_dqs(&pose.skin_dqs));
+        for v in 0..linear.geom.vertex_count() {
+            for (l, d) in [(&linear.geom.px, &dual.geom.px), (&linear.geom.py, &dual.geom.py), (&linear.geom.pz, &dual.geom.pz)] {
+                assert!((l[v] - d[v]).abs() < 1e-4, "vertex {v}: {} and {}", l[v], d[v]);
+            }
+        }
+    }
+
+    #[test]
     fn remap_weights_after_bone_delete_transfers_to_parent_and_normalizes() {
         let mut attrs = AttributeStore::default();
         SkinData::ensure_weight_columns(&mut attrs, 2);

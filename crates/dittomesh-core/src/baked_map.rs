@@ -134,6 +134,7 @@ impl BakedMap {
     /// RGB channels of the texels from `first` on in a single linear pass.
     pub(crate) fn lanes3(&self, first: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32]) {
         let len = r.len();
+        let (r, g, b) = (&mut r[..len], &mut g[..len], &mut b[..len]);
         match &*self.texels {
             Texels::Even(color) => {
                 r.fill(color[0]);
@@ -141,35 +142,69 @@ impl BakedMap {
                 b.fill(color[2]);
             }
             Texels::Gray(data, _) => {
-                for (i, px) in data[first..first + len].iter().enumerate() {
-                    let v = number(px[0]);
+                let slice = &data[first..first + len];
+                for i in 0..len {
+                    let v = number(slice[i][0]);
                     r[i] = v;
                     g[i] = v;
                     b[i] = v;
                 }
             }
             Texels::Color(data, _) => {
-                for (i, px) in data[first..first + len].iter().enumerate() {
+                let slice = &data[first..first + len];
+                for i in 0..len {
+                    let px = slice[i];
                     r[i] = number(px[0]);
                     g[i] = number(px[1]);
                     b[i] = number(px[2]);
                 }
             }
             Texels::Full(data) => {
-                for (i, px) in data[first..first + len].iter().enumerate() {
+                let slice = &data[first..first + len];
+                for i in 0..len {
+                    let px = slice[i];
                     r[i] = number(px[0]);
                     g[i] = number(px[1]);
                     b[i] = number(px[2]);
                 }
             }
             Texels::Wide(data) => {
-                for (i, px) in data[first..first + len].iter().enumerate() {
+                let slice = &data[first..first + len];
+                for i in 0..len {
+                    let px = slice[i];
                     r[i] = px[0];
                     g[i] = px[1];
                     b[i] = px[2];
                 }
             }
         }
+    }
+
+    /// Gathers texels at `indices` into a `width` × `height` map, preserving compact storage without a float round-trip.
+    pub(crate) fn gather(&self, indices: &[usize], width: u32, height: u32) -> Self {
+        fn gather_slice<T: Copy + Sync + Send>(src: &[T], indices: &[usize]) -> Vec<T> {
+            let count = indices.len();
+            let mut out: Vec<T> = Vec::with_capacity(count);
+            // SAFETY: `T: Copy` and every index `0..count` is written below before read.
+            unsafe { out.set_len(count) };
+            let out_ptr = out.as_mut_ptr() as usize;
+            parallel_for(count, 4096, |from, to| {
+                let dst = out_ptr as *mut T;
+                for i in from..to {
+                    // SAFETY: disjoint `[from..to)` ranges and `out` outlives the loop.
+                    unsafe { *dst.add(i) = src[indices[i]] };
+                }
+            });
+            out
+        }
+        let texels = match &*self.texels {
+            Texels::Even(color) => Texels::Even(*color),
+            Texels::Gray(src, alpha) => Texels::Gray(gather_slice(src, indices), *alpha),
+            Texels::Color(src, alpha) => Texels::Color(gather_slice(src, indices), *alpha),
+            Texels::Full(src) => Texels::Full(gather_slice(src, indices)),
+            Texels::Wide(src) => Texels::Wide(gather_slice(src, indices)),
+        };
+        Self::from_texels(width, height, texels)
     }
 
     pub(crate) fn crop(&self, [x0, y0, x1, y1]: Rect) -> Tex2D {

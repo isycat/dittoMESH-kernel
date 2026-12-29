@@ -954,6 +954,39 @@ impl UdimTextureSet {
     }
 }
 
+#[inline]
+fn clip_bary_edge(a: f32, d: f32, lo: &mut f32, hi: &mut f32) -> bool {
+    const BOUND_EPS: f32 = 2e-4;
+    if d.abs() <= 1e-12 {
+        return a >= -BOUND_EPS;
+    }
+    let root = (-BOUND_EPS - a) / d;
+    if d > 0.0 {
+        *lo = (*lo).max(root);
+    } else {
+        *hi = (*hi).min(root);
+    }
+    *lo <= *hi
+}
+
+#[inline]
+fn clip_bary_row_span(l0_row: f32, l1_row: f32, dl0_dx: f32, dl1_dx: f32, max_t: u32) -> Option<(u32, u32)> {
+    if max_t <= 4 {
+        return Some((0, max_t));
+    }
+    let mut lo = 0.0f32;
+    let mut hi = max_t as f32;
+    if !clip_bary_edge(l0_row, dl0_dx, &mut lo, &mut hi)
+        || !clip_bary_edge(l1_row, dl1_dx, &mut lo, &mut hi)
+        || !clip_bary_edge(1.0 - l0_row - l1_row, -dl0_dx - dl1_dx, &mut lo, &mut hi)
+    {
+        return None;
+    }
+    let t_lo = (lo.floor() as i32).clamp(0, max_t as i32) as u32;
+    let t_hi = (hi.ceil() as i32).clamp(0, max_t as i32) as u32;
+    (t_lo <= t_hi).then_some((t_lo, t_hi))
+}
+
 /// **3D-to-2D Texture Projection Paint Dab** across UV seams and UDIM tiles!
 /// Finds every triangle overlapping the 3D brush sphere, rasterizes its UV triangle in pixel space,
 /// evaluates exact 3D world position + interpolated normal + falloff + alpha stamp + 12 blend modes,
@@ -985,16 +1018,18 @@ pub fn texture_paint_3d_dab(
     }
 
     struct PaintTri {
-        pa: [f32; 3],
-        pb: [f32; 3],
-        pc: [f32; 3],
-        na: [f32; 3],
-        nb: [f32; 3],
+        e0: [f32; 3],
+        e1: [f32; 3],
+        pc_rel: [f32; 3],
+        ne0: [f32; 3],
+        ne1: [f32; 3],
         nc: [f32; 3],
-        p0: [f32; 2],
-        p1: [f32; 2],
-        p2: [f32; 2],
-        inv_denom: f32,
+        dl0_dx: f32,
+        dl1_dx: f32,
+        dl0_dy: f32,
+        dl1_dy: f32,
+        l0_base: f32,
+        l1_base: f32,
         x0: u32,
         x1: u32,
         y0: u32,
@@ -1044,19 +1079,34 @@ pub fn texture_paint_3d_dab(
             let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             if denom.abs() < 1e-8 { continue; }
+            let inv_denom = 1.0 / denom;
             let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, tile.width as i32 - 1) as u32;
             let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, tile.width as i32 - 1) as u32;
             let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32 - 1).clamp(0, tile.height as i32 - 1) as u32;
             let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32 + 1).clamp(0, tile.height as i32 - 1) as u32;
+            let dl0_dx = (p1[1] - p2[1]) * inv_denom;
+            let dl1_dx = (p2[1] - p0[1]) * inv_denom;
+            let dl0_dy = (p2[0] - p1[0]) * inv_denom;
+            let dl1_dy = (p0[0] - p2[0]) * inv_denom;
+            let fx0 = x0 as f32 + 0.5;
+            let fy0 = y0 as f32 + 0.5;
+            let l0_base = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+            let l1_base = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+            let pc = [geom.px[c], geom.py[c], geom.pz[c]];
+            let nc = [geom.nx[c], geom.ny[c], geom.nz[c]];
             by_tile.entry(udim).or_default().push(PaintTri {
-                pa: [geom.px[a], geom.py[a], geom.pz[a]],
-                pb: [geom.px[b], geom.py[b], geom.pz[b]],
-                pc: [geom.px[c], geom.py[c], geom.pz[c]],
-                na: [geom.nx[a], geom.ny[a], geom.nz[a]],
-                nb: [geom.nx[b], geom.ny[b], geom.nz[b]],
-                nc: [geom.nx[c], geom.ny[c], geom.nz[c]],
-                p0, p1, p2,
-                inv_denom: 1.0 / denom,
+                e0: [geom.px[a] - pc[0], geom.py[a] - pc[1], geom.pz[a] - pc[2]],
+                e1: [geom.px[b] - pc[0], geom.py[b] - pc[1], geom.pz[b] - pc[2]],
+                pc_rel: [pc[0] - sc[0], pc[1] - sc[1], pc[2] - sc[2]],
+                ne0: [geom.nx[a] - nc[0], geom.ny[a] - nc[1], geom.nz[a] - nc[2]],
+                ne1: [geom.nx[b] - nc[0], geom.ny[b] - nc[1], geom.nz[b] - nc[2]],
+                nc,
+                dl0_dx,
+                dl1_dx,
+                dl0_dy,
+                dl1_dy,
+                l0_base,
+                l1_base,
                 x0, x1, y0, y1,
             });
         }
@@ -1126,6 +1176,20 @@ pub fn texture_paint_3d_dab(
             let b_start = min_y as usize / band_h;
             let b_end = max_y as usize / band_h;
             let n_bands = b_end - b_start + 1;
+            let band_bins: Option<Vec<Vec<u32>>> = if n_bands > 1 && tris.len() > 64 {
+                let mut bins = vec![Vec::new(); n_bands];
+                for (ti, pt) in tris.iter().enumerate() {
+                    let b0 = (pt.y0 as usize / band_h).saturating_sub(b_start);
+                    let b1 = (pt.y1 as usize / band_h).saturating_sub(b_start).min(n_bands - 1);
+                    for bin in &mut bins[b0..=b1] {
+                        bin.push(ti as u32);
+                    }
+                }
+                Some(bins)
+            } else {
+                None
+            };
+            let band_bins_ref = band_bins.as_deref();
             let mut band_counts = vec![0u32; n_bands];
             let hdr_mode = tile.hdr_unclamped;
             let px_p = tile.pixels.as_mut_ptr() as usize;
@@ -1141,41 +1205,34 @@ pub fn texture_paint_3d_dab(
                 let dpx = px_p as *mut [f32; 4];
                 let dmk = mk_p as *mut f32;
                 let dcnt = cnt_p as *mut u32;
-                for bi in bi_beg..bi_end {
-                    let row_lo = ((b_start + bi) * band_h) as u32;
-                    let row_hi = (row_lo + band_h as u32 - 1).min(tile.height - 1);
-                    let mut local_hits = 0u32;
-                    for pt in &tris {
-                        if pt.y1 < row_lo || pt.y0 > row_hi { continue; }
-                        let y_beg = pt.y0.max(row_lo);
-                        let y_end = pt.y1.min(row_hi);
-                        let dl0_dx = (pt.p1[1] - pt.p2[1]) * pt.inv_denom;
-                        let dl1_dx = (pt.p2[1] - pt.p0[1]) * pt.inv_denom;
-                        let dl0_dy = (pt.p2[0] - pt.p1[0]) * pt.inv_denom;
-                        let dl1_dy = (pt.p0[0] - pt.p2[0]) * pt.inv_denom;
-                        let fx0 = pt.x0 as f32 + 0.5;
-                        let fy0 = y_beg as f32 + 0.5;
-                        let mut l0_row = dl0_dx * (fx0 - pt.p2[0]) + dl0_dy * (fy0 - pt.p2[1]);
-                        let mut l1_row = dl1_dx * (fx0 - pt.p2[0]) + dl1_dy * (fy0 - pt.p2[1]);
-                        for py in y_beg..=y_end {
-                            let mut l0 = l0_row;
-                            let mut l1 = l1_row;
+                let raster_tri = |pt: &PaintTri, row_lo: u32, row_hi: u32, local_hits: &mut u32| {
+                    if pt.y1 < row_lo || pt.y0 > row_hi {
+                        return;
+                    }
+                    let y_beg = pt.y0.max(row_lo);
+                    let y_end = pt.y1.min(row_hi);
+                    let dy_start = (y_beg - pt.y0) as f32;
+                    let mut l0_row = pt.l0_base + dy_start * pt.dl0_dy;
+                    let mut l1_row = pt.l1_base + dy_start * pt.dl1_dy;
+                    let max_t = pt.x1 - pt.x0;
+                    for py in y_beg..=y_end {
+                        if let Some((t_lo, t_hi)) = clip_bary_row_span(l0_row, l1_row, pt.dl0_dx, pt.dl1_dx, max_t) {
+                            let tf = t_lo as f32;
+                            let mut l0 = l0_row + tf * pt.dl0_dx;
+                            let mut l1 = l1_row + tf * pt.dl1_dx;
                             let row_off = py as usize * tw;
-                            for px in pt.x0..=pt.x1 {
+                            for px in (pt.x0 + t_lo)..=(pt.x0 + t_hi) {
                                 let l2 = 1.0 - l0 - l1;
                                 if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                    let wx = pt.pa[0] * l0 + pt.pb[0] * l1 + pt.pc[0] * l2;
-                                    let wy = pt.pa[1] * l0 + pt.pb[1] * l1 + pt.pc[1] * l2;
-                                    let wz = pt.pa[2] * l0 + pt.pb[2] * l1 + pt.pc[2] * l2;
-                                    let dx = wx - sc[0];
-                                    let dy = wy - sc[1];
-                                    let dz = wz - sc[2];
+                                    let dx = pt.pc_rel[0] + pt.e0[0] * l0 + pt.e1[0] * l1;
+                                    let dy = pt.pc_rel[1] + pt.e0[1] * l0 + pt.e1[1] * l1;
+                                    let dz = pt.pc_rel[2] + pt.e0[2] * l0 + pt.e1[2] * l1;
                                     let d2 = dx * dx + dy * dy + dz * dz;
                                     if d2 < r2 {
                                         let pass = if do_normal_cull {
-                                            let nx = pt.na[0] * l0 + pt.nb[0] * l1 + pt.nc[0] * l2;
-                                            let ny = pt.na[1] * l0 + pt.nb[1] * l1 + pt.nc[1] * l2;
-                                            let nz = pt.na[2] * l0 + pt.nb[2] * l1 + pt.nc[2] * l2;
+                                            let nx = pt.nc[0] + pt.ne0[0] * l0 + pt.ne1[0] * l1;
+                                            let ny = pt.nc[1] + pt.ne0[1] * l0 + pt.ne1[1] * l1;
+                                            let nz = pt.nc[2] + pt.ne0[2] * l0 + pt.ne1[2] * l1;
                                             let dot = nx * sn[0] + ny * sn[1] + nz * sn[2];
                                             let n2 = (nx * nx + ny * ny + nz * nz).max(1e-24);
                                             if cull_nonneg {
@@ -1196,7 +1253,7 @@ pub fn texture_paint_3d_dab(
                                             }
                                             if params.kind == PaintBrushKind::Mask {
                                                 *dmk.add(idx) = (*dmk.add(idx) + weight).clamp(0.0, 1.0);
-                                                local_hits += 1;
+                                                *local_hits += 1;
                                             } else {
                                                 weight *= (1.0 - *dmk.add(idx)).clamp(0.0, 1.0);
                                                 if weight > 1e-6 {
@@ -1246,17 +1303,31 @@ pub fn texture_paint_3d_dab(
                                                         }
                                                         PaintBrushKind::Mask => unreachable!(),
                                                     }
-                                                    local_hits += 1;
+                                                    *local_hits += 1;
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                l0 += dl0_dx;
-                                l1 += dl1_dx;
+                                l0 += pt.dl0_dx;
+                                l1 += pt.dl1_dx;
                             }
-                            l0_row += dl0_dy;
-                            l1_row += dl1_dy;
+                        }
+                        l0_row += pt.dl0_dy;
+                        l1_row += pt.dl1_dy;
+                    }
+                };
+                for bi in bi_beg..bi_end {
+                    let row_lo = ((b_start + bi) * band_h) as u32;
+                    let row_hi = (row_lo + band_h as u32 - 1).min(tile.height - 1);
+                    let mut local_hits = 0u32;
+                    if let Some(bins) = band_bins_ref {
+                        for &ti in &bins[bi] {
+                            raster_tri(&tris[ti as usize], row_lo, row_hi, &mut local_hits);
+                        }
+                    } else {
+                        for pt in &tris {
+                            raster_tri(pt, row_lo, row_hi, &mut local_hits);
                         }
                     }
                     *dcnt.add(bi) = local_hits;
@@ -1338,19 +1409,23 @@ pub fn dilate_uv_seams(
                 let fy0 = y0 as f32 + 0.5;
                 let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
                 let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+                let max_t = x1 - x0;
                 for py in y0..=y1 {
-                    let mut l0 = l0_row;
-                    let mut l1 = l1_row;
-                    let row = py as usize * tw;
-                    for px in x0..=x1 {
-                        let l2 = 1.0 - l0 - l1;
-                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                            // SAFETY: `AtomicU8` has identical size and alignment to `u8`, and no non-atomic accesses run concurrently.
-                            std::sync::atomic::AtomicU8::from_ptr(dcov.add(row + px as usize))
-                                .store(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some((t_lo, t_hi)) = clip_bary_row_span(l0_row, l1_row, dl0_dx, dl1_dx, max_t) {
+                        let tf = t_lo as f32;
+                        let mut l0 = l0_row + tf * dl0_dx;
+                        let mut l1 = l1_row + tf * dl1_dx;
+                        let row = py as usize * tw;
+                        for px in (x0 + t_lo)..=(x0 + t_hi) {
+                            let l2 = 1.0 - l0 - l1;
+                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                                // SAFETY: `AtomicU8` has identical size and alignment to `u8`, and no non-atomic accesses run concurrently.
+                                std::sync::atomic::AtomicU8::from_ptr(dcov.add(row + px as usize))
+                                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            l0 += dl0_dx;
+                            l1 += dl1_dx;
                         }
-                        l0 += dl0_dx;
-                        l1 += dl1_dx;
                     }
                     l0_row += dl0_dy;
                     l1_row += dl1_dy;
@@ -1395,17 +1470,21 @@ pub fn dilate_uv_seams(
             let fy0 = y0 as f32 + 0.5;
             let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
             let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+            let max_t = x1 - x0;
             for py in y0..=y1 {
-                let mut l0 = l0_row;
-                let mut l1 = l1_row;
-                let row = py as usize * tw;
-                for px in x0..=x1 {
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                        cov[row + px as usize] = 1;
+                if let Some((t_lo, t_hi)) = clip_bary_row_span(l0_row, l1_row, dl0_dx, dl1_dx, max_t) {
+                    let tf = t_lo as f32;
+                    let mut l0 = l0_row + tf * dl0_dx;
+                    let mut l1 = l1_row + tf * dl1_dx;
+                    let row = py as usize * tw;
+                    for px in (x0 + t_lo)..=(x0 + t_hi) {
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                            cov[row + px as usize] = 1;
+                        }
+                        l0 += dl0_dx;
+                        l1 += dl1_dx;
                     }
-                    l0 += dl0_dx;
-                    l1 += dl1_dx;
                 }
                 l0_row += dl0_dy;
                 l1_row += dl1_dy;
@@ -1509,6 +1588,9 @@ pub fn dilate_uv_seams(
             cov[idx as usize] = 2;
         }
 
+        let tw_pow2 = tw.is_power_of_two();
+        let tw_shift = tw.trailing_zeros();
+        let tw_mask = tw.wrapping_sub(1);
         let mut out_colors: Vec<[f32; 4]> = Vec::new();
         let mut next_frontier: Vec<u32> = Vec::new();
         for _ in 0..margin_px {
@@ -1525,20 +1607,36 @@ pub fn dilate_uv_seams(
                 let oc = oc_p as *mut [f32; 4];
                 for i in s..e {
                     let idx = f_ref[i] as usize;
-                    let y = idx / tw;
-                    let x = idx % tw;
-                    let y_lo = y.saturating_sub(1);
-                    let y_hi = (y + 1).min(th - 1);
-                    let x_lo = x.saturating_sub(1);
-                    let x_hi = (x + 1).min(tw - 1);
+                    let (y, x) = if tw_pow2 {
+                        (idx >> tw_shift, idx & tw_mask)
+                    } else {
+                        let y = idx / tw;
+                        (y, idx - y * tw)
+                    };
                     let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
-                    for ny in y_lo..=y_hi {
-                        let nrow = ny * tw;
-                        for nx in x_lo..=x_hi {
-                            if cov_r[nrow + nx] == 1 {
-                                let c = px_ref[nrow + nx];
+                    if x > 0 && x + 1 < tw && y > 0 && y + 1 < th {
+                        let prev = idx - tw;
+                        let next = idx + tw;
+                        for ni in [prev - 1, prev, prev + 1, idx - 1, idx + 1, next - 1, next, next + 1] {
+                            if cov_r[ni] == 1 {
+                                let c = px_ref[ni];
                                 sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
                                 cnt += 1;
+                            }
+                        }
+                    } else {
+                        let y_lo = y.saturating_sub(1);
+                        let y_hi = (y + 1).min(th - 1);
+                        let x_lo = x.saturating_sub(1);
+                        let x_hi = (x + 1).min(tw - 1);
+                        for ny in y_lo..=y_hi {
+                            let nrow = ny * tw;
+                            for nx in x_lo..=x_hi {
+                                if cov_r[nrow + nx] == 1 {
+                                    let c = px_ref[nrow + nx];
+                                    sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
+                                    cnt += 1;
+                                }
                             }
                         }
                     }
@@ -1559,19 +1657,34 @@ pub fn dilate_uv_seams(
             }
             for &idx_u32 in &frontier {
                 let idx = idx_u32 as usize;
-                let y = idx / tw;
-                let x = idx % tw;
-                let y_lo = y.saturating_sub(1);
-                let y_hi = (y + 1).min(th - 1);
-                let x_lo = x.saturating_sub(1);
-                let x_hi = (x + 1).min(tw - 1);
-                for ny in y_lo..=y_hi {
-                    let nrow = ny * tw;
-                    for nx in x_lo..=x_hi {
-                        let ni = nrow + nx;
+                let (y, x) = if tw_pow2 {
+                    (idx >> tw_shift, idx & tw_mask)
+                } else {
+                    let y = idx / tw;
+                    (y, idx - y * tw)
+                };
+                if x > 0 && x + 1 < tw && y > 0 && y + 1 < th {
+                    let prev = idx - tw;
+                    let next = idx + tw;
+                    for ni in [prev - 1, prev, prev + 1, idx - 1, idx + 1, next - 1, next, next + 1] {
                         if cov[ni] == 0 {
                             cov[ni] = 2;
                             next_frontier.push(ni as u32);
+                        }
+                    }
+                } else {
+                    let y_lo = y.saturating_sub(1);
+                    let y_hi = (y + 1).min(th - 1);
+                    let x_lo = x.saturating_sub(1);
+                    let x_hi = (x + 1).min(tw - 1);
+                    for ny in y_lo..=y_hi {
+                        let nrow = ny * tw;
+                        for nx in x_lo..=x_hi {
+                            let ni = nrow + nx;
+                            if cov[ni] == 0 {
+                                cov[ni] = 2;
+                                next_frontier.push(ni as u32);
+                            }
                         }
                     }
                 }
@@ -1661,6 +1774,8 @@ pub fn bake_vertex_colors_to_texture(
                     let c0 = colors[a];
                     let c1 = colors[b_v];
                     let c2 = colors[c];
+                    let dc0 = [c0[0] - c2[0], c0[1] - c2[1], c0[2] - c2[2], c0[3] - c2[3]];
+                    let dc1 = [c1[0] - c2[0], c1[1] - c2[1], c1[2] - c2[2], c1[3] - c2[3]];
                     let p0 = [(uvs[0][0] - tile_u0) * w, (uvs[0][1] - tile_v0) * h];
                     let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
                     let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
@@ -1680,23 +1795,27 @@ pub fn bake_vertex_colors_to_texture(
                     let fy0 = y0 as f32 + 0.5;
                     let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
                     let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+                    let max_t = x1 - x0;
                     for py in y0..=y1 {
-                        let mut l0 = l0_row;
-                        let mut l1 = l1_row;
-                        let row = py as usize * tw;
-                        for px in x0..=x1 {
-                            let l2 = 1.0 - l0 - l1;
-                            if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                                *dst.add(row + px as usize) = [
-                                    c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
-                                    c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
-                                    c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
-                                    c0[3] * l0 + c1[3] * l1 + c2[3] * l2,
-                                ];
-                                local_written += 1;
+                        if let Some((t_lo, t_hi)) = clip_bary_row_span(l0_row, l1_row, dl0_dx, dl1_dx, max_t) {
+                            let tf = t_lo as f32;
+                            let mut l0 = l0_row + tf * dl0_dx;
+                            let mut l1 = l1_row + tf * dl1_dx;
+                            let row = py as usize * tw;
+                            for px in (x0 + t_lo)..=(x0 + t_hi) {
+                                let l2 = 1.0 - l0 - l1;
+                                if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                                    *dst.add(row + px as usize) = [
+                                        c2[0] + dc0[0] * l0 + dc1[0] * l1,
+                                        c2[1] + dc0[1] * l0 + dc1[1] * l1,
+                                        c2[2] + dc0[2] * l0 + dc1[2] * l1,
+                                        c2[3] + dc0[3] * l0 + dc1[3] * l1,
+                                    ];
+                                    local_written += 1;
+                                }
+                                l0 += dl0_dx;
+                                l1 += dl1_dx;
                             }
-                            l0 += dl0_dx;
-                            l1 += dl1_dx;
                         }
                         l0_row += dl0_dy;
                         l1_row += dl1_dy;
@@ -1726,6 +1845,8 @@ pub fn bake_vertex_colors_to_texture(
             let c0 = colors[a];
             let c1 = colors[b];
             let c2 = colors[c];
+            let dc0 = [c0[0] - c2[0], c0[1] - c2[1], c0[2] - c2[2], c0[3] - c2[3]];
+            let dc1 = [c1[0] - c2[0], c1[1] - c2[1], c1[2] - c2[2], c1[3] - c2[3]];
             let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
             let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
             let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
@@ -1753,23 +1874,27 @@ pub fn bake_vertex_colors_to_texture(
             let fy0 = y0 as f32 + 0.5;
             let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
             let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
+            let max_t = x1 - x0;
             for py in y0..=y1 {
-                let mut l0 = l0_row;
-                let mut l1 = l1_row;
-                let row = py as usize * tw;
-                for px in x0..=x1 {
-                    let l2 = 1.0 - l0 - l1;
-                    if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                        tile.pixels[row + px as usize] = [
-                            c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
-                            c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
-                            c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
-                            c0[3] * l0 + c1[3] * l1 + c2[3] * l2,
-                        ];
-                        written += 1;
+                if let Some((t_lo, t_hi)) = clip_bary_row_span(l0_row, l1_row, dl0_dx, dl1_dx, max_t) {
+                    let tf = t_lo as f32;
+                    let mut l0 = l0_row + tf * dl0_dx;
+                    let mut l1 = l1_row + tf * dl1_dx;
+                    let row = py as usize * tw;
+                    for px in (x0 + t_lo)..=(x0 + t_hi) {
+                        let l2 = 1.0 - l0 - l1;
+                        if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
+                            tile.pixels[row + px as usize] = [
+                                c2[0] + dc0[0] * l0 + dc1[0] * l1,
+                                c2[1] + dc0[1] * l0 + dc1[1] * l1,
+                                c2[2] + dc0[2] * l0 + dc1[2] * l1,
+                                c2[3] + dc0[3] * l0 + dc1[3] * l1,
+                            ];
+                            written += 1;
+                        }
+                        l0 += dl0_dx;
+                        l1 += dl1_dx;
                     }
-                    l0 += dl0_dx;
-                    l1 += dl1_dx;
                 }
                 l0_row += dl0_dy;
                 l1_row += dl1_dy;
@@ -1797,6 +1922,7 @@ pub fn bake_texture_to_vertex_colors(
     if corner_uvs.is_none() && vert_uvs.is_none() {
         return 0;
     }
+    let single_tile = (canvas.tiles.len() == 1).then(|| canvas.tiles.iter().next()).flatten();
     let mut sum = vec![[0.0f32; 4]; vc];
     let mut cnt = vec![0u32; vc];
     for t in 0..tc {
@@ -1813,14 +1939,29 @@ pub fn bake_texture_to_vertex_colors(
             continue;
         };
         let verts = [a, b, c];
-        for k in 0..3 {
-            if let Some(col) = canvas.sample_uv(uvs[k][0], uvs[k][1]) {
-                let v = verts[k];
-                sum[v][0] += col[0];
-                sum[v][1] += col[1];
-                sum[v][2] += col[2];
-                sum[v][3] += col[3];
-                cnt[v] += 1;
+        if let Some((&only_udim, only_tile)) = single_tile {
+            for k in 0..3 {
+                let (udim, lu, lv) = UdimTextureSet::uv_to_udim(uvs[k][0], uvs[k][1]);
+                if udim == only_udim {
+                    let col = only_tile.sample_bilinear(lu, lv);
+                    let v = verts[k];
+                    sum[v][0] += col[0];
+                    sum[v][1] += col[1];
+                    sum[v][2] += col[2];
+                    sum[v][3] += col[3];
+                    cnt[v] += 1;
+                }
+            }
+        } else {
+            for k in 0..3 {
+                if let Some(col) = canvas.sample_uv(uvs[k][0], uvs[k][1]) {
+                    let v = verts[k];
+                    sum[v][0] += col[0];
+                    sum[v][1] += col[1];
+                    sum[v][2] += col[2];
+                    sum[v][3] += col[3];
+                    cnt[v] += 1;
+                }
             }
         }
     }

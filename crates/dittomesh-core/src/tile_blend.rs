@@ -275,17 +275,27 @@ impl Source {
         self.weights.iter_mut().for_each(|lane| lane[s] = 0.0);
     }
 
-    fn weigh_evenly(&mut self, rules: &Rules, mask: Option<&[[f32; 1]]>, len: usize) {
+    fn weigh_evenly(&mut self, rules: &Rules, mask: Option<&[[f32; 1]]>, len: usize) -> (u8, u8) {
+        let mut active = 0u8;
+        let mut full = 0u8;
         for group in 0..GROUPS {
             if !rules.on[group] {
                 continue;
             }
+            let bit = 1u8 << group;
             let opacity = rules.opacity[group];
             let (done, rest) = self.weights.split_at_mut(group);
             let lane = &mut rest[0][..len];
             // Most layers have one opacity for all groups.
             if let Some(same) = (0..group).find(|&before| rules.on[before] && rules.opacity[before] == opacity) {
                 lane.copy_from_slice(&done[same][..len]);
+                let prev_bit = 1u8 << same;
+                if active & prev_bit != 0 {
+                    active |= bit;
+                }
+                if full & prev_bit != 0 {
+                    full |= bit;
+                }
                 continue;
             }
             let weight = |mask: f32| {
@@ -293,10 +303,35 @@ impl Source {
                 if (mask > FAINT) & (weight > FAINT) { weight } else { 0.0 }
             };
             match mask {
-                Some(mask) => lane.iter_mut().zip(mask).for_each(|(w, mask)| *w = weight(mask[0])),
-                None => lane.fill(weight(1.0)),
+                Some(mask) => {
+                    let mut any = false;
+                    let mut all = true;
+                    for (w, m) in lane.iter_mut().zip(mask) {
+                        let out = weight(m[0]);
+                        *w = out;
+                        any |= out > 0.0;
+                        all &= out == 1.0;
+                    }
+                    if any {
+                        active |= bit;
+                    }
+                    if all {
+                        full |= bit;
+                    }
+                }
+                None => {
+                    let out = weight(1.0);
+                    lane.fill(out);
+                    if out > 0.0 {
+                        active |= bit;
+                    }
+                    if out == 1.0 {
+                        full |= bit;
+                    }
+                }
             }
         }
+        (active, full)
     }
 }
 
@@ -917,8 +952,10 @@ impl Piece {
             };
             self.for_spans_from(uniform, |span, row, source| {
                 if has_mask {
-                    source.weigh_evenly(&rules, mask_row(span), row.len);
-                    row.blend(source, &rules);
+                    let (active, full) = source.weigh_evenly(&rules, mask_row(span), row.len);
+                    if active != 0 {
+                        row.blend_masked(source, &rules, Some(active), Some(full));
+                    }
                 } else {
                     row.blend_masked(source, &rules, Some(u_active), Some(u_full));
                 }
@@ -963,8 +1000,10 @@ impl Piece {
                 let [r, g, b, _, metallic, roughness, height, ao, nx, ny, nz, er, eg, eb] = &mut source.planes;
                 sampler.row(span.y, span.x0, row.len, fill_ch, [r, g, b, ao, roughness, metallic, height, er, eg, eb], [nx, ny, nz]);
                 if has_mask {
-                    source.weigh_evenly(&rules, mask, row.len);
-                    row.blend(source, &rules);
+                    let (active, full) = source.weigh_evenly(&rules, mask, row.len);
+                    if active != 0 {
+                        row.blend_masked(source, &rules, Some(active), Some(full));
+                    }
                 } else {
                     row.blend_masked(source, &rules, Some(u_active), Some(u_full));
                 }
@@ -1128,7 +1167,7 @@ impl Piece {
             for (lane, plane) in source.planes.iter_mut().zip(inner.planes.chunks_exact(count)) {
                 lane[..row.len].copy_from_slice(&plane[at..at + row.len]);
             }
-            source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
+            let (active, full) = source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
             if let Some(white) = white {
                 for (group, first, planes) in
                     [(Group::Base, BASE, 3), (Group::Opacity, OPACITY, 1), (Group::Metallic, METALLIC, 1), (Group::Roughness, ROUGHNESS, 1), (Group::Height, HEIGHT, 1)]
@@ -1142,8 +1181,10 @@ impl Piece {
                         }
                     }
                 }
+                row.blend(source, rules);
+            } else if active != 0 {
+                row.blend_masked(source, rules, Some(active), Some(full));
             }
-            row.blend(source, rules);
         });
         for (name, texels) in &inner.custom {
             let white = white.and_then(|white| white.custom.get(name));
@@ -1488,9 +1529,16 @@ impl Canvas {
         if gate & PACK_CH_NORMAL != 0 {
             if relief != Relief::Normal {
                 self.rows(piece.rect, height, |row: &mut [[f32; 1]], at| {
-                    for ([old], &new) in row.iter_mut().zip(&plane(HEIGHT)[at..]) {
-                        height_changed |= (*old - new).abs() > 1e-6;
-                        *old = new;
+                    let src = &plane(HEIGHT)[at..at + row.len()];
+                    if height_changed {
+                        for ([old], &new) in row.iter_mut().zip(src) {
+                            *old = new;
+                        }
+                    } else {
+                        for ([old], &new) in row.iter_mut().zip(src) {
+                            height_changed |= (*old - new).abs() > 1e-6;
+                            *old = new;
+                        }
                     }
                 });
             }

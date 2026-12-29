@@ -155,6 +155,7 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
             return None;
         }
         let mut best: Option<(i32, i32, usize)> = None;
+        let mut best_y = i32::MAX;
         for start in 0..sky.len() {
             let x = sky[start][0];
             if x + rw > w {
@@ -163,11 +164,15 @@ fn pack(sizes: &[[i32; 2]], w: i32, h: i32) -> Option<Vec<[i32; 2]>> {
             let (mut y, mut covered, mut at) = (0, 0, start);
             while covered < rw && at < sky.len() {
                 y = y.max(sky[at][2]);
+                if y >= best_y || y + rh > h {
+                    break;
+                }
                 covered += sky[at][1];
                 at += 1;
             }
-            if covered >= rw && y + rh <= h && best.is_none_or(|b| (y, x) < (b.0, b.1)) {
+            if covered >= rw && y < best_y && y + rh <= h {
                 best = Some((y, x, start));
+                best_y = y;
             }
         }
         let (y, x, start) = best?;
@@ -283,8 +288,11 @@ pub(super) fn facing(pos: &Positions, nv: usize, quads: &[[u32; 4]], prior: Opti
             }
         }
         let mut best = 0;
+        let mut best_dot = toward(n, 0);
         for d in 1..DIRECTIONS {
-            if toward(n, d) > toward(n, best) {
+            let dt = toward(n, d);
+            if dt > best_dot {
+                best_dot = dt;
                 best = d;
             }
         }
@@ -713,9 +721,9 @@ struct Candidate {
     g: [[f64; 3]; 2],
     p: [[f64; 3]; 3],
     /// In the texel grid of the new chart's direction, when the triangle's own chart has the same
-    /// direction and scale: its corners, 1/area, their depth, and what to add to a texel of the
-    /// grid to get the texel of the old texture.
-    flat: Option<([[f64; 2]; 3], f64, [f64; 3], [i32; 2])>,
+    /// direction and scale: its corners, pre-scaled edge vectors `(edge / area)`, their depth,
+    /// and what to add to a texel of the grid to get the texel of the old texture.
+    flat: Option<([[f64; 2]; 3], [[f64; 2]; 3], [f64; 3], [i32; 2])>,
 }
 
 /// Precomputed edge function matching exact shared-edge tie-breaking.
@@ -724,6 +732,7 @@ struct EdgeEq {
     lo: [f64; 2],
     dx: f64,
     dy: f64,
+    inv_dy: f64,
     forward: bool,
     tie_left: bool,
 }
@@ -734,13 +743,30 @@ impl EdgeEq {
         let forward = (p[0], p[1]) <= (q[0], q[1]);
         let (lo, hi) = if forward { (p, q) } else { (q, p) };
         let (dx, dy) = (hi[0] - lo[0], hi[1] - lo[1]);
+        let inv_dy = if dy != 0.0 { 1.0 / dy } else { 0.0 };
         let tie_left = if dy != 0.0 { dy < 0.0 } else { dx > 0.0 };
-        Self { lo, dx, dy, forward, tie_left }
+        Self { lo, dx, dy, inv_dy, forward, tie_left }
     }
 
     #[inline(always)]
     fn row_base(self, cy: f64) -> f64 {
         self.dx * (cy - self.lo[1])
+    }
+
+    #[inline(always)]
+    fn clip_cx(self, row_base: f64, cx_lo: &mut f64, cx_hi: &mut f64) -> bool {
+        if self.dy == 0.0 {
+            let left = if row_base != 0.0 { row_base > 0.0 } else { self.tie_left };
+            return if self.forward { left } else { !left };
+        }
+        let cross = self.lo[0] + row_base * self.inv_dy;
+        // `forward` wants `dy * (cx - lo[0]) <= row_base`; `!forward` wants `>=`.
+        if (self.dy > 0.0) == self.forward {
+            *cx_hi = cx_hi.min(cross);
+        } else {
+            *cx_lo = cx_lo.max(cross);
+        }
+        true
     }
 
     #[inline(always)]
@@ -769,12 +795,30 @@ pub(super) fn raster(t: [[f64; 2]; 3], bounds: (i32, i32), mut visit: impl FnMut
     let eq0 = EdgeEq::new(t[1], t[2]);
     let eq1 = EdgeEq::new(t[2], t[0]);
     let eq2 = EdgeEq::new(t[0], t[1]);
+    let clip_rows = x1 - x0 >= 8;
     for y in y0..=y1 {
         let cy = y as f64 + 0.5;
         let rb0 = eq0.row_base(cy);
         let rb1 = eq1.row_base(cy);
         let rb2 = eq2.row_base(cy);
-        for x in x0..=x1 {
+        let (rx0, rx1) = if clip_rows {
+            let mut cx_lo = x0 as f64 + 0.5;
+            let mut cx_hi = x1 as f64 + 0.5;
+            if !eq0.clip_cx(rb0, &mut cx_lo, &mut cx_hi)
+                || !eq1.clip_cx(rb1, &mut cx_lo, &mut cx_hi)
+                || !eq2.clip_cx(rb2, &mut cx_lo, &mut cx_hi)
+                || cx_lo > cx_hi + 1e-9
+            {
+                continue;
+            }
+            (
+                ((cx_lo - 0.5).floor() as i32 - 1).max(x0),
+                ((cx_hi - 0.5).ceil() as i32 + 1).min(x1),
+            )
+        } else {
+            (x0, x1)
+        };
+        for x in rx0..=rx1 {
             let cx = x as f64 + 0.5;
             let (e0, in0) = eq0.eval(rb0, cx);
             if !in0 {
@@ -822,6 +866,20 @@ impl TexelMap {
     fn whole(size: (u32, u32)) -> Self {
         let tiles = size.0.div_ceil(1 << TILE_SHIFT) * size.1.div_ceil(1 << TILE_SHIFT);
         Self::of_tiles(size, (0..tiles).collect())
+    }
+
+    /// Where the tile containing `(x, y)` starts in `texels`, if it is kept.
+    #[inline(always)]
+    fn tile_base(&self, x: usize, y: usize) -> Option<usize> {
+        let slot = self.slot[(y >> TILE_SHIFT) * self.cols + (x >> TILE_SHIFT)];
+        (slot != u32::MAX).then(|| (slot as usize) << (2 * TILE_SHIFT))
+    }
+
+    /// The kept tile containing `(x, y)`, row by row (`SIDE * SIDE` texels).
+    #[inline(always)]
+    fn tile_slice(&self, x: usize, y: usize) -> Option<&[[f32; 2]]> {
+        let base = self.tile_base(x, y)?;
+        Some(&self.texels[base..base + (1 << (2 * TILE_SHIFT))])
     }
 
     /// Where the texel is kept, if its tile is.
@@ -1034,7 +1092,15 @@ impl Filler<'_> {
             .and_then(|o| {
                 let t2 = p.map(|x| [dot(x, f[1]) * s, dot(x, f[2]) * s]);
                 let area = (t2[1][0] - t2[0][0]) * (t2[2][1] - t2[0][1]) - (t2[1][1] - t2[0][1]) * (t2[2][0] - t2[0][0]);
-                (area != 0.0).then(|| (t2, 1.0 / area, p.map(|x| dot(x, f[0])), o.1))
+                (area != 0.0).then(|| {
+                    let inv_area = 1.0 / area;
+                    let edges = [
+                        [(t2[2][0] - t2[1][0]) * inv_area, (t2[2][1] - t2[1][1]) * inv_area],
+                        [(t2[0][0] - t2[2][0]) * inv_area, (t2[0][1] - t2[2][1]) * inv_area],
+                        [(t2[1][0] - t2[0][0]) * inv_area, (t2[1][1] - t2[0][1]) * inv_area],
+                    ];
+                    (t2, edges, p.map(|x| dot(x, f[0])), o.1)
+                })
             });
         Some(Candidate { tri: t, a: p[0], n: n.map(|x| x * inv_len), g: [gb, gc], p, flat })
     }
@@ -1122,17 +1188,16 @@ impl Filler<'_> {
                     let max_off = if sure { 0.5 * voxel } else { 1.5 * voxel };
                     let mut best: Option<(f64, [i32; 2])> = None;
                     for c in cands.iter() {
-                        let Some((t2, inv_area, depths, whole)) = &c.flat else { continue };
-                        let inv_area = *inv_area;
-                        let bw0 = ((t2[2][0] - t2[1][0]) * (cell[1] - t2[1][1]) - (t2[2][1] - t2[1][1]) * (cell[0] - t2[1][0])) * inv_area;
+                        let Some((t2, edges, depths, whole)) = &c.flat else { continue };
+                        let bw0 = edges[0][0] * (cell[1] - t2[1][1]) - edges[0][1] * (cell[0] - t2[1][0]);
                         if bw0 < -1e-9 {
                             continue;
                         }
-                        let bw1 = ((t2[0][0] - t2[2][0]) * (cell[1] - t2[2][1]) - (t2[0][1] - t2[2][1]) * (cell[0] - t2[2][0])) * inv_area;
+                        let bw1 = edges[1][0] * (cell[1] - t2[2][1]) - edges[1][1] * (cell[0] - t2[2][0]);
                         if bw1 < -1e-9 {
                             continue;
                         }
-                        let bw2 = ((t2[1][0] - t2[0][0]) * (cell[1] - t2[0][1]) - (t2[1][1] - t2[0][1]) * (cell[0] - t2[0][0])) * inv_area;
+                        let bw2 = edges[2][0] * (cell[1] - t2[0][1]) - edges[2][1] * (cell[0] - t2[0][0]);
                         if bw2 < -1e-9 {
                             continue;
                         }
@@ -1475,12 +1540,20 @@ pub fn tile_classes<const N: usize>(tex: &TiledTex<N>, wanted: Option<&[bool]>) 
         let (x0, y0) = ((tile % cols) << TILE_SHIFT, (tile / cols) << TILE_SHIFT);
         let (x1, y1) = ((x0 + (1 << TILE_SHIFT)).min(w), (y0 + (1 << TILE_SHIFT)).min(h));
         let mut out: [u8; N] = std::array::from_fn(|c| class(texel_at(tex, x0, y0), c));
-        for y in y0..y1 {
+        'tile: for y in y0..y1 {
             for v in tex.data.span(y, x0, x1) {
+                let mut all_some = true;
                 for c in 0..N {
-                    if out[c] != SOME && class(*v, c) != out[c] {
-                        out[c] = SOME;
+                    if out[c] != SOME {
+                        if class(*v, c) != out[c] {
+                            out[c] = SOME;
+                        } else {
+                            all_some = false;
+                        }
                     }
+                }
+                if all_some {
+                    break 'tile;
                 }
             }
         }
@@ -1561,11 +1634,14 @@ impl Remap {
             let near = |at: f32, size: u32| [at - 3.0, at + 3.0].map(|at| at.clamp(0.0, size as f32 - 1.0) as usize >> TILE_SHIFT);
             par_fill(cols * tiles(self.size.1), |tile| {
                 let (x0, y0) = ((tile % cols) << TILE_SHIFT, (tile / cols) << TILE_SHIFT);
+                let Some(src_tile) = self.src.tile_slice(x0, y0) else { return Vec::new() };
                 let mut read = Vec::new();
                 let mut last = None;
-                for y in y0..(y0 + (1 << TILE_SHIFT)).min(self.size.1 as usize) {
-                    for x in x0..(x0 + (1 << TILE_SHIFT)).min(self.size.0 as usize) {
-                        let from = self.src.at(x, y);
+                let y_len = (1 << TILE_SHIFT).min(self.size.1 as usize - y0);
+                let x_len = (1 << TILE_SHIFT).min(self.size.0 as usize - x0);
+                for ly in 0..y_len {
+                    let row = &src_tile[ly << TILE_SHIFT..(ly << TILE_SHIFT) + x_len];
+                    for &from in row {
                         if from[0].is_nan() || from == VACATED {
                             continue;
                         }
@@ -1611,11 +1687,26 @@ impl Remap {
             if reads.is_some_and(|reads| reads[((y0 >> TILE_SHIFT) * cols + (x0 >> TILE_SHIFT)) as usize].iter().all(|&tile| tex.is_unpainted(tile as usize))) {
                 return false;
             }
-            let from_at = |x: usize, y: usize| {
-                if same { self.src.at(x, y) } else { self.src.at((x * w / tw as usize).min(w - 1), (y * h / th as usize).min(h - 1)) }
-            };
-            if !(y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
-                return false;
+            if same {
+                let Some(src_tile) = self.src.tile_slice(x0 as usize, y0 as usize) else {
+                    return false;
+                };
+                let y_len = (y1 - y0) as usize;
+                let x_len = (x1 - x0) as usize;
+                let has_any = (0..y_len).any(|ly| {
+                    let row = &src_tile[ly << TILE_SHIFT..(ly << TILE_SHIFT) + x_len];
+                    row.iter().any(|from| !from[0].is_nan())
+                });
+                if !has_any {
+                    return false;
+                }
+            } else {
+                let from_at = |x: usize, y: usize| {
+                    self.src.at((x * w / tw as usize).min(w - 1), (y * h / th as usize).min(h - 1))
+                };
+                if !(y0 as usize..y1 as usize).any(|y| (x0 as usize..x1 as usize).any(|x| !from_at(x, y)[0].is_nan())) {
+                    return false;
+                }
             }
             out.fill(blank);
             self.fill_piece(tex, weights, nearest, [x0, y0, x1, y1], out);
@@ -1635,7 +1726,29 @@ impl Remap {
         let weight = weights.map(|w| w.at);
         let tile_cols = tw.div_ceil(1 << TILE_SHIFT);
         let laid_out = same || self.size != old;
-        let from_at = |x: usize, y: usize| if laid_out { self.src.at(x, y) } else { self.src.at((x * w / tw).min(w - 1), (y * h / th).min(h - 1)) };
+        let tile_mask = (1usize << TILE_SHIFT) - 1;
+        let single_src_tile = if laid_out
+            && x0 < x1
+            && y0 < y1
+            && (x0 as usize >> TILE_SHIFT) == ((x1 as usize - 1) >> TILE_SHIFT)
+            && (y0 as usize >> TILE_SHIFT) == ((y1 as usize - 1) >> TILE_SHIFT)
+        {
+            match self.src.tile_slice(x0 as usize, y0 as usize) {
+                Some(slice) => Some(slice),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let from_at = |x: usize, y: usize| {
+            if let Some(tile) = single_src_tile {
+                tile[((y & tile_mask) << TILE_SHIFT) | (x & tile_mask)]
+            } else if laid_out {
+                self.src.at(x, y)
+            } else {
+                self.src.at((x * w / tw).min(w - 1), (y * h / th).min(h - 1))
+            }
+        };
         let mut next = 0;
         for y in y0 as usize..y1 as usize {
             let mut x = x0 as usize;
@@ -1654,8 +1767,13 @@ impl Remap {
                 // A run of copies from one row of one old tile: one slice.
                 if same && !nearest && from[0] - from[0].floor() == 0.5 && from[1] - from[1].floor() == 0.5 {
                     let (sx0, sy0) = (from[0] as usize, from[1] as usize);
-                    let room = ((1usize << TILE_SHIFT) - (sx0 & ((1 << TILE_SHIFT) - 1))).min(x1 as usize - (x - 1)).min(tw - sx0);
-                    let row = self.src.row(x - 1, y, room);
+                    let room = ((1usize << TILE_SHIFT) - (sx0 & tile_mask)).min(x1 as usize - (x - 1)).min(tw - sx0);
+                    let row = if let Some(tile) = single_src_tile {
+                        let base = ((y & tile_mask) << TILE_SHIFT) | ((x - 1) & tile_mask);
+                        &tile[base..base + room]
+                    } else {
+                        self.src.row(x - 1, y, room)
+                    };
                     let mut len = 1;
                     while len < room && row[len][0] == from[0] + len as f32 && row[len][1] == from[1] {
                         len += 1;
@@ -1950,11 +2068,17 @@ impl Remap {
                 let (nx, ny) = (x.checked_add_signed(dx as isize)?, y.checked_add_signed(dy as isize)?);
                 (nx < w && ny < h && on(nx, ny)).then_some((nx, ny))
             })?;
-            let at = src.at(nx, ny);
-            if at[0].is_nan() {
-                return (src.at(x, y) == VACATED).then_some(([nx as f32 + 0.5, ny as f32 + 0.5], usize::MAX));
+            match src.index(nx, ny) {
+                Some(idx) => {
+                    let at = src.texels[idx];
+                    if at[0].is_nan() {
+                        (src.at(x, y) == VACATED).then_some(([nx as f32 + 0.5, ny as f32 + 0.5], usize::MAX))
+                    } else {
+                        (at != VACATED).then_some((at, idx))
+                    }
+                }
+                None => (src.at(x, y) == VACATED).then_some(([nx as f32 + 0.5, ny as f32 + 0.5], usize::MAX)),
             }
-            (at != VACATED).then_some((at, src.index(nx, ny)?))
         };
         let found = std::sync::Mutex::new(Vec::new());
         parallel_for(h, 16, |from, until| {
@@ -1984,10 +2108,12 @@ impl Remap {
             found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
         });
         for (x, y, at, like) in found.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            self.src.set(x as usize, y as usize, at);
-            for map in [&mut self.turns, &mut self.slots] {
-                if let (Some(i), Some(&value)) = (self.src.index(x as usize, y as usize), map.get(like)) {
-                    map[i] = value;
+            if let Some(i) = self.src.index(x as usize, y as usize) {
+                self.src.texels[i] = at;
+                for map in [&mut self.turns, &mut self.slots] {
+                    if let Some(&value) = map.get(like) {
+                        map[i] = value;
+                    }
                 }
             }
         }
@@ -2000,12 +2126,28 @@ impl Remap {
             return;
         }
         let out = SendPtr(map.as_mut_ptr());
+        let tile_side = 1usize << TILE_SHIFT;
+        let tile_mask = tile_side - 1;
+        let tile_cols = w.div_ceil(tile_side);
         parallel_for(self.size.1 as usize, 16, |from, until| {
             let out = out;
-            for i in from * w..until * w {
-                if let Some(bits) = self.src.index(i % w, i / w).map(|at| self.turns[at]).filter(|&bits| bits != Turn::NONE) {
-                    // SAFETY: each row is written by one thread.
-                    unsafe { *out.0.add(i) = turn(Turn::unpack(bits), *out.0.add(i)) };
+            for y in from..until {
+                let ly_off = (y & tile_mask) << TILE_SHIFT;
+                let row_base = y * w;
+                for col in 0..tile_cols {
+                    let x0 = col << TILE_SHIFT;
+                    let Some(base) = self.src.tile_base(x0, y) else { continue };
+                    let len = tile_side.min(w - x0);
+                    let turns_row = &self.turns[base + ly_off..base + ly_off + len];
+                    for (lx, &bits) in turns_row.iter().enumerate() {
+                        if bits != Turn::NONE {
+                            // SAFETY: each row is written by one thread.
+                            unsafe {
+                                let dst = out.0.add(row_base + x0 + lx);
+                                *dst = turn(Turn::unpack(bits), *dst);
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -2044,9 +2186,18 @@ impl Remap {
             .filter(|&t| !blank_fixed || !tex.is_unpainted(t as usize))
             .collect();
         tex.with_tiles(&tiles, |[x0, y0, x1, y1], out| {
-            for (texel, (x, y)) in out.iter_mut().zip((y0..y1).flat_map(|y| (x0..x1).map(move |x| (x as usize, y as usize)))) {
-                if let Some(bits) = self.src.index(x, y).map(|at| self.turns[at]).filter(|&bits| bits != Turn::NONE) {
-                    *texel = Turn::unpack(bits).apply(*texel);
+            let Some(base) = self.src.tile_base(x0 as usize, y0 as usize) else { return };
+            let turns_tile = &self.turns[base..base + (1 << (2 * TILE_SHIFT))];
+            let y_len = (y1 - y0) as usize;
+            let x_len = (x1 - x0) as usize;
+            let mut dst = 0;
+            for ly in 0..y_len {
+                let row = &turns_tile[ly << TILE_SHIFT..(ly << TILE_SHIFT) + x_len];
+                for &bits in row {
+                    if bits != Turn::NONE {
+                        out[dst] = Turn::unpack(bits).apply(out[dst]);
+                    }
+                    dst += 1;
                 }
             }
         })
@@ -2067,22 +2218,32 @@ impl Remap {
         let (old_w, old_h) = (self.old_size.0 as usize, self.old_size.1 as usize);
         let mut out = vec![blank; w * h];
         let to = SendPtr(out.as_mut_ptr());
+        let tile_side = 1usize << TILE_SHIFT;
+        let tile_mask = tile_side - 1;
+        let tile_cols = w.div_ceil(tile_side);
         parallel_for(h, 16, |from, until| {
             let to = to;
             for y in from..until {
-                for x in 0..w {
-                    let at = self.src.at(x, y);
-                    if at[0].is_nan() {
-                        continue;
+                let ly_off = (y & tile_mask) << TILE_SHIFT;
+                let row_base = y * w;
+                for col in 0..tile_cols {
+                    let x0 = col << TILE_SHIFT;
+                    let Some(tile) = self.src.tile_slice(x0, y) else { continue };
+                    let len = tile_side.min(w - x0);
+                    let src_row = &tile[ly_off..ly_off + len];
+                    for (lx, &at) in src_row.iter().enumerate() {
+                        if at[0].is_nan() {
+                            continue;
+                        }
+                        let value = if copies && at[0] - at[0].floor() == 0.5 && at[1] - at[1].floor() == 0.5 {
+                            copy((at[1] as usize).min(old_h - 1) * old_w + (at[0] as usize).min(old_w - 1))
+                        } else {
+                            let (u, v) = place(at);
+                            sample(u, v)
+                        };
+                        // SAFETY: each row is written by one thread.
+                        unsafe { *to.0.add(row_base + x0 + lx) = value };
                     }
-                    let value = if copies && at[0] - at[0].floor() == 0.5 && at[1] - at[1].floor() == 0.5 {
-                        copy((at[1] as usize).min(old_h - 1) * old_w + (at[0] as usize).min(old_w - 1))
-                    } else {
-                        let (u, v) = place(at);
-                        sample(u, v)
-                    };
-                    // SAFETY: each row is written by one thread.
-                    unsafe { *to.0.add(y * w + x) = value };
                 }
             }
         });
@@ -2130,25 +2291,51 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
         if slots.maps.values().all(|maps| of(maps).is_empty()) {
             return Vec::new();
         }
-        par_fill(w_us * h_us, |i| {
-            let y = i / w_us;
-            let x = i - y * w_us;
-            let Some((at, slot)) = source(x, y) else { return blank };
-            let Some(maps) = slots.of(slot).filter(|maps| !of(maps).is_empty()) else { return blank };
-            let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
-            texel.iter().fold(0u32, |px, c| px << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
-        })
+        let mut out: Vec<u32> = Vec::with_capacity(w_us * h_us);
+        // SAFETY: `u32` is `Copy`, and every element in `0..w_us * h_us` is initialized below.
+        unsafe { out.set_len(w_us * h_us) };
+        let dst_p = SendPtr(out.as_mut_ptr());
+        parallel_for(h_us, 16, |y0, y1| {
+            let dst = dst_p;
+            for y in y0..y1 {
+                let row = y * w_us;
+                for x in 0..w_us {
+                    let px = match source(x, y) {
+                        Some((at, slot)) => match slots.of(slot).filter(|maps| !of(maps).is_empty()) {
+                            Some(maps) => {
+                                let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
+                                texel.iter().fold(0u32, |p, c| p << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
+                            }
+                            None => blank,
+                        },
+                        None => blank,
+                    };
+                    // SAFETY: each row is written by one worker.
+                    unsafe { *dst.0.add(row + x) = px };
+                }
+            }
+        });
+        out
     };
     // One strength for the glow of all slots.
     let glow = slots.maps.values().filter(|maps| !maps.emissive.is_empty()).map(|maps| maps.glow).fold(1.0, f32::max);
     let mut emissive = plane(EMISSIVE_PLANE);
-    if glow > 1.0 {
+    if glow > 1.0 && !emissive.is_empty() {
         let inv_glow = 1.0 / glow;
-        emissive.iter_mut().enumerate().for_each(|(i, px)| {
-            let y = i / w_us;
-            let x = i - y * w_us;
-            let maps = source(x, y).and_then(|(_, slot)| slots.of(slot));
-            *px = dimmed(*px, maps.map_or(1.0, |maps| maps.glow * inv_glow));
+        let dst_p = SendPtr(emissive.as_mut_ptr());
+        parallel_for(h_us, 16, |y0, y1| {
+            let dst = dst_p;
+            for y in y0..y1 {
+                let row = y * w_us;
+                for x in 0..w_us {
+                    let maps = source(x, y).and_then(|(_, slot)| slots.of(slot));
+                    // SAFETY: each row is written by one worker.
+                    unsafe {
+                        let px = dst.0.add(row + x);
+                        *px = dimmed(*px, maps.map_or(1.0, |maps| maps.glow * inv_glow));
+                    }
+                }
+            }
         });
     }
     PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE), aorm: plane(AORM_PLANE), emissive, glow, normal: plane(NORMAL_PLANE) }

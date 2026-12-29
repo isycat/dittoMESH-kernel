@@ -654,12 +654,47 @@ impl Texels {
                     let fx0 = xs.start as f32 + 0.5 - p2[0];
                     let base_l0 = dl0_dx * fx0;
                     let base_l1 = dl1_dx * fx0;
+                    let max_t = xs.end - xs.start - 1;
+                    let clip_edge = |a: f32, d: f32, lo: &mut f32, hi: &mut f32| -> bool {
+                        const BOUND_EPS: f32 = 2e-4;
+                        if d.abs() <= 1e-12 {
+                            return a >= -BOUND_EPS;
+                        }
+                        let root = (-BOUND_EPS - a) / d;
+                        if d > 0.0 {
+                            *lo = (*lo).max(root);
+                        } else {
+                            *hi = (*hi).min(root);
+                        }
+                        *lo <= *hi
+                    };
                     for y in span(1, top) {
                         let fy = y as f32 + 0.5 - p2[1];
-                        let mut l0 = base_l0 + dl0_dy * fy;
-                        let mut l1 = base_l1 + dl1_dy * fy;
+                        let l0_row = base_l0 + dl0_dy * fy;
+                        let l1_row = base_l1 + dl1_dy * fy;
+                        let (t_lo, t_hi) = if max_t > 4 {
+                            let mut lo = 0.0f32;
+                            let mut hi = max_t as f32;
+                            if !clip_edge(l0_row, dl0_dx, &mut lo, &mut hi)
+                                || !clip_edge(l1_row, dl1_dx, &mut lo, &mut hi)
+                                || !clip_edge(1.0 - l0_row - l1_row, -dl0_dx - dl1_dx, &mut lo, &mut hi)
+                            {
+                                continue;
+                            }
+                            let a = (lo.floor() as i32).clamp(0, max_t as i32) as usize;
+                            let b = (hi.ceil() as i32).clamp(0, max_t as i32) as usize;
+                            if a > b {
+                                continue;
+                            }
+                            (a, b)
+                        } else {
+                            (0, max_t)
+                        };
+                        let tf = t_lo as f32;
+                        let mut l0 = l0_row + tf * dl0_dx;
+                        let mut l1 = l1_row + tf * dl1_dx;
                         let row = y * wu;
-                        for x in xs.clone() {
+                        for x in (xs.start + t_lo)..=(xs.start + t_hi) {
                             if l0 >= -1e-4 && l1 >= -1e-4 && 1.0 - l0 - l1 >= -1e-4 {
                                 // SAFETY: the texel is in this call's own tile, so no other thread writes it.
                                 unsafe {
@@ -932,10 +967,9 @@ impl<'a> HighPoly<'a> {
         high
     }
 
-    /// The transfer ray's origin, direction and length for a point on the low-poly surface.
-    fn ray(&self, low: &GeometryStore, tri: usize, w: V3) -> (V3, V3, f32) {
-        let c = corners(low, tri);
-        let low_p = mix3(c.map(|v| position(low, v)), w);
+    /// The transfer ray's origin, direction, length and optional smooth cage up vector for a point on the low-poly surface.
+    #[inline(always)]
+    fn ray_with_low(&self, c: [usize; 3], low_p: V3, w: V3) -> (V3, V3, f32, Option<V3>) {
         let inside = mix(c.map(|v| self.cage.inside[v]), w).max(1e-6);
         if let Some(outer) = &self.cage.outer {
             let cage_p = mix3(c.map(|v| outer[v]), w);
@@ -943,29 +977,39 @@ impl<'a> HighPoly<'a> {
             let dist = dot(delta, delta).sqrt();
             if dist > 1e-6 {
                 let inv = -1.0 / dist;
-                return (cage_p, delta.map(|x| x * inv), dist + inside);
+                return (cage_p, delta.map(|x| x * inv), dist + inside, None);
             }
         }
         let up = unit(mix3(c.map(|v| self.cage.up[v]), w));
         let outside = mix(c.map(|v| self.cage.outside[v]), w).max(1e-6);
-        (along(low_p, up, outside), up.map(|x| -x), outside + inside)
+        (along(low_p, up, outside), up.map(|x| -x), outside + inside, Some(up))
     }
 
-    /// The outermost high-poly surface that faces the ray. Back faces belong to another part's far side.
-    fn transfer(&self, low: &GeometryStore, tri: usize, w: V3) -> Option<RayHit> {
-        let (origin, dir, reach) = self.ray(low, tri, w);
+    /// The outermost high-poly surface that faces the ray, using a pre-interpolated low-poly point.
+    #[inline(always)]
+    fn transfer_with_low(&self, c: [usize; 3], low_p: V3, w: V3) -> (Option<RayHit>, Option<V3>) {
+        let (origin, dir, reach, cage_up) = self.ray_with_low(c, low_p, w);
         let mut start = 0.0f32;
         for _ in 0..MAX_BACK_FACES {
-            let hit = self.mesh.ray_bvh.raycast(&self.mesh.geom, along(origin, dir, start), dir, reach - start)?;
+            let Some(hit) = self.mesh.ray_bvh.raycast(&self.mesh.geom, along(origin, dir, start), dir, reach - start) else {
+                return (None, cage_up);
+            };
             if dot(hit.normal, dir) * self.facing < 0.0 {
-                return Some(hit);
+                return (Some(hit), cage_up);
             }
             start += hit.t + reach * 1e-4;
             if start >= reach {
                 break;
             }
         }
-        None
+        (None, cage_up)
+    }
+
+    /// The outermost high-poly surface that faces the ray. Back faces belong to another part's far side.
+    fn transfer(&self, low: &GeometryStore, tri: usize, w: V3) -> Option<RayHit> {
+        let c = corners(low, tri);
+        let low_p = mix3(c.map(|v| position(low, v)), w);
+        self.transfer_with_low(c, low_p, w).0
     }
 }
 
@@ -1101,6 +1145,15 @@ impl<'a> HighTargets<'a> {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct LowTexel {
+    tri: usize,
+    c: [usize; 3],
+    pos: V3,
+    w: V3,
+    cage_up: Option<V3>,
 }
 
 struct Bake<'a> {
@@ -1242,12 +1295,14 @@ impl<'a> Bake<'a> {
             .collect();
 
         let casts = !ray_outputs.is_empty();
+        let use_starts = self.spacing.is_some();
         let spacing = self.spacing.unwrap_or(1);
-        let mut rays = RayBuffers::new(if casts { w * h } else { 0 }, w, spacing);
+        let mut rays = RayBuffers::new(if casts { w * h } else { 0 }, w, spacing, use_starts);
         let buffers = rays.pointers();
         let grid = rays.grid;
         let half_s = spacing / 2;
         parallel_for(h, 4, |y0, y1| {
+            let mut id_cache = (0u32, id_to_color(0));
             for y in y0..y1 {
                 let row = y * w;
                 let is_ray_row = casts && y % spacing == half_s;
@@ -1272,11 +1327,19 @@ impl<'a> Bake<'a> {
                         }
                         continue;
                     };
+                    let low_c = corners(&self.low.geom, tri);
+                    let low_pos = mix3(low_c.map(|v| position(&self.low.geom, v)), weight);
                     let high = self.high.for_tri(tri);
-                    let hit = high.and_then(|high| high.transfer(&self.low.geom, tri, weight));
-                    let surface = self.surface_with(tri, weight, high, hit.as_ref());
+                    let (hit, cage_up) = match high {
+                        Some(high) => high.transfer_with_low(low_c, low_pos, weight),
+                        None => (None, None),
+                    };
+                    let low_texel = LowTexel { tri, c: low_c, pos: low_pos, w: weight, cage_up };
+                    let surface = self.surface_with(low_texel, high, hit.as_ref());
                     for &(kind, out, default) in &surface_outputs {
-                        let value = self.surface_map_with(kind, tri, weight, high, hit.as_ref(), &surface).unwrap_or(default);
+                        let value = self
+                            .surface_map_with(kind, low_texel, high, hit.as_ref(), &surface, &mut id_cache)
+                            .unwrap_or(default);
                         // SAFETY: the texel is inside this call's own rows.
                         unsafe { *(out as *mut [f32; 4]).add(i) = value };
                     }
@@ -1286,8 +1349,14 @@ impl<'a> Bake<'a> {
                         if let Some(cur_sx) = is_ray_texel {
                             let slot = row_slot_base + cur_sx;
                             let pattern = pattern_of(cur_sx, sy);
-                            // SAFETY: a slot belongs to one texel.
-                            unsafe { buffers.store_sums(slot, self.cast(&surface, pattern)) };
+                            let sums = self.cast(&surface, pattern);
+                            if use_starts {
+                                // SAFETY: a slot belongs to one texel.
+                                unsafe { buffers.store_start(slot, surface.pos, surface.nrm, sums) };
+                            } else {
+                                // SAFETY: a slot belongs to one texel.
+                                unsafe { buffers.store_sums(slot, sums) };
+                            }
                         }
                     }
                 }
@@ -1300,7 +1369,8 @@ impl<'a> Bake<'a> {
         maps
     }
 
-    fn surface_with(&self, tri: usize, w: V3, high: Option<&HighPoly<'a>>, hit: Option<&RayHit>) -> Surface<'a> {
+    #[inline(always)]
+    fn surface_with(&self, low: LowTexel, high: Option<&HighPoly<'a>>, hit: Option<&RayHit>) -> Surface<'a> {
         if let (Some(high), Some(hit)) = (high, hit) {
             let g = &high.mesh.geom;
             let tri = hit.tri_index as usize;
@@ -1315,70 +1385,82 @@ impl<'a> Bake<'a> {
             };
         }
         let g = &self.low.geom;
-        let c = corners(g, tri);
-        let p = c.map(|v| position(g, v));
-        let nrm = unit(mix3(c.map(|v| normal(g, v)), w));
-        let face = self.low_face_normals[tri];
+        let nrm = unit(mix3(low.c.map(|v| normal(g, v)), low.w));
+        let face = self.low_face_normals[low.tri];
         let face = if dot(face, nrm) < 0.0 { face.map(|x| -x) } else { face };
-        Surface { mesh: self.low, tri, pos: mix3(p, w), nrm, face }
+        Surface { mesh: self.low, tri: low.tri, pos: low.pos, nrm, face }
     }
 
     /// The value of a map that needs no rays of its own, or `None` for the others.
+    #[inline(always)]
     fn surface_map_with(
         &self,
         kind: MeshMapKind,
-        tri: usize,
-        w: V3,
+        low: LowTexel,
         high: Option<&HighPoly<'a>>,
         hit: Option<&RayHit>,
         surface: &Surface,
+        id_cache: &mut (u32, [f32; 4]),
     ) -> Option<[f32; 4]> {
         let g = &self.low.geom;
         match kind {
             MeshMapKind::TangentNormal => {
                 hit?;
                 // Neither is normalized after interpolation: `encode_tangent_normal` undoes a decode that does not either.
-                let base = tri * 3;
-                let n = mix3([self.shaded[base], self.shaded[base + 1], self.shaded[base + 2]], w);
+                let base = low.tri * 3;
+                let n = mix3([self.shaded[base], self.shaded[base + 1], self.shaded[base + 2]], low.w);
                 let t0 = self.tangents[base];
                 let t1 = self.tangents[base + 1];
                 let t2 = self.tangents[base + 2];
-                let tangent = mix3([[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]], w);
+                let tangent = mix3([[t0[0], t0[1], t0[2]], [t1[0], t1[1], t1[2]], [t2[0], t2[1], t2[2]]], low.w);
                 let [x, y, z] = encode_tangent_normal(surface.nrm, n, tangent, t0[3])?;
                 Some(encode_normal(unit([x, y * self.green, z.max(0.0)])))
             }
             MeshMapKind::Height => {
                 // In mesh units for now: `scale_height` brings it into 0 to 1.
-                let c = corners(g, tri);
-                let p = mix3(c.map(|v| position(g, v)), w);
-                let up = unit(mix3(c.map(|v| high.map_or(normal(g, v), |high| high.cage.up[v])), w));
-                Some([hit.map_or(0.0, |hit| dot(sub(hit.position, p), up)); 4])
+                let Some(hit) = hit else {
+                    return Some([0.0; 4]);
+                };
+                let up = low
+                    .cage_up
+                    .unwrap_or_else(|| unit(mix3(low.c.map(|v| high.map_or(normal(g, v), |high| high.cage.up[v])), low.w)));
+                Some([dot(sub(hit.position, low.pos), up); 4])
             }
             MeshMapKind::WorldNormal => Some(encode_normal(surface.nrm)),
             MeshMapKind::Curvature => Some(gray(match (high, hit) {
                 (Some(high), Some(hit)) => {
-                    let c = corners(&high.mesh.geom, surface.tri).map(|v| high.curvature[v]);
-                    let k = mix(c, [1.0 - hit.u - hit.v, hit.u, hit.v]);
+                    let hc = corners(&high.mesh.geom, surface.tri).map(|v| high.curvature[v]);
+                    let k = mix(hc, [1.0 - hit.u - hit.v, hit.u, hit.v]);
                     (0.5 + (k - 0.5) * high.facing).clamp(0.0, 1.0)
                 }
-                _ => mix(corners(g, tri).map(|v| self.curvature[v]), w).clamp(0.0, 1.0),
+                _ => mix(low.c.map(|v| self.curvature[v]), low.w).clamp(0.0, 1.0),
             })),
             MeshMapKind::Position => {
                 // The low-poly surface, because projection painting looks its texels up by this map.
-                let p = mix3(corners(g, tri).map(|v| position(g, v)), w);
-                let x = ((p[0] - self.aabb_min[0]) * self.aabb_inv_extent[0]).clamp(0.0, 1.0);
-                let y = ((p[1] - self.aabb_min[1]) * self.aabb_inv_extent[1]).clamp(0.0, 1.0);
-                let z = ((p[2] - self.aabb_min[2]) * self.aabb_inv_extent[2]).clamp(0.0, 1.0);
+                let x = ((low.pos[0] - self.aabb_min[0]) * self.aabb_inv_extent[0]).clamp(0.0, 1.0);
+                let y = ((low.pos[1] - self.aabb_min[1]) * self.aabb_inv_extent[1]).clamp(0.0, 1.0);
+                let z = ((low.pos[2] - self.aabb_min[2]) * self.aabb_inv_extent[2]).clamp(0.0, 1.0);
                 Some([x, y, z, 1.0])
             }
             MeshMapKind::IdMap => {
                 let high_group = high
                     .filter(|_| hit.is_some())
                     .and_then(|h| face_group_from_slice(h.face_groups, &h.mesh.geom, surface.tri));
-                let group = high_group.or_else(|| face_group_from_slice(self.low_face_groups, g, tri));
-                Some(id_to_color(group.unwrap_or(0)))
+                let group = high_group.or_else(|| face_group_from_slice(self.low_face_groups, g, low.tri)).unwrap_or(0);
+                if group != id_cache.0 {
+                    id_cache.0 = group;
+                    id_cache.1 = id_to_color(group);
+                }
+                Some(id_cache.1)
             }
-            MeshMapKind::FaceGroups => Some(id_to_color(face_group_from_slice(self.low_face_groups, g, tri).unwrap_or(0))),
+            MeshMapKind::FaceGroups => {
+                let group = face_group_from_slice(self.low_face_groups, g, low.tri).unwrap_or(0);
+                if group != id_cache.0 {
+                    id_cache.0 = group;
+                    id_cache.1 = id_to_color(group);
+                }
+                Some(id_cache.1)
+            }
             MeshMapKind::AmbientOcclusion | MeshMapKind::Thickness | MeshMapKind::BentNormal => None,
         }
     }
@@ -1388,6 +1470,9 @@ impl<'a> Bake<'a> {
         let up = if s.nrm[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
         let tu = unit(cross(up, s.nrm));
         let tv = cross(s.nrm, tu);
+        let f_tu = dot(tu, s.face);
+        let f_tv = dot(tv, s.face);
+        let f_nrm = dot(s.nrm, s.face);
         let turn = |d: V3, z: f32| {
             let dz = d[2] * z;
             [
@@ -1401,21 +1486,24 @@ impl<'a> Bake<'a> {
         if let Some(dirs) = self.ao_dirs.get(pattern) {
             let origin = along(s.pos, s.face, self.lift);
             let reach = self.occlusion_reach;
+            let wants_bent = (self.mask & BAKE_MAP_BENT_NORMAL) != 0;
             let (mut open, mut cast, mut bent) = (0u32, 0u32, [0.0f32; 3]);
             for &d in dirs {
-                let dir = turn(d, 1.0);
                 // Below the triangle itself: the smooth normal leans over its edge, but nothing there is occluded.
-                if dot(dir, s.face) <= 0.0 {
+                if f_tu * d[0] + f_tv * d[1] + f_nrm * d[2] <= 0.0 {
                     continue;
                 }
+                let dir = turn(d, 1.0);
                 cast += 1;
                 let occluded = bvh.any_hit(origin, dir, reach)
                     || (self.has_other_ao_occluders && self.ao_hit_other_parts(s.mesh, origin, dir, reach));
                 if !occluded {
                     open += 1;
-                    bent[0] += dir[0];
-                    bent[1] += dir[1];
-                    bent[2] += dir[2];
+                    if wants_bent {
+                        bent[0] += dir[0];
+                        bent[1] += dir[1];
+                        bent[2] += dir[2];
+                    }
                 }
             }
             if cast == 0 {
@@ -1426,9 +1514,11 @@ impl<'a> Bake<'a> {
             } else {
                 let inv_cast = 1.0 / cast as f32;
                 sums[0] = open as f32 * inv_cast;
-                sums[1] = bent[0] * inv_cast;
-                sums[2] = bent[1] * inv_cast;
-                sums[3] = bent[2] * inv_cast;
+                if wants_bent {
+                    sums[1] = bent[0] * inv_cast;
+                    sums[2] = bent[1] * inv_cast;
+                    sums[3] = bent[2] * inv_cast;
+                }
             }
         }
 
@@ -1437,10 +1527,10 @@ impl<'a> Bake<'a> {
             let inv_diag = self.inv_diag;
             let (mut depth, mut cast) = (0.0f32, 0u32);
             for &d in dirs {
-                let dir = turn(d, -1.0);
-                if dot(dir, s.face) >= 0.0 {
+                if f_tu * d[0] + f_tv * d[1] - f_nrm * d[2] >= 0.0 {
                     continue;
                 }
+                let dir = turn(d, -1.0);
                 cast += 1;
                 depth += bvh.raycast(geom, origin, dir, self.diag).map_or(1.0, |hit| (hit.t * inv_diag).clamp(0.0, 1.0));
             }
@@ -1467,21 +1557,36 @@ impl<'a> Bake<'a> {
         let (w, h) = (self.texels.width, self.texels.height);
         let has_spacing = self.spacing.is_some();
         let spacing = rays.grid.spacing;
+        let x_taps_table: Vec<([(usize, f32); 8], usize)> = if has_spacing {
+            let mut tbl = Vec::with_capacity(w);
+            let mut qx = 0usize;
+            let mut rx = 0usize;
+            for x in 0..w {
+                tbl.push(x_gather_taps(x, w, qx, rays.grid));
+                rx += 1;
+                if rx == spacing {
+                    rx = 0;
+                    qx += 1;
+                }
+            }
+            tbl
+        } else {
+            Vec::new()
+        };
         parallel_for(h, 8, |y0, y1| {
             for y in y0..y1 {
                 let row = y * w;
                 let (y_taps, y_count) = if has_spacing {
-                    y_gather_taps(y, h, w, rays.grid)
+                    y_gather_taps(y, h, rays.grid)
                 } else {
-                    ([(0, 0, 0.0); 8], 0)
+                    ([(0, 0.0); 8], 0)
                 };
-                let mut qx = 0usize;
-                let mut rx = 0usize;
                 for x in 0..w {
                     let i = row + x;
                     if self.texels.tri[i] != NONE {
                         let sums = if has_spacing {
-                            self.gathered_with_ytaps(rays, i, x, y, qx, &y_taps[..y_count])
+                            let (ref x_taps, x_count) = x_taps_table[x];
+                            self.gathered_with_taps(rays, i, x, y, &x_taps[..x_count], &y_taps[..y_count])
                         } else {
                             rays.sums[i]
                         };
@@ -1493,26 +1598,21 @@ impl<'a> Bake<'a> {
                             }
                         }
                     }
-                    rx += 1;
-                    if rx == spacing {
-                        rx = 0;
-                        qx += 1;
-                    }
                 }
             }
         });
     }
 
     /// Averages the ray starts around `i` that lie on the same smooth piece of surface using precomputed
-    /// horizontal and vertical gather taps. Returns their sum and weight.
+    /// horizontal and vertical gather taps over the compact L2-resident `RayStart` grid.
     fn gather_block_taps(
         &self,
         rays: &RayBuffers,
         i: usize,
         pos: V3,
         nrm: V3,
-        x_taps: &[(usize, usize, f32)],
-        y_taps: &[(usize, usize, f32)],
+        x_taps: &[(usize, f32)],
+        y_taps: &[(usize, f32)],
     ) -> (RaySums, f32) {
         if x_taps.is_empty() || y_taps.is_empty() {
             return ([0.0; 5], 0.0);
@@ -1520,29 +1620,26 @@ impl<'a> Bake<'a> {
         let step = rays.grid.spacing as f32;
         let texel = self.texels.size[self.texels.tri[i] as usize].max(self.min_texel_size) * step;
         let max_d2 = (6.0 * texel) * (6.0 * texel);
-        let tris = self.texels.tri.as_slice();
-        let ray_pos = rays.pos.as_slice();
-        let ray_nrm = rays.nrm.as_slice();
-        let ray_sums = rays.sums.as_slice();
+        let starts = rays.starts.as_slice();
 
         let (mut sums, mut total) = ([0.0f32; 5], 0.0f32);
-        for &(row_i, row_slot, weight_y) in y_taps {
-            for &(tx, tsx, wx) in x_taps {
-                let j = row_i + tx;
-                if tris[j] != NONE {
-                    let offset = sub(ray_pos[j], pos);
+        for &(row_slot, weight_y) in y_taps {
+            let row_starts = &starts[row_slot..];
+            for &(tsx, wx) in x_taps {
+                let st = row_starts[tsx];
+                if st.valid {
+                    let offset = sub(st.pos, pos);
                     if dot(offset, offset) <= max_d2
                         && dot(offset, nrm).abs() <= texel
-                        && dot(ray_nrm[j], nrm) >= 0.9
+                        && dot(st.nrm, nrm) >= 0.9
                     {
                         let weight = weight_y * wx;
                         total += weight;
-                        let vals = ray_sums[row_slot + tsx];
-                        sums[0] += vals[0] * weight;
-                        sums[1] += vals[1] * weight;
-                        sums[2] += vals[2] * weight;
-                        sums[3] += vals[3] * weight;
-                        sums[4] += vals[4] * weight;
+                        sums[0] += st.sums[0] * weight;
+                        sums[1] += st.sums[1] * weight;
+                        sums[2] += st.sums[2] * weight;
+                        sums[3] += st.sums[3] * weight;
+                        sums[4] += st.sums[4] * weight;
                     }
                 }
             }
@@ -1551,17 +1648,16 @@ impl<'a> Bake<'a> {
     }
 
     /// What the rays around texel `i` found, with rays of its own where those are too few.
-    fn gathered_with_ytaps(
+    fn gathered_with_taps(
         &self,
         rays: &RayBuffers,
         i: usize,
         x: usize,
         y: usize,
-        qx: usize,
-        y_taps: &[(usize, usize, f32)],
+        x_taps: &[(usize, f32)],
+        y_taps: &[(usize, f32)],
     ) -> RaySums {
-        let (x_taps, x_count) = x_gather_taps(x, self.texels.width, qx, rays.grid);
-        let (mut sums, mut total) = self.gather_block_taps(rays, i, rays.pos[i], rays.nrm[i], &x_taps[..x_count], y_taps);
+        let (mut sums, mut total) = self.gather_block_taps(rays, i, rays.pos[i], rays.nrm[i], x_taps, y_taps);
         if total < ENOUGH_NEIGHBOURS && rays.grid.spacing > 1 {
             let own = self.cast_at_xy(i, x, y);
             total += 1.0;
@@ -1580,9 +1676,15 @@ impl<'a> Bake<'a> {
     /// Rays from a texel that is not a ray start.
     fn cast_at_xy(&self, i: usize, x: usize, y: usize) -> RaySums {
         let Some((tri, weight)) = self.texels.at(i) else { return [1.0, 0.0, 0.0, 0.0, 1.0] };
+        let c = corners(&self.low.geom, tri);
+        let pos = mix3(c.map(|v| position(&self.low.geom, v)), weight);
         let high = self.high.for_tri(tri);
-        let hit = high.and_then(|high| high.transfer(&self.low.geom, tri, weight));
-        self.cast(&self.surface_with(tri, weight, high, hit.as_ref()), pattern_of(x, y))
+        let (hit, cage_up) = match high {
+            Some(high) => high.transfer_with_low(c, pos, weight),
+            None => (None, None),
+        };
+        let low = LowTexel { tri, c, pos, w: weight, cage_up };
+        self.cast(&self.surface_with(low, high, hit.as_ref()), pattern_of(x, y))
     }
 }
 
@@ -1593,19 +1695,19 @@ struct RayGrid {
     columns: usize,
 }
 
-fn y_gather_taps(y: usize, h: usize, w: usize, grid: RayGrid) -> ([(usize, usize, f32); 8], usize) {
+fn y_gather_taps(y: usize, h: usize, grid: RayGrid) -> ([(usize, f32); 8], usize) {
     let RayGrid { spacing, columns } = grid;
     let inv_step = 1.0 / spacing as f32;
     let half_s = spacing / 2;
     let mut sy = (y / spacing).saturating_sub(3);
     let mut ny = sy * spacing + half_s;
     let last_y = (y + spacing * 5 / 2).min(h - 1);
-    let mut taps = [(0usize, 0usize, 0.0f32); 8];
+    let mut taps = [(0usize, 0.0f32); 8];
     let mut count = 0usize;
     while ny <= last_y && count < taps.len() {
         let wy = (2.5 - y.abs_diff(ny) as f32 * inv_step).min(1.0);
         if wy > 0.0 {
-            taps[count] = (ny * w, sy * columns, wy);
+            taps[count] = (sy * columns, wy);
             count += 1;
         }
         ny += spacing;
@@ -1615,19 +1717,19 @@ fn y_gather_taps(y: usize, h: usize, w: usize, grid: RayGrid) -> ([(usize, usize
 }
 
 #[inline]
-fn x_gather_taps(x: usize, w: usize, qx: usize, grid: RayGrid) -> ([(usize, usize, f32); 8], usize) {
+fn x_gather_taps(x: usize, w: usize, qx: usize, grid: RayGrid) -> ([(usize, f32); 8], usize) {
     let spacing = grid.spacing;
     let inv_step = 1.0 / spacing as f32;
     let half_s = spacing / 2;
     let mut sx = qx.saturating_sub(3);
     let mut nx = sx * spacing + half_s;
     let last_x = (x + spacing * 5 / 2).min(w - 1);
-    let mut taps = [(0usize, 0usize, 0.0f32); 8];
+    let mut taps = [(0usize, 0.0f32); 8];
     let mut count = 0usize;
     while nx <= last_x && count < taps.len() {
         let wx = (2.5 - x.abs_diff(nx) as f32 * inv_step).min(1.0);
         if wx > 0.0 {
-            taps[count] = (nx, sx, wx);
+            taps[count] = (sx, wx);
             count += 1;
         }
         nx += spacing;
@@ -1636,9 +1738,22 @@ fn x_gather_taps(x: usize, w: usize, qx: usize, grid: RayGrid) -> ([(usize, usiz
     (taps, count)
 }
 
+#[derive(Clone, Copy)]
+struct RayStart {
+    pos: V3,
+    nrm: V3,
+    sums: RaySums,
+    valid: bool,
+}
+
+impl RayStart {
+    const EMPTY: Self = Self { pos: [0.0; 3], nrm: [0.0; 3], sums: [0.0; 5], valid: false };
+}
+
 struct RayBuffers {
     grid: RayGrid,
     sums: Vec<RaySums>,
+    starts: Vec<RayStart>,
     pos: Vec<V3>,
     nrm: Vec<V3>,
 }
@@ -1646,14 +1761,15 @@ struct RayBuffers {
 #[derive(Clone, Copy)]
 struct RayPointers {
     sums: usize,
+    starts: usize,
     pos: usize,
     nrm: usize,
 }
 
 impl RayBuffers {
-    fn new(texels: usize, width: usize, spacing: usize) -> Self {
+    fn new(texels: usize, width: usize, spacing: usize, use_starts: bool) -> Self {
         let grid = RayGrid { spacing, columns: width.div_ceil(spacing) };
-        let starts = grid.columns * (texels / width).div_ceil(spacing);
+        let start_count = if texels > 0 { grid.columns * (texels / width).div_ceil(spacing) } else { 0 };
         // `pos[i]` and `nrm[i]` are written for every covered texel (`tri[i] != NONE`) before any read.
         let mut pos: Vec<V3> = Vec::with_capacity(texels);
         let mut nrm: Vec<V3> = Vec::with_capacity(texels);
@@ -1661,12 +1777,18 @@ impl RayBuffers {
             pos.set_len(texels);
             nrm.set_len(texels);
         }
-        Self { grid, sums: vec![[0.0; 5]; starts], pos, nrm }
+        let (sums, starts) = if use_starts {
+            (Vec::new(), vec![RayStart::EMPTY; start_count])
+        } else {
+            (vec![[0.0; 5]; start_count], Vec::new())
+        };
+        Self { grid, sums, starts, pos, nrm }
     }
 
     fn pointers(&mut self) -> RayPointers {
         RayPointers {
             sums: self.sums.as_mut_ptr() as usize,
+            starts: self.starts.as_mut_ptr() as usize,
             pos: self.pos.as_mut_ptr() as usize,
             nrm: self.nrm.as_mut_ptr() as usize,
         }
@@ -1678,6 +1800,12 @@ impl RayPointers {
     /// The index must be inside the buffer, and no other thread may use it.
     unsafe fn store_sums(self, slot: usize, sums: RaySums) {
         unsafe { *(self.sums as *mut RaySums).add(slot) = sums };
+    }
+
+    /// # Safety
+    /// The index must be inside the buffer, and no other thread may use it.
+    unsafe fn store_start(self, slot: usize, pos: V3, nrm: V3, sums: RaySums) {
+        unsafe { *(self.starts as *mut RayStart).add(slot) = RayStart { pos, nrm, sums, valid: true } };
     }
 
     /// # Safety

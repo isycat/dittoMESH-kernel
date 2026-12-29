@@ -70,9 +70,54 @@ fn value_of(nodes: &[Json], index: usize, decode: Decode, depth: usize) -> Optio
     let both = |act: fn(f32, f32) -> f32| {
         let (a, b) = (read("in1")?, read("in2")?);
         let (mut out, other) = if a.data.len() >= b.data.len() { (a, b) } else { (b, a) };
-        for (i, px) in out.data.iter_mut().enumerate() {
-            let by = other.data.get(i).unwrap_or(&other.data[0]);
-            (0..3).for_each(|k| px[k] = act(px[k], by[k]));
+        let n = out.data.len();
+        let other_len = other.data.len();
+        if n >= 16_384 && other_len > 0 {
+            let dst = out.data.as_mut_ptr() as usize;
+            if other_len == 1 {
+                let by = other.data[0];
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    for i in beg..end {
+                        let px = &mut *dp.add(i);
+                        px[0] = act(px[0], by[0]);
+                        px[1] = act(px[1], by[1]);
+                        px[2] = act(px[2], by[2]);
+                    }
+                });
+            } else if other_len >= n {
+                let src = other.data.as_ptr() as usize;
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    let sp = src as *const [f32; 4];
+                    for i in beg..end {
+                        let px = &mut *dp.add(i);
+                        let by = *sp.add(i);
+                        px[0] = act(px[0], by[0]);
+                        px[1] = act(px[1], by[1]);
+                        px[2] = act(px[2], by[2]);
+                    }
+                });
+            } else {
+                let src = other.data.as_ptr() as usize;
+                let fallback = other.data[0];
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    let sp = src as *const [f32; 4];
+                    for i in beg..end {
+                        let px = &mut *dp.add(i);
+                        let by = if i < other_len { *sp.add(i) } else { fallback };
+                        px[0] = act(px[0], by[0]);
+                        px[1] = act(px[1], by[1]);
+                        px[2] = act(px[2], by[2]);
+                    }
+                });
+            }
+        } else {
+            for (i, px) in out.data.iter_mut().enumerate() {
+                let by = other.data.get(i).unwrap_or(&other.data[0]);
+                (0..3).for_each(|k| px[k] = act(px[k], by[k]));
+            }
         }
         Some(out)
     };
@@ -87,7 +132,19 @@ fn value_of(nodes: &[Json], index: usize, decode: Decode, depth: usize) -> Optio
         "extract" => {
             let place = input("index").and_then(first_number).unwrap_or(0.0).clamp(0.0, 3.0) as usize;
             let mut tex = read("in")?;
-            tex.data.iter_mut().for_each(|px| *px = [px[place], px[place], px[place], 1.0]);
+            let n = tex.data.len();
+            if n >= 16_384 {
+                let dst = tex.data.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    for i in beg..end {
+                        let v = (*dp.add(i))[place];
+                        *dp.add(i) = [v, v, v, 1.0];
+                    }
+                });
+            } else {
+                tex.data.iter_mut().for_each(|px| *px = [px[place], px[place], px[place], 1.0]);
+            }
             Some(tex)
         }
         _ => None,

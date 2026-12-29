@@ -42,37 +42,76 @@ pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], im
     parallel_for(tiles.len(), 2, |from, to| {
         for (&[x0, y0, x1, y1], changed) in tiles[from..to].iter().zip(&changed[from..to]) {
             let count = (x1 - x0) as usize;
-            let mut touched = 0;
-            for y in y0..y1 {
-                let src = y as usize * w as usize + x0 as usize;
-                let src = src..src + count;
-                let dst = (h - 1 - y) as usize * w as usize + x0 as usize;
-                // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
-                let row = |image: usize| unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
-                if let Some(image) = base {
-                    let colors = &composite.base_color.data[src.clone()];
-                    touched |= write_or_fill(row(image), touched & PACK_CH_BASE != 0, PACK_CH_BASE, |out| {
-                        pack_color(srgb, colors, alpha, out);
-                    });
+            let stride = w as usize;
+            let x0 = x0 as usize;
+            let mut touched = 0u32;
+            if let Some(image) = base {
+                let mut dirty = false;
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    let colors = &composite.base_color.data[src..src + count];
+                    if dirty {
+                        pack_color(srgb, colors, alpha, row);
+                    } else if write_if_changed(row, |out| pack_color(srgb, colors, alpha, out)) {
+                        dirty = true;
+                        touched |= PACK_CH_BASE;
+                    }
                 }
-                if let Some(image) = aorm {
-                    let planes = [&composite.height, &composite.ao, &composite.roughness, &composite.metallic];
-                    let planes = planes.map(|plane| &plane.data[src.clone()]);
-                    touched |= write_or_fill(row(image), touched & PACK_CH_AORM != 0, PACK_CH_AORM, |out| {
-                        pack_planes(planes, out);
-                    });
+            }
+            if let Some(image) = aorm {
+                let mut dirty = false;
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    let planes = [
+                        &composite.height.data[src..src + count],
+                        &composite.ao.data[src..src + count],
+                        &composite.roughness.data[src..src + count],
+                        &composite.metallic.data[src..src + count],
+                    ];
+                    if dirty {
+                        pack_planes(planes, row);
+                    } else if write_if_changed(row, |out| pack_planes(planes, out)) {
+                        dirty = true;
+                        touched |= PACK_CH_AORM;
+                    }
                 }
-                if let Some(image) = normal {
-                    let normals = &composite.normal.data[src.clone()];
-                    touched |= write_or_fill(row(image), touched & PACK_CH_NORMAL != 0, PACK_CH_NORMAL, |out| {
-                        pack_normal(normals, out);
-                    });
+            }
+            if let Some(image) = normal {
+                let mut dirty = false;
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    let normals = &composite.normal.data[src..src + count];
+                    if dirty {
+                        pack_normal(normals, row);
+                    } else if write_if_changed(row, |out| pack_normal(normals, out)) {
+                        dirty = true;
+                        touched |= PACK_CH_NORMAL;
+                    }
                 }
-                if let Some(image) = emissive {
-                    let colors = &composite.emissive.data[src];
-                    touched |= write_or_fill(row(image), touched & PACK_CH_EMISSIVE != 0, PACK_CH_EMISSIVE, |out| {
-                        pack_glow(srgb, colors, out);
-                    });
+            }
+            if let Some(image) = emissive {
+                let mut dirty = false;
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    let colors = &composite.emissive.data[src..src + count];
+                    if dirty {
+                        pack_glow(srgb, colors, row);
+                    } else if write_if_changed(row, |out| pack_glow(srgb, colors, out)) {
+                        dirty = true;
+                        touched |= PACK_CH_EMISSIVE;
+                    }
                 }
             }
             changed.store(touched, Ordering::Relaxed);
@@ -81,22 +120,17 @@ pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], im
     tiles.into_iter().zip(changed).map(|(tile, changed)| (tile, changed.into_inner())).collect()
 }
 
-/// Writes directly into `row` once the tile is already marked dirty for `bit`; otherwise compares via a stack buffer.
+/// Packs into a stack buffer and writes into `row` only if any pixel changed.
 #[inline(always)]
-fn write_or_fill(row: &mut [u32], already_dirty: bool, bit: u32, fill: impl FnOnce(&mut [u32])) -> u32 {
-    if already_dirty {
-        fill(row);
-        return bit;
-    }
+fn write_if_changed(row: &mut [u32], fill: impl FnOnce(&mut [u32])) -> bool {
     let mut fresh = [0u32; SPAN];
     let fresh = &mut fresh[..row.len()];
     fill(fresh);
-    let differs = row.iter().zip(&*fresh).fold(0, |bits, (old, new)| bits | (old ^ new)) != 0;
-    if differs {
+    if row != &*fresh {
         row.copy_from_slice(fresh);
-        bit
+        true
     } else {
-        0
+        false
     }
 }
 
@@ -116,9 +150,18 @@ fn byte(v: f32) -> u32 {
 /// Texels may have a fourth number, the opacity. `alpha` is laid over it.
 #[inline(always)]
 fn pack_color<const N: usize>(srgb: &[u8; SRGB_STEPS + 1], colors: &[[f32; N]], alpha: u32, out: &mut [u32]) {
-    for (out, color) in out.iter_mut().zip(colors) {
-        let opacity = if N > 3 { byte(color[N - 1]) << 24 } else { 0 };
-        *out = alpha | opacity | tones(srgb, [color[0], color[1], color[2]]);
+    let len = out.len().min(colors.len());
+    let (out, colors) = (&mut out[..len], &colors[..len]);
+    if N <= 3 || alpha == 0xFF00_0000 {
+        for i in 0..len {
+            let color = colors[i];
+            out[i] = alpha | tones(srgb, [color[0], color[1], color[2]]);
+        }
+    } else {
+        for i in 0..len {
+            let color = colors[i];
+            out[i] = alpha | (byte(color[N - 1]) << 24) | tones(srgb, [color[0], color[1], color[2]]);
+        }
     }
 }
 
@@ -154,15 +197,20 @@ fn pack_glow(srgb: &[u8; SRGB_STEPS + 1], colors: &[[f32; 3]], out: &mut [u32]) 
 
 #[inline(always)]
 fn pack_planes([a, r, g, b]: [&[[f32; 1]]; 4], out: &mut [u32]) {
-    for ((((out, a), r), g), b) in out.iter_mut().zip(a).zip(r).zip(g).zip(b) {
-        *out = (byte(a[0]) << 24) | (byte(r[0]) << 16) | (byte(g[0]) << 8) | byte(b[0]);
+    let len = out.len().min(a.len()).min(r.len()).min(g.len()).min(b.len());
+    let (out, a, r, g, b) = (&mut out[..len], &a[..len], &r[..len], &g[..len], &b[..len]);
+    for i in 0..len {
+        out[i] = (byte(a[i][0]) << 24) | (byte(r[i][0]) << 16) | (byte(g[i][0]) << 8) | byte(b[i][0]);
     }
 }
 
 #[inline(always)]
 fn pack_normal(normals: &[[f32; 3]], out: &mut [u32]) {
-    for (out, n) in out.iter_mut().zip(normals) {
-        *out = 0xFF00_0000 | (byte(n[0]) << 16) | (byte(1.0 - n[1]) << 8) | byte(n[2]);
+    let len = out.len().min(normals.len());
+    let (out, normals) = (&mut out[..len], &normals[..len]);
+    for i in 0..len {
+        let n = normals[i];
+        out[i] = 0xFF00_0000 | (byte(n[0]) << 16) | (byte(1.0 - n[1]) << 8) | byte(n[2]);
     }
 }
 

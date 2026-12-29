@@ -9254,6 +9254,31 @@ pub unsafe extern "C" fn dm_skeleton_apply_pose(skel: *mut DmSkeleton) -> i32 {
 })
 }
 
+/// Moves, turns and scales all bones of a skeleton at rest with a column-major matrix. They keep their pose. A mesh that is
+/// moved with them keeps its own with `dm_skin_transform`. 0, with nothing changed, if the matrix flattens space.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skeleton_transform(skel: *mut DmSkeleton, mat4: *const f32) -> i32 {
+    catch_ffi_panic("dm_skeleton_transform", FfiFallback::ffi_fallback(), || {
+    if skel.is_null() || mat4.is_null() { return 0; }
+    let mut matrix = [0.0f32; 16];
+    matrix.copy_from_slice(unsafe { slice::from_raw_parts(mat4, 16) });
+    i32::from(unsafe { &mut *skel }.inner.transform(&matrix))
+})
+}
+
+/// Tells a mesh that its bones were moved with it, by the matrix that its vertices were just moved with. Undo takes this back
+/// as part of the edit that is open, so call it between `dm_mesh_begin_edit` and `dm_mesh_end_edit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_skin_transform(scene: *mut DmScene, mesh_id: u64, mat4: *const f32) -> i32 {
+    catch_ffi_panic("dm_skin_transform", FfiFallback::ffi_fallback(), || {
+    if scene.is_null() || mat4.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut matrix = [0.0f32; 16];
+    matrix.copy_from_slice(unsafe { slice::from_raw_parts(mat4, 16) });
+    i32::from(mesh.skin.transform(&matrix))
+})
+}
+
 /// Takes a bone out of use. Its number stays, as the numbers of bones are places in a list, but it has no name, binding
 /// gives it no weights and its children go to its parent. What it already moves follows that parent.
 #[unsafe(no_mangle)]

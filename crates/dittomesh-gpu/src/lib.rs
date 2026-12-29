@@ -594,7 +594,7 @@ impl GpuViewport {
             }
             let (mut pw, mut ph) = (width, height);
             let base_slice = &pixels_argb[..(width as usize) * (height as usize)];
-            entry.has_non_black_rgb = base_slice.iter().any(|&p| (p & 0x00FF_FFFF) != 0);
+            entry.has_non_black_rgb = has_non_black_rgb_slice(base_slice);
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
                 let dst_idx = (level - 1) as usize;
@@ -714,7 +714,7 @@ impl GpuViewport {
                 let first_px = (y0 as usize) * fw;
                 let last_px = (y1 as usize) * fw;
                 let span = &full_pixels_argb[first_px..last_px];
-                if !entry.has_non_black_rgb && span.iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                if !entry.has_non_black_rgb && has_non_black_rgb_slice(span) {
                     entry.has_non_black_rgb = true;
                 }
                 let raw = bytemuck::cast_slice::<u32, u8>(span);
@@ -744,7 +744,7 @@ impl GpuViewport {
                     upload_scratch[dst_off..dst_off + rw_u]
                         .copy_from_slice(&full_pixels_argb[src_off..src_off + rw_u]);
                 }
-                if !entry.has_non_black_rgb && upload_scratch[..total_px].iter().any(|&p| (p & 0x00FF_FFFF) != 0) {
+                if !entry.has_non_black_rgb && has_non_black_rgb_slice(&upload_scratch[..total_px]) {
                     entry.has_non_black_rgb = true;
                 }
                 self.queue.write_texture(
@@ -1828,12 +1828,58 @@ fn mip_level_count_for(width: u32, height: u32) -> u32 {
 }
 
 #[inline(always)]
+fn has_non_black_rgb_chunk(pixels: &[u32]) -> bool {
+    let mut chunks = pixels.chunks_exact(8);
+    for c in &mut chunks {
+        let or_all = c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7];
+        if (or_all & 0x00FF_FFFF) != 0 {
+            return true;
+        }
+    }
+    chunks.remainder().iter().any(|&p| (p & 0x00FF_FFFF) != 0)
+}
+
+fn has_non_black_rgb_slice(pixels: &[u32]) -> bool {
+    if pixels.len() < PARALLEL_MIP_TEXELS {
+        return has_non_black_rgb_chunk(pixels);
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let found = AtomicBool::new(false);
+    dittomesh_core::pool::parallel_for(pixels.len(), 16_384, |beg, end| {
+        if found.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut pos = beg;
+        while pos < end {
+            let step_end = (pos + 4096).min(end);
+            if has_non_black_rgb_chunk(&pixels[pos..step_end]) {
+                found.store(true, Ordering::Relaxed);
+                return;
+            }
+            if found.load(Ordering::Relaxed) {
+                return;
+            }
+            pos = step_end;
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
 fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
-    let a = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
-    let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF) + 2) >> 2;
-    let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF) + 2) >> 2;
-    let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF) + 2) >> 2;
-    (a << 24) | (r << 16) | (g << 8) | b
+    let rb = ((p0 & 0x00FF_00FF)
+        + (p1 & 0x00FF_00FF)
+        + (p2 & 0x00FF_00FF)
+        + (p3 & 0x00FF_00FF)
+        + 0x0002_0002)
+        >> 2;
+    let ag = (((p0 >> 8) & 0x00FF_00FF)
+        + ((p1 >> 8) & 0x00FF_00FF)
+        + ((p2 >> 8) & 0x00FF_00FF)
+        + ((p3 >> 8) & 0x00FF_00FF)
+        + 0x0002_0002)
+        >> 2;
+    (rb & 0x00FF_00FF) | ((ag & 0x00FF_00FF) << 8)
 }
 
 const LIGHT_STEPS: usize = 4096;
@@ -2087,6 +2133,55 @@ where
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn swar_avg4_argb_matches_scalar_reference() {
+        let scalar = |p0: u32, p1: u32, p2: u32, p3: u32| {
+            let a = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
+            let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF) + 2) >> 2;
+            let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF) + 2) >> 2;
+            let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF) + 2) >> 2;
+            (a << 24) | (r << 16) | (g << 8) | b
+        };
+        let edges = [0u32, 0xFFFF_FFFF, 0x00FF_00FF, 0xFF00_FF00, 0x0101_0101, 0xFEFE_FEFE, 0x807F_01FF];
+        for &a in &edges {
+            for &b in &edges {
+                for &c in &edges {
+                    for &d in &edges {
+                        assert_eq!(avg4_argb(a, b, c, d), scalar(a, b, c, d));
+                    }
+                }
+            }
+        }
+        let mut s = 0x1234_5678u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for _ in 0..10_000 {
+            let (a, b, c, d) = (next(), next(), next(), next());
+            assert_eq!(avg4_argb(a, b, c, d), scalar(a, b, c, d));
+        }
+    }
+
+    #[test]
+    fn has_non_black_rgb_slice_detects_single_rgb_pixel_and_ignores_alpha() {
+        assert!(!has_non_black_rgb_slice(&[]));
+        assert!(!has_non_black_rgb_slice(&[0xFF00_0000; 13]));
+        let mut small = vec![0xFF00_0000u32; 13];
+        small[12] = 0xFF00_0001;
+        assert!(has_non_black_rgb_slice(&small));
+
+        let mut large = vec![0xFF00_0000u32; PARALLEL_MIP_TEXELS + 123];
+        assert!(!has_non_black_rgb_slice(&large));
+        large[PARALLEL_MIP_TEXELS + 122] = 0x0001_0000;
+        assert!(has_non_black_rgb_slice(&large));
+        large.fill(0xFF00_0000);
+        large[0] = 0xFF00_0100;
+        assert!(has_non_black_rgb_slice(&large));
+    }
 
     #[test]
     fn mip_levels_built_across_threads_match_a_plain_loop_for_odd_and_even_sizes() {

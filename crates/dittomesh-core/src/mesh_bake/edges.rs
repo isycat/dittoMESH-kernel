@@ -164,28 +164,35 @@ impl Bake<'_> {
         // Where rays miss the high-poly mesh a sample reads the low-poly one, which must not mix with what was hit.
         let samples = SAMPLES.map(|at| {
             let (tri, weight) = self.texels.around_xy(g, i, x, y, at)?;
+            let c = corners(g, tri);
+            let pos = mix3(c.map(|v| position(g, v)), weight);
             let high = self.high.for_tri(tri);
-            Some((tri, weight, high, high.and_then(|h| h.transfer(g, tri, weight))))
+            let (hit, cage_up) = match high {
+                Some(h) => h.transfer_with_low(c, pos, weight),
+                None => (None, None),
+            };
+            Some((LowTexel { tri, c, pos, w: weight, cage_up }, high, hit))
         });
         let any_hit = samples.iter().flatten().any(|(.., hit)| hit.is_some());
         let mut means = [Mean::default(); 16];
         let mut ray_mean = ([0.0f32; 5], 0.0f32);
+        let mut id_cache = (0u32, id_to_color(0));
         let gather_taps = rays.filter(|_| self.spacing.is_some()).map(|r| {
-            let (y_taps, y_count) = y_gather_taps(y, self.texels.height, self.texels.width, r.grid);
+            let (y_taps, y_count) = y_gather_taps(y, self.texels.height, r.grid);
             let (x_taps, x_count) = x_gather_taps(x, self.texels.width, x / r.grid.spacing, r.grid);
             (x_taps, x_count, y_taps, y_count)
         });
         for (n, sample) in samples.iter().enumerate() {
-            let Some((tri, weight, high, hit)) = sample else { continue };
+            let Some((low, high, hit)) = sample else { continue };
             if any_hit && hit.is_none() {
                 continue;
             }
-            let surface = self.surface_with(*tri, *weight, *high, hit.as_ref());
+            let surface = self.surface_with(*low, *high, hit.as_ref());
             for (m, (&(kind, _), mean)) in outputs.iter().zip(&mut means).enumerate() {
                 if !has_edge(m) {
                     continue;
                 }
-                if let Some(value) = self.surface_map_with(kind, *tri, *weight, *high, hit.as_ref(), &surface) {
+                if let Some(value) = self.surface_map_with(kind, *low, *high, hit.as_ref(), &surface, &mut id_cache) {
                     mean.add(value);
                 }
             }

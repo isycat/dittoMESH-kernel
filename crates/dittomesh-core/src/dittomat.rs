@@ -818,22 +818,28 @@ fn evaluate_in_bands(
         Some(vals) => (vals, &layers[1..]),
         None => (InitChannelValues::defaults(custom_defaults), layers),
     };
-    let max_band = (BAND_ROWS.min(size) + 2) * size;
+    let halo = usize::from(any_height_layer);
+    let max_band = (BAND_ROWS.min(size) + 2 * halo) * size;
     let mut ch = ChannelSnapshot::new_with_values(max_band, &init_vals);
     let mut pattern: Vec<f32> = Vec::new();
     for first in (0..size).step_by(BAND_ROWS) {
         let rows = BAND_ROWS.min(size - first);
-        let band_count = (rows + 2) * size;
+        let band_count = (rows + 2 * halo) * size;
         if first > 0 || band_count != max_band {
             ch.reset_with_values(band_count, &init_vals);
         }
+        let pat_rows = if halo > 0 {
+            first + size - 1..first + size + rows + 1
+        } else {
+            first..first + rows
+        };
         for layer in remaining_layers {
             let opacity = layer.opacity.clamp(0.0, 1.0);
             if opacity <= 0.0 {
                 continue;
             }
             if layer_needs_pattern_buffer(layer) {
-                compute_layer_pattern_into(size, first + size - 1..first + size + rows + 1, layer, &mut pattern);
+                compute_layer_pattern_into(size, pat_rows.clone(), layer, &mut pattern);
                 blend_layer_with_pattern_parallel(&mut ch, layer, custom_slots, &pattern, opacity);
             } else {
                 blend_layer_uniform_parallel(&mut ch, layer, custom_slots, opacity);
@@ -843,7 +849,7 @@ fn evaluate_in_bands(
         let packed = pack_pbr_textures_parallel(
             &ch,
             size,
-            1,
+            halo,
             role_indices,
             any_em_layer,
             any_height_layer,
@@ -922,14 +928,10 @@ fn compute_layer_pattern_into(size: usize, rows: std::ops::Range<usize>, layer: 
         let dst = out_ptr as *mut f32;
         for y in y_start..y_end {
             let v = (((rows.start + y) % size) as f32 + MASK_BIAS) * inv;
-            let row = y * size;
             let row_eval = eval_ref.prepare_row(v);
-            for x in 0..size {
-                let u = (x as f32 + MASK_BIAS) * inv;
-                unsafe {
-                    *dst.add(row + x) = row_eval.sample_x(u);
-                }
-            }
+            // SAFETY: each worker writes disjoint rows `y_start..y_end`, each of length `size`.
+            let row_slice = unsafe { std::slice::from_raw_parts_mut(dst.add(y * size), size) };
+            row_eval.fill_row(size, inv, row_slice);
         }
     });
 }
@@ -966,6 +968,7 @@ fn blend_layer_with_pattern_parallel(
     let ao_sub = l.height.abs() * AO_HEIGHT_STRENGTH;
 
     parallel_for(count, 4096, |s, e| {
+        const TILE: usize = 512;
         let r_p = r_ptr as *mut f32;
         let g_p = g_ptr as *mut f32;
         let b_p = b_ptr as *mut f32;
@@ -974,40 +977,108 @@ fn blend_layer_with_pattern_parallel(
         let metal_p = metal_ptr as *mut f32;
         let height_p = height_ptr as *mut f32;
         let em_p = em_ptr as *mut f32;
+        let mut masks = [0.0f32; TILE];
+        let full_opacity = opacity >= 1.0;
+        let br_clamped = l.base_r.clamp(0.0, 2.0);
+        let bg_clamped = l.base_g.clamp(0.0, 2.0);
+        let bb_clamped = l.base_b.clamp(0.0, 2.0);
+        let rough_clamped = l.roughness.clamp(0.0, 2.0);
+        let metal_clamped = l.metallic.clamp(0.0, 2.0);
+        let em_clamped = l.emissive.clamp(0.0, 2.0);
+        let height_clamped = l.height.clamp(0.0, 2.0);
         macro_rules! run_pattern_mode {
             ($mode_const:expr) => {{
-                for i in s..e {
-                    let mask = (pattern[i] * opacity).clamp(0.0, 1.0);
-                    if mask <= 0.0 {
-                        continue;
+                let mut t0 = s;
+                while t0 < e {
+                    let len = (e - t0).min(TILE);
+                    let pat_tile = &pattern[t0..t0 + len];
+                    let mut max_m = 0.0f32;
+                    let mut min_m = 1.0f32;
+                    if full_opacity {
+                        for j in 0..len {
+                            let m = pat_tile[j].clamp(0.0, 1.0);
+                            masks[j] = m;
+                            max_m = max_m.max(m);
+                            min_m = min_m.min(m);
+                        }
+                    } else {
+                        for j in 0..len {
+                            let m = (pat_tile[j] * opacity).clamp(0.0, 1.0);
+                            masks[j] = m;
+                            max_m = max_m.max(m);
+                            min_m = min_m.min(m);
+                        }
                     }
-                    unsafe {
-                        if en_base {
-                            *r_p.add(i) = blend_scalar_mode::<$mode_const>(*r_p.add(i), l.base_r, mask);
-                            *g_p.add(i) = blend_scalar_mode::<$mode_const>(*g_p.add(i), l.base_g, mask);
-                            *b_p.add(i) = blend_scalar_mode::<$mode_const>(*b_p.add(i), l.base_b, mask);
-                        }
-                        if en_rough {
-                            *rough_p.add(i) = blend_scalar_mode::<$mode_const>(*rough_p.add(i), l.roughness, mask);
-                        }
-                        if en_metal {
-                            *metal_p.add(i) = blend_scalar_mode::<$mode_const>(*metal_p.add(i), l.metallic, mask);
-                        }
-                        if en_em {
-                            *em_p.add(i) = blend_scalar_mode::<$mode_const>(*em_p.add(i), l.emissive, mask);
-                        }
-                        if en_height {
-                            *height_p.add(i) = blend_scalar_mode::<$mode_const>(*height_p.add(i), l.height, mask);
-                            *ao_p.add(i) = (*ao_p.add(i) - ao_sub * mask).clamp(MIN_AO, 1.0);
-                        }
-                        for slot in c_slice {
-                            let ci = slot.channel_index as usize;
-                            if ci < custom_ptrs.len() {
-                                let cp = custom_ptrs[ci] as *mut f32;
-                                *cp.add(i) = blend_scalar_mode::<$mode_const>(*cp.add(i), slot.value, mask);
+                    if max_m > 0.0 {
+                        if $mode_const == 0 && min_m >= 1.0 {
+                            unsafe {
+                                if en_base {
+                                    std::slice::from_raw_parts_mut(r_p.add(t0), len).fill(br_clamped);
+                                    std::slice::from_raw_parts_mut(g_p.add(t0), len).fill(bg_clamped);
+                                    std::slice::from_raw_parts_mut(b_p.add(t0), len).fill(bb_clamped);
+                                }
+                                if en_rough {
+                                    std::slice::from_raw_parts_mut(rough_p.add(t0), len).fill(rough_clamped);
+                                }
+                                if en_metal {
+                                    std::slice::from_raw_parts_mut(metal_p.add(t0), len).fill(metal_clamped);
+                                }
+                                if en_em {
+                                    std::slice::from_raw_parts_mut(em_p.add(t0), len).fill(em_clamped);
+                                }
+                                if en_height {
+                                    std::slice::from_raw_parts_mut(height_p.add(t0), len).fill(height_clamped);
+                                    if ao_sub > 0.0 {
+                                        for v in std::slice::from_raw_parts_mut(ao_p.add(t0), len) {
+                                            *v = (*v - ao_sub).clamp(MIN_AO, 1.0);
+                                        }
+                                    }
+                                }
+                                for slot in c_slice {
+                                    let ci = slot.channel_index as usize;
+                                    if ci < custom_ptrs.len() {
+                                        let cp = custom_ptrs[ci] as *mut f32;
+                                        std::slice::from_raw_parts_mut(cp.add(t0), len).fill(slot.value.clamp(0.0, 2.0));
+                                    }
+                                }
+                            }
+                        } else {
+                            let m_slice = &masks[..len];
+                            unsafe {
+                                if en_base {
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(r_p.add(t0), len), l.base_r, m_slice);
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(g_p.add(t0), len), l.base_g, m_slice);
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(b_p.add(t0), len), l.base_b, m_slice);
+                                }
+                                if en_rough {
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(rough_p.add(t0), len), l.roughness, m_slice);
+                                }
+                                if en_metal {
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(metal_p.add(t0), len), l.metallic, m_slice);
+                                }
+                                if en_em {
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(em_p.add(t0), len), l.emissive, m_slice);
+                                }
+                                if en_height {
+                                    blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(height_p.add(t0), len), l.height, m_slice);
+                                    if ao_sub > 0.0 {
+                                        let ao_slice = std::slice::from_raw_parts_mut(ao_p.add(t0), len);
+                                        for j in 0..len {
+                                            ao_slice[j] = (ao_slice[j] - ao_sub * m_slice[j]).clamp(MIN_AO, 1.0);
+                                        }
+                                    }
+                                }
+                                for slot in c_slice {
+                                    let ci = slot.channel_index as usize;
+                                    if ci < custom_ptrs.len() {
+                                        let cp = custom_ptrs[ci] as *mut f32;
+                                        blend_slice_masked::<$mode_const>(std::slice::from_raw_parts_mut(cp.add(t0), len), slot.value, m_slice);
+                                    }
+                                }
                             }
                         }
                     }
+                    t0 += len;
                 }
             }};
         }
@@ -1112,6 +1183,7 @@ fn blend_layer_uniform_parallel(
     let custom_ptrs: Vec<usize> = ch.custom.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
 
     parallel_for(count, 4096, |s, e| {
+        let len = e - s;
         let r_p = r_ptr as *mut f32;
         let g_p = g_ptr as *mut f32;
         let b_p = b_ptr as *mut f32;
@@ -1122,32 +1194,35 @@ fn blend_layer_uniform_parallel(
         let em_p = em_ptr as *mut f32;
         macro_rules! run_uniform_mode {
             ($mode_const:expr) => {{
-                for i in s..e {
-                    unsafe {
-                        if en_base {
-                            *r_p.add(i) = blend_scalar_mode::<$mode_const>(*r_p.add(i), l.base_r, mask);
-                            *g_p.add(i) = blend_scalar_mode::<$mode_const>(*g_p.add(i), l.base_g, mask);
-                            *b_p.add(i) = blend_scalar_mode::<$mode_const>(*b_p.add(i), l.base_b, mask);
-                        }
-                        if en_rough {
-                            *rough_p.add(i) = blend_scalar_mode::<$mode_const>(*rough_p.add(i), l.roughness, mask);
-                        }
-                        if en_metal {
-                            *metal_p.add(i) = blend_scalar_mode::<$mode_const>(*metal_p.add(i), l.metallic, mask);
-                        }
-                        if en_em {
-                            *em_p.add(i) = blend_scalar_mode::<$mode_const>(*em_p.add(i), l.emissive, mask);
-                        }
-                        if en_height {
-                            *height_p.add(i) = blend_scalar_mode::<$mode_const>(*height_p.add(i), l.height, mask);
-                            *ao_p.add(i) = (*ao_p.add(i) - ao_sub).clamp(MIN_AO, 1.0);
-                        }
-                        for slot in c_slice {
-                            let ci = slot.channel_index as usize;
-                            if ci < custom_ptrs.len() {
-                                let cp = custom_ptrs[ci] as *mut f32;
-                                *cp.add(i) = blend_scalar_mode::<$mode_const>(*cp.add(i), slot.value, mask);
+                unsafe {
+                    if en_base {
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(r_p.add(s), len), l.base_r, mask);
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(g_p.add(s), len), l.base_g, mask);
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(b_p.add(s), len), l.base_b, mask);
+                    }
+                    if en_rough {
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(rough_p.add(s), len), l.roughness, mask);
+                    }
+                    if en_metal {
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(metal_p.add(s), len), l.metallic, mask);
+                    }
+                    if en_em {
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(em_p.add(s), len), l.emissive, mask);
+                    }
+                    if en_height {
+                        blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(height_p.add(s), len), l.height, mask);
+                        if ao_sub > 0.0 {
+                            let ao_slice = std::slice::from_raw_parts_mut(ao_p.add(s), len);
+                            for v in ao_slice {
+                                *v = (*v - ao_sub).clamp(MIN_AO, 1.0);
                             }
+                        }
+                    }
+                    for slot in c_slice {
+                        let ci = slot.channel_index as usize;
+                        if ci < custom_ptrs.len() {
+                            let cp = custom_ptrs[ci] as *mut f32;
+                            blend_slice_uniform::<$mode_const>(std::slice::from_raw_parts_mut(cp.add(s), len), slot.value, mask);
                         }
                     }
                 }
@@ -1209,54 +1284,72 @@ fn pack_pbr_textures_parallel(
     let check_openpbr = coat_buf.is_some() || fuzz_buf.is_some() || sss_buf.is_some();
 
     parallel_for(count, 4096, |s, e| {
-        let bp = base_ptr as *mut u32;
-        let ap = aorm_ptr as *mut u32;
-        let ep = em_ptr as *mut u32;
-        let op = openpbr_ptr as *mut u32;
+        let len = e - s;
+        let i0 = skipped + s;
+        let r_s = &ch.r[i0..i0 + len];
+        let g_s = &ch.g[i0..i0 + len];
+        let b_s = &ch.b[i0..i0 + len];
+        let ao_s = &ch.ao[i0..i0 + len];
+        let rough_s = &ch.rough[i0..i0 + len];
+        let metal_s = &ch.metal[i0..i0 + len];
         let mut local_em = false;
         let mut local_op = false;
         let mut local_min_h = f32::INFINITY;
         let mut local_max_h = f32::NEG_INFINITY;
-        for texel in s..e {
-            let i = skipped + texel;
-            let alpha = opacity_buf.map_or(1.0, |b| b[i]);
-            let cr = ch.r[i];
-            let cg = ch.g[i];
-            let cb = ch.b[i];
-            let hv = if check_height {
-                let h = ch.height[i];
-                local_min_h = local_min_h.min(h);
-                local_max_h = local_max_h.max(h);
-                h
+        unsafe {
+            let bp = std::slice::from_raw_parts_mut((base_ptr as *mut u32).add(s), len);
+            let ap = std::slice::from_raw_parts_mut((aorm_ptr as *mut u32).add(s), len);
+            if let Some(op_buf) = opacity_buf {
+                let op_s = &op_buf[i0..i0 + len];
+                for j in 0..len {
+                    bp[j] = pack_rgba(r_s[j], g_s[j], b_s[j], op_s[j]);
+                }
             } else {
-                0.0
-            };
-            unsafe {
-                *bp.add(texel) = pack_rgba(cr, cg, cb, alpha);
-                *ap.add(texel) = pack_rgba(ch.ao[i], ch.rough[i], ch.metal[i], hv);
-                if check_emissive {
-                    let em_v = ch.em[i];
+                for j in 0..len {
+                    bp[j] = pack_rgb(r_s[j], g_s[j], b_s[j]);
+                }
+            }
+            if check_height {
+                let h_s = &ch.height[i0..i0 + len];
+                for j in 0..len {
+                    let h = h_s[j];
+                    local_min_h = local_min_h.min(h);
+                    local_max_h = local_max_h.max(h);
+                    ap[j] = pack_rgba(ao_s[j], rough_s[j], metal_s[j], h);
+                }
+            } else {
+                for j in 0..len {
+                    ap[j] = pack_rgb_zero_alpha(ao_s[j], rough_s[j], metal_s[j]);
+                }
+            }
+            if check_emissive {
+                let ep = std::slice::from_raw_parts_mut((em_ptr as *mut u32).add(s), len);
+                let em_s = &ch.em[i0..i0 + len];
+                for j in 0..len {
+                    let em_v = em_s[j];
                     if em_v > EMISSIVE_EPSILON {
                         local_em = true;
-                        *ep.add(texel) = pack_rgb(cr * em_v, cg * em_v, cb * em_v);
+                        ep[j] = pack_rgb(r_s[j] * em_v, g_s[j] * em_v, b_s[j] * em_v);
                     } else {
-                        *ep.add(texel) = ALPHA_OPAQUE;
+                        ep[j] = ALPHA_OPAQUE;
                     }
                 }
             }
-        }
-        if check_openpbr {
-            for texel in s..e {
-                let i = skipped + texel;
-                let coat = coat_buf.map_or(0.0, |b| b[i]);
-                let fuzz = fuzz_buf.map_or(0.0, |b| b[i]);
-                let sss = sss_buf.map_or(0.0, |b| b[i]);
-                if coat > LOBE_EPSILON || fuzz > LOBE_EPSILON || sss > LOBE_EPSILON {
-                    local_op = true;
-                }
-                let coat_r = coat_r_buf.map_or(DEFAULT_COAT_ROUGH, |b| b[i]);
-                unsafe {
-                    *op.add(texel) = pack_rgba(coat, coat_r, fuzz, sss);
+            if check_openpbr {
+                let op = std::slice::from_raw_parts_mut((openpbr_ptr as *mut u32).add(s), len);
+                let coat_s = coat_buf.map(|b| &b[i0..i0 + len]);
+                let coat_r_s = coat_r_buf.map(|b| &b[i0..i0 + len]);
+                let fuzz_s = fuzz_buf.map(|b| &b[i0..i0 + len]);
+                let sss_s = sss_buf.map(|b| &b[i0..i0 + len]);
+                for j in 0..len {
+                    let coat = coat_s.map_or(0.0, |b| b[j]);
+                    let fuzz = fuzz_s.map_or(0.0, |b| b[j]);
+                    let sss = sss_s.map_or(0.0, |b| b[j]);
+                    if coat > LOBE_EPSILON || fuzz > LOBE_EPSILON || sss > LOBE_EPSILON {
+                        local_op = true;
+                    }
+                    let coat_r = coat_r_s.map_or(DEFAULT_COAT_ROUGH, |b| b[j]);
+                    op[j] = pack_rgba(coat, coat_r, fuzz, sss);
                 }
             }
         }
@@ -1337,6 +1430,20 @@ fn pack_pbr_textures_parallel(
 }
 
 #[inline(always)]
+fn blend_slice_masked<const MODE: u32>(dst: &mut [f32], src: f32, masks: &[f32]) {
+    for (d, &m) in dst.iter_mut().zip(masks.iter()) {
+        *d = blend_scalar_mode::<MODE>(*d, src, m);
+    }
+}
+
+#[inline(always)]
+fn blend_slice_uniform<const MODE: u32>(dst: &mut [f32], src: f32, mask: f32) {
+    for d in dst.iter_mut() {
+        *d = blend_scalar_mode::<MODE>(*d, src, mask);
+    }
+}
+
+#[inline(always)]
 fn blend_scalar_mode<const MODE: u32>(dst: f32, src: f32, alpha: f32) -> f32 {
     let blended = match MODE {
         0 => src,
@@ -1359,6 +1466,7 @@ fn blend_scalar_mode<const MODE: u32>(dst: f32, src: f32, alpha: f32) -> f32 {
 }
 
 const MAX_LUT_PERIOD: i32 = 256;
+const MAX_LUT_PERIOD_USIZE: usize = MAX_LUT_PERIOD as usize;
 const INV_WEAR_SPAN: f32 = 1.0 / (WEAR_HIGH - WEAR_LOW);
 
 struct LatticeHash {
@@ -1368,38 +1476,52 @@ struct LatticeHash {
     vals: Vec<f32>,
 }
 
-#[derive(Clone, Copy)]
-struct LatticeRow<'a> {
-    r0: &'a [f32],
-    r1: &'a [f32],
-    sy: f32,
-    inv_sy: f32,
+struct LatticeRow {
+    /// Row-interpolated lattice values with `blended[p] = blended[0]` so `x1 = x0 + 1` needs no wrap.
+    blended: [f32; MAX_LUT_PERIOD_USIZE + 1],
     p: usize,
     p_pow2: bool,
     p_mask: i32,
 }
 
-impl<'a> LatticeRow<'a> {
+impl LatticeRow {
     #[inline(always)]
     fn eval_x(&self, x: f32) -> f32 {
         let ix = x.floor() as i32;
         let fx = x - ix as f32;
         let sx = fx * fx * (SMOOTH_A - SMOOTH_B * fx);
-        let inv_sx = 1.0 - sx;
-        let (x0, x1) = if self.p_pow2 {
-            let x0 = (ix & self.p_mask) as usize;
-            let x1 = ((ix + 1) & self.p_mask) as usize;
-            (x0, x1)
+        let x0 = if self.p_pow2 {
+            (ix & self.p_mask) as usize
         } else {
-            let x0 = wrap_mod(ix, self.p as i32) as usize;
-            let x1 = if x0 + 1 == self.p { 0 } else { x0 + 1 };
-            (x0, x1)
+            wrap_mod(ix, self.p as i32) as usize
         };
-        let a = self.r0[x0];
-        let b = self.r0[x1];
-        let c = self.r1[x0];
-        let d = self.r1[x1];
-        (a * inv_sx + b * sx) * self.inv_sy + (c * inv_sx + d * sx) * self.sy
+        let a = self.blended[x0];
+        let b = self.blended[x0 + 1];
+        a + (b - a) * sx
+    }
+
+    /// Evaluates one full scanline caching `(a, b - a)` across pixels in the same cell `ix`.
+    fn eval_row(&self, size: usize, inv: f32, sc: f32, out: &mut [f32]) {
+        let mut last_ix = i32::MIN;
+        let mut a = 0.0f32;
+        let mut diff = 0.0f32;
+        for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+            let x = (x_px as f32 + MASK_BIAS) * inv * sc;
+            let ix = x.floor() as i32;
+            if ix != last_ix {
+                last_ix = ix;
+                let x0 = if self.p_pow2 {
+                    (ix & self.p_mask) as usize
+                } else {
+                    wrap_mod(ix, self.p as i32) as usize
+                };
+                a = self.blended[x0];
+                diff = self.blended[x0 + 1] - a;
+            }
+            let fx = x - ix as f32;
+            let sx = fx * fx * (SMOOTH_A - SMOOTH_B * fx);
+            *dst = a + diff * sx;
+        }
     }
 }
 
@@ -1425,11 +1547,12 @@ impl LatticeHash {
     }
 
     #[inline(always)]
-    fn prepare_row(&self, y: f32) -> LatticeRow<'_> {
+    fn prepare_row(&self, y: f32) -> LatticeRow {
         let p = self.p as i32;
         let iy = y.floor() as i32;
         let fy = y - iy as f32;
         let sy = fy * fy * (SMOOTH_A - SMOOTH_B * fy);
+        let inv_sy = 1.0 - sy;
         let (y0, y1) = if self.p_pow2 {
             ((iy & self.p_mask) as usize, ((iy + 1) & self.p_mask) as usize)
         } else {
@@ -1437,13 +1560,15 @@ impl LatticeHash {
             let y1 = if y0 + 1 == self.p { 0 } else { y0 + 1 };
             (y0, y1)
         };
-        let r0 = y0 * self.p;
-        let r1 = y1 * self.p;
+        let r0 = &self.vals[y0 * self.p..y0 * self.p + self.p];
+        let r1 = &self.vals[y1 * self.p..y1 * self.p + self.p];
+        let mut blended = [0.0f32; MAX_LUT_PERIOD_USIZE + 1];
+        for wx in 0..self.p {
+            blended[wx] = r0[wx] * inv_sy + r1[wx] * sy;
+        }
+        blended[self.p] = blended[0];
         LatticeRow {
-            r0: &self.vals[r0..r0 + self.p],
-            r1: &self.vals[r1..r1 + self.p],
-            sy,
-            inv_sy: 1.0 - sy,
+            blended,
             p: self.p,
             p_pow2: self.p_pow2,
             p_mask: self.p_mask,
@@ -1458,51 +1583,76 @@ struct LatticeVoronoi {
     sites: Vec<[f32; 2]>,
 }
 
-#[derive(Clone, Copy)]
-struct VoronoiRow<'a> {
-    rows: [&'a [[f32; 2]]; 3],
-    cys: [f32; 3],
-    y: f32,
+struct VoronoiRow {
+    /// Precomputed `[hx, (y - (cy + hy))^2]` with 1-cell wrap padding at `0` and `p + 1`.
+    cells: [[[f32; 2]; MAX_LUT_PERIOD_USIZE + 2]; 3],
     p: usize,
     p_pow2: bool,
     p_mask: i32,
 }
 
-impl<'a> VoronoiRow<'a> {
+impl VoronoiRow {
+    #[cfg(test)]
     #[inline(always)]
     fn eval_x(&self, x: f32) -> f32 {
         let ix = x.floor() as i32;
-        let p = self.p as i32;
-        let (wx0, wx1, wx2) = if self.p_pow2 {
-            (
-                ((ix - 1) & self.p_mask) as usize,
-                (ix & self.p_mask) as usize,
-                ((ix + 1) & self.p_mask) as usize,
-            )
+        let w = if self.p_pow2 {
+            (ix & self.p_mask) as usize
         } else {
-            (
-                wrap_mod(ix - 1, p) as usize,
-                wrap_mod(ix, p) as usize,
-                wrap_mod(ix + 1, p) as usize,
-            )
+            wrap_mod(ix, self.p as i32) as usize
         };
-        let wxs = [wx0, wx1, wx2];
-        let cxs = [(ix - 1) as f32, ix as f32, (ix + 1) as f32];
+        let cx0 = (ix - 1) as f32;
+        let cx1 = ix as f32;
+        let cx2 = (ix + 1) as f32;
         let mut min_dist_sq = 4.0f32;
-        for row_i in 0..3 {
-            let row = self.rows[row_i];
-            let cy = self.cys[row_i];
-            for col_i in 0..3 {
-                let [hx, hy] = row[wxs[col_i]];
-                let rx = x - (cxs[col_i] + hx);
-                let ry = self.y - (cy + hy);
-                let d_sq = rx * rx + ry * ry;
-                if d_sq < min_dist_sq {
-                    min_dist_sq = d_sq;
-                }
-            }
+        for row in &self.cells {
+            let [hx0, dy0] = row[w];
+            let rx0 = x - (cx0 + hx0);
+            min_dist_sq = min_dist_sq.min(rx0 * rx0 + dy0);
+            let [hx1, dy1] = row[w + 1];
+            let rx1 = x - (cx1 + hx1);
+            min_dist_sq = min_dist_sq.min(rx1 * rx1 + dy1);
+            let [hx2, dy2] = row[w + 2];
+            let rx2 = x - (cx2 + hx2);
+            min_dist_sq = min_dist_sq.min(rx2 * rx2 + dy2);
         }
         (1.0 - min_dist_sq.sqrt()).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates one full scanline caching the 9 neighbor `(px, dy_sq)` sites per cell `ix`.
+    fn eval_row(&self, size: usize, inv: f32, sc: f32, out: &mut [f32]) {
+        let mut last_ix = i32::MIN;
+        let mut sites = [[0.0f32; 2]; 9];
+        for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+            let x = (x_px as f32 + MASK_BIAS) * inv * sc;
+            let ix = x.floor() as i32;
+            if ix != last_ix {
+                last_ix = ix;
+                let w = if self.p_pow2 {
+                    (ix & self.p_mask) as usize
+                } else {
+                    wrap_mod(ix, self.p as i32) as usize
+                };
+                let cx0 = (ix - 1) as f32;
+                let cx1 = ix as f32;
+                let cx2 = (ix + 1) as f32;
+                for r in 0..3 {
+                    let row = &self.cells[r];
+                    let [hx0, dy0] = row[w];
+                    let [hx1, dy1] = row[w + 1];
+                    let [hx2, dy2] = row[w + 2];
+                    sites[r * 3] = [cx0 + hx0, dy0];
+                    sites[r * 3 + 1] = [cx1 + hx1, dy1];
+                    sites[r * 3 + 2] = [cx2 + hx2, dy2];
+                }
+            }
+            let mut min_dist_sq = 4.0f32;
+            for &[px, dy_sq] in &sites {
+                let rx = x - px;
+                min_dist_sq = min_dist_sq.min(rx * rx + dy_sq);
+            }
+            *dst = (1.0 - min_dist_sq.sqrt()).clamp(0.0, 1.0);
+        }
     }
 }
 
@@ -1529,7 +1679,7 @@ impl LatticeVoronoi {
     }
 
     #[inline(always)]
-    fn prepare_row(&self, y: f32) -> VoronoiRow<'_> {
+    fn prepare_row(&self, y: f32) -> VoronoiRow {
         let p = self.p as i32;
         let iy = y.floor() as i32;
         let wrap = |c: i32| {
@@ -1539,17 +1689,22 @@ impl LatticeVoronoi {
                 wrap_mod(c, p) as usize
             }
         };
-        let r0 = wrap(iy - 1) * self.p;
-        let r1 = wrap(iy) * self.p;
-        let r2 = wrap(iy + 1) * self.p;
+        let row_starts = [wrap(iy - 1) * self.p, wrap(iy) * self.p, wrap(iy + 1) * self.p];
+        let cys = [(iy - 1) as f32, iy as f32, (iy + 1) as f32];
+        let mut cells = [[[0.0f32; 2]; MAX_LUT_PERIOD_USIZE + 2]; 3];
+        for r in 0..3 {
+            let src = &self.sites[row_starts[r]..row_starts[r] + self.p];
+            let cy = cys[r];
+            for wx in 0..self.p {
+                let [hx, hy] = src[wx];
+                let ry = y - (cy + hy);
+                cells[r][wx + 1] = [hx, ry * ry];
+            }
+            cells[r][0] = cells[r][self.p];
+            cells[r][self.p + 1] = cells[r][1];
+        }
         VoronoiRow {
-            rows: [
-                &self.sites[r0..r0 + self.p],
-                &self.sites[r1..r1 + self.p],
-                &self.sites[r2..r2 + self.p],
-            ],
-            cys: [(iy - 1) as f32, iy as f32, (iy + 1) as f32],
-            y,
+            cells,
             p: self.p,
             p_pow2: self.p_pow2,
             p_mask: self.p_mask,
@@ -1575,9 +1730,9 @@ struct LayerPatternRow<'a> {
     lut: &'a LayerPatternLut,
     v: f32,
     vy: f32,
-    octaves: [Option<LatticeRow<'a>>; FBM_OCTAVES],
-    voronoi_row: Option<VoronoiRow<'a>>,
-    warp_row: Option<LatticeRow<'a>>,
+    octaves: [Option<LatticeRow>; FBM_OCTAVES],
+    voronoi_row: Option<VoronoiRow>,
+    warp_row: Option<LatticeRow>,
 }
 
 impl LayerPatternLut {
@@ -1660,76 +1815,287 @@ impl<'a> LayerPatternRow<'a> {
     }
 
     #[inline(always)]
-    fn sample_x(&self, u: f32) -> f32 {
+    fn apply_mask_val(raw: f32, lut: &LayerPatternLut) -> f32 {
+        let clamped = ((raw - lut.mask_bias) * lut.mask_contrast_scale + MASK_BIAS).clamp(0.0, 1.0);
+        if lut.layer.mask_invert != 0 { 1.0 - clamped } else { clamped }
+    }
+
+    /// Writes the generator pattern for the whole row into `out`. Returns `false` if the entire row is 0.
+    fn fill_pattern_only(&self, size: usize, inv: f32, out: &mut [f32]) -> bool {
         let lut = self.lut;
-        let ux = u * lut.sc;
+        let sc = lut.sc;
         let vy = self.vy;
-        let mut fbm_cached: Option<f32> = None;
-        let mut oct0_cached: Option<f32> = None;
-        let pat = if lut.has_pattern {
-            match lut.layer.generator {
-                1 => {
-                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
-                    oct0_cached = Some(v0);
-                    v0
+        match lut.layer.generator {
+            1 => {
+                if let Some(row) = &self.octaves[0] {
+                    row.eval_row(size, inv, sc, out);
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        *dst = value_noise((x_px as f32 + MASK_BIAS) * inv * sc, vy, lut.p);
+                    }
                 }
-                2 => {
-                    let f = self.fbm_fast(ux);
-                    fbm_cached = Some(f);
-                    f
-                }
-                3 => match &self.voronoi_row {
-                    Some(g) => g.eval_x(ux),
-                    None => voronoi(ux, vy, lut.p),
-                },
-                4 => {
-                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
-                    oct0_cached = Some(v0);
-                    let n = v0 * WEAR_COARSE_W
-                        + self.value_noise_oct(ux * 2.0, vy * 2.0, lut.p * 2, 1) * WEAR_FINE_W;
-                    ((n - WEAR_LOW) * INV_WEAR_SPAN).clamp(0.0, 1.0)
-                }
-                5 => {
-                    let f = self.fbm_fast(ux);
-                    fbm_cached = Some(f);
-                    (1.0 - f * DIRT_GAIN).clamp(0.0, 1.0)
-                }
-                6 => {
-                    let wpf = lut.warp_p as f32;
-                    let warp = match &self.warp_row {
-                        Some(g) => g.eval_x(u * wpf),
-                        None => value_noise(u * wpf, self.v * wpf, lut.warp_p),
-                    } * STRIPE_WARP_AMP;
-                    MASK_BIAS + MASK_BIAS * ((ux + warp) * TWO_PI).sin()
-                }
-                7 => bricks(ux, vy),
-                8 => {
-                    let cx = ux.floor() as i32;
-                    let cy = vy.floor() as i32;
-                    if ((cx + cy) & 1) == 0 { 1.0 } else { 0.0 }
-                }
-                _ => 1.0,
             }
-        } else {
-            1.0
-        };
-        let mask = if lut.has_mask {
-            let raw = match lut.layer.mask_kind {
-                1 => {
-                    let f = fbm_cached.unwrap_or_else(|| self.fbm_fast(ux));
-                    f * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy * 2.0, lut.p * 2, 1) * WEAR_FINE_W
+            2 => {
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    *dst = self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
                 }
-                2 => 1.0 - fbm_cached.unwrap_or_else(|| self.fbm_fast(ux)),
-                3 => oct0_cached.unwrap_or_else(|| self.value_noise_oct(ux, vy, lut.p, 0)),
-                4 => self.v,
-                _ => 1.0,
-            };
-            let clamped = ((raw - lut.mask_bias) * lut.mask_contrast_scale + MASK_BIAS).clamp(0.0, 1.0);
-            if lut.layer.mask_invert != 0 { 1.0 - clamped } else { clamped }
-        } else {
-            1.0
-        };
-        pat * mask
+            }
+            3 => {
+                if let Some(g) = &self.voronoi_row {
+                    g.eval_row(size, inv, sc, out);
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        *dst = voronoi((x_px as f32 + MASK_BIAS) * inv * sc, vy, lut.p);
+                    }
+                }
+            }
+            4 => {
+                let p2 = lut.p * 2;
+                let vy2 = vy * 2.0;
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
+                    let n = v0 * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                    *dst = ((n - WEAR_LOW) * INV_WEAR_SPAN).clamp(0.0, 1.0);
+                }
+            }
+            5 => {
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let f = self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
+                    *dst = (1.0 - f * DIRT_GAIN).clamp(0.0, 1.0);
+                }
+            }
+            6 => {
+                let wpf = lut.warp_p as f32;
+                if let Some(g) = &self.warp_row {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let u = (x_px as f32 + MASK_BIAS) * inv;
+                        let warp = g.eval_x(u * wpf) * STRIPE_WARP_AMP;
+                        *dst = MASK_BIAS + MASK_BIAS * ((u * sc + warp) * TWO_PI).sin();
+                    }
+                } else {
+                    let vw = self.v * wpf;
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let u = (x_px as f32 + MASK_BIAS) * inv;
+                        let warp = value_noise(u * wpf, vw, lut.warp_p) * STRIPE_WARP_AMP;
+                        *dst = MASK_BIAS + MASK_BIAS * ((u * sc + warp) * TWO_PI).sin();
+                    }
+                }
+            }
+            7 => {
+                let fy = vy - vy.floor();
+                if !(BRICK_MIN_Y..=BRICK_MAX_Y).contains(&fy) {
+                    out[..size].fill(0.0);
+                    return false;
+                }
+                let shift = if (vy.floor() as i32 & 1) != 0 { MASK_BIAS } else { 0.0 };
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let bx = (x_px as f32 + MASK_BIAS) * inv * sc + shift;
+                    let fx = bx - bx.floor();
+                    *dst = if (BRICK_MIN_X..=BRICK_MAX_X).contains(&fx) { 1.0 } else { 0.0 };
+                }
+            }
+            8 => {
+                let cy = vy.floor() as i32;
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let cx = ((x_px as f32 + MASK_BIAS) * inv * sc).floor() as i32;
+                    *dst = if ((cx + cy) & 1) == 0 { 1.0 } else { 0.0 };
+                }
+            }
+            _ => out[..size].fill(1.0),
+        }
+        true
+    }
+
+    /// Writes or multiplies the layer's mask across one scanline, skipping zero-pattern pixels when multiplying.
+    fn apply_mask_row(&self, size: usize, inv: f32, out: &mut [f32], multiply: bool) {
+        let lut = self.lut;
+        let sc = lut.sc;
+        let vy = self.vy;
+        match lut.layer.mask_kind {
+            1 => {
+                let p2 = lut.p * 2;
+                let vy2 = vy * 2.0;
+                if multiply {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        if *dst == 0.0 {
+                            continue;
+                        }
+                        let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                        let raw = self.fbm_fast(ux) * WEAR_COARSE_W
+                            + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                        *dst *= Self::apply_mask_val(raw, lut);
+                    }
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                        let raw = self.fbm_fast(ux) * WEAR_COARSE_W
+                            + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                        *dst = Self::apply_mask_val(raw, lut);
+                    }
+                }
+            }
+            2 => {
+                if multiply {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        if *dst == 0.0 {
+                            continue;
+                        }
+                        let raw = 1.0 - self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
+                        *dst *= Self::apply_mask_val(raw, lut);
+                    }
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let raw = 1.0 - self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
+                        *dst = Self::apply_mask_val(raw, lut);
+                    }
+                }
+            }
+            3 => {
+                if multiply {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        if *dst == 0.0 {
+                            continue;
+                        }
+                        let raw = self.value_noise_oct((x_px as f32 + MASK_BIAS) * inv * sc, vy, lut.p, 0);
+                        *dst *= Self::apply_mask_val(raw, lut);
+                    }
+                } else if let Some(row) = &self.octaves[0] {
+                    row.eval_row(size, inv, sc, out);
+                    for dst in &mut out[..size] {
+                        *dst = Self::apply_mask_val(*dst, lut);
+                    }
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let raw = value_noise((x_px as f32 + MASK_BIAS) * inv * sc, vy, lut.p);
+                        *dst = Self::apply_mask_val(raw, lut);
+                    }
+                }
+            }
+            4 => {
+                let m = Self::apply_mask_val(self.v, lut);
+                if !multiply {
+                    out[..size].fill(m);
+                } else if m == 0.0 {
+                    out[..size].fill(0.0);
+                } else if m != 1.0 {
+                    for dst in &mut out[..size] {
+                        *dst *= m;
+                    }
+                }
+            }
+            _ => {
+                let m = Self::apply_mask_val(1.0, lut);
+                if !multiply {
+                    out[..size].fill(m);
+                } else if m != 1.0 {
+                    for dst in &mut out[..size] {
+                        *dst *= m;
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_row(&self, size: usize, inv: f32, out: &mut [f32]) {
+        let lut = self.lut;
+        if !lut.has_mask {
+            if lut.has_pattern {
+                self.fill_pattern_only(size, inv, out);
+            } else {
+                out[..size].fill(1.0);
+            }
+            return;
+        }
+        if !lut.has_pattern {
+            self.apply_mask_row(size, inv, out, false);
+            return;
+        }
+        let sc = lut.sc;
+        let vy = self.vy;
+        let generator = lut.layer.generator;
+        let mk = lut.layer.mask_kind;
+        // Row-constant gradient mask can short-circuit all pattern work when zero.
+        if mk == 4 {
+            let m = Self::apply_mask_val(self.v, lut);
+            if m == 0.0 {
+                out[..size].fill(0.0);
+                return;
+            }
+            if self.fill_pattern_only(size, inv, out) && m != 1.0 {
+                for dst in &mut out[..size] {
+                    *dst *= m;
+                }
+            }
+            return;
+        }
+        // Fused fast paths for generator+mask pairs that share octave 0 or FBM.
+        match (generator, mk) {
+            (1, 3) => {
+                if let Some(row) = &self.octaves[0] {
+                    row.eval_row(size, inv, sc, out);
+                    for dst in &mut out[..size] {
+                        let v0 = *dst;
+                        *dst = v0 * Self::apply_mask_val(v0, lut);
+                    }
+                } else {
+                    for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                        let v0 = value_noise((x_px as f32 + MASK_BIAS) * inv * sc, vy, lut.p);
+                        *dst = v0 * Self::apply_mask_val(v0, lut);
+                    }
+                }
+            }
+            (4, 3) => {
+                let p2 = lut.p * 2;
+                let vy2 = vy * 2.0;
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
+                    let n = v0 * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                    let pat = ((n - WEAR_LOW) * INV_WEAR_SPAN).clamp(0.0, 1.0);
+                    *dst = pat * Self::apply_mask_val(v0, lut);
+                }
+            }
+            (2, 1) => {
+                let p2 = lut.p * 2;
+                let vy2 = vy * 2.0;
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                    let f = self.fbm_fast(ux);
+                    let raw = f * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                    *dst = f * Self::apply_mask_val(raw, lut);
+                }
+            }
+            (2, 2) => {
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let f = self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
+                    *dst = f * Self::apply_mask_val(1.0 - f, lut);
+                }
+            }
+            (5, 1) => {
+                let p2 = lut.p * 2;
+                let vy2 = vy * 2.0;
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let ux = (x_px as f32 + MASK_BIAS) * inv * sc;
+                    let f = self.fbm_fast(ux);
+                    let pat = (1.0 - f * DIRT_GAIN).clamp(0.0, 1.0);
+                    let raw = f * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy2, p2, 1) * WEAR_FINE_W;
+                    *dst = pat * Self::apply_mask_val(raw, lut);
+                }
+            }
+            (5, 2) => {
+                for (x_px, dst) in out.iter_mut().enumerate().take(size) {
+                    let f = self.fbm_fast((x_px as f32 + MASK_BIAS) * inv * sc);
+                    let pat = (1.0 - f * DIRT_GAIN).clamp(0.0, 1.0);
+                    *dst = pat * Self::apply_mask_val(1.0 - f, lut);
+                }
+            }
+            _ => {
+                if self.fill_pattern_only(size, inv, out) {
+                    self.apply_mask_row(size, inv, out, true);
+                }
+            }
+        }
     }
 }
 
@@ -1755,19 +2121,6 @@ fn voronoi(x: f32, y: f32, period: i32) -> f32 {
         }
     }
     (1.0 - min_dist_sq.sqrt()).clamp(0.0, 1.0)
-}
-
-#[inline(always)]
-fn bricks(x: f32, y: f32) -> f32 {
-    let row = y.floor() as i32;
-    let bx = x + if (row & 1) != 0 { MASK_BIAS } else { 0.0 };
-    let fx = bx - bx.floor();
-    let fy = y - y.floor();
-    if (BRICK_MIN_X..=BRICK_MAX_X).contains(&fx) && (BRICK_MIN_Y..=BRICK_MAX_Y).contains(&fy) {
-        1.0
-    } else {
-        0.0
-    }
 }
 
 #[inline(always)]
@@ -1810,6 +2163,14 @@ fn pack_rgb(r: f32, g: f32, b: f32) -> u32 {
     let gi = (g.clamp(0.0, 1.0) * MAX_BYTE) as u32;
     let bi = (b.clamp(0.0, 1.0) * MAX_BYTE) as u32;
     ALPHA_OPAQUE | (ri << 16) | (gi << 8) | bi
+}
+
+#[inline(always)]
+fn pack_rgb_zero_alpha(r: f32, g: f32, b: f32) -> u32 {
+    let ri = (r.clamp(0.0, 1.0) * MAX_BYTE) as u32;
+    let gi = (g.clamp(0.0, 1.0) * MAX_BYTE) as u32;
+    let bi = (b.clamp(0.0, 1.0) * MAX_BYTE) as u32;
+    (ri << 16) | (gi << 8) | bi
 }
 
 #[inline(always)]
@@ -2109,5 +2470,39 @@ mod tests {
         assert_eq!(px & 0xFF, 153); // fuzz 0.6
         assert_eq!((base[0] >> 24) & 0xFF, 127); // opacity 0.5
         assert!(engine.cache_bytes() <= 1024 * 1024);
+    }
+
+    #[test]
+    fn row_blended_lattice_and_padded_voronoi_match_reference() {
+        for period in [1i32, 3, 4, 7, 8, 9] {
+            let hash = LatticeHash::try_new(period).unwrap();
+            let vor = LatticeVoronoi::try_new(period).unwrap();
+            for iy in 0..19 {
+                let y = iy as f32 * 0.37 - 1.25;
+                let hrow = hash.prepare_row(y);
+                let vrow = vor.prepare_row(y);
+                for ix in 0..23 {
+                    let x = ix as f32 * 0.41 - 1.5;
+                    let hn = hrow.eval_x(x);
+                    let href = value_noise(x, y, period);
+                    assert!((hn - href).abs() < 1e-5, "p={period} ({x},{y}): {hn} vs {href}");
+                    let vn = vrow.eval_x(x);
+                    let vref = voronoi(x, y, period);
+                    assert!((vn - vref).abs() < 1e-5, "vor p={period} ({x},{y}): {vn} vs {vref}");
+                }
+                let row_size = 64usize;
+                let inv = 1.0f32 / row_size as f32;
+                let sc = period as f32;
+                let mut h_out = vec![0.0f32; row_size];
+                let mut v_out = vec![0.0f32; row_size];
+                hrow.eval_row(row_size, inv, sc, &mut h_out);
+                vrow.eval_row(row_size, inv, sc, &mut v_out);
+                for x_px in 0..row_size {
+                    let x = (x_px as f32 + MASK_BIAS) * inv * sc;
+                    assert_eq!(h_out[x_px].to_bits(), hrow.eval_x(x).to_bits(), "hash eval_row p={period} x={x_px}");
+                    assert_eq!(v_out[x_px].to_bits(), vrow.eval_x(x).to_bits(), "vor eval_row p={period} x={x_px}");
+                }
+            }
+        }
     }
 }

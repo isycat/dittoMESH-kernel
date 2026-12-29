@@ -797,10 +797,28 @@ fn u8_norm(v: f32) -> u32 {
 /// The height that is level with the surface.
 const LEVEL_HEIGHT: u32 = 128;
 
+#[derive(Clone, Copy)]
+struct PackMask {
+    base: bool,
+    aorm: bool,
+    emissive: bool,
+    normal: bool,
+}
+
+fn ensure_len_for_pack(buf: &mut Vec<u32>, len: usize, src_len: usize) {
+    if src_len >= len {
+        buf.clear();
+        buf.reserve(len);
+        // SAFETY: `u32` is Copy and `pack_pbr_to_argb` writes every index `0..len` when `src_len >= len`.
+        unsafe { buf.set_len(len) };
+    } else {
+        buf.resize(len, 0);
+    }
+}
+
 fn pack_pbr_to_argb(
     pbr: &PbrTextureSet,
-    has_emissive: bool,
-    has_normal: bool,
+    pack: PackMask,
     has_height: bool,
     out_base: &mut [u32],
     out_aorm: &mut [u32],
@@ -826,15 +844,17 @@ fn pack_pbr_to_argb(
 
     let srgb_lut = linear_to_srgb_sqrt_lut();
     parallel_for(n, 4096, |i0, i1| unsafe {
-        let db = bp as *mut u32;
-        for i in i0..i1 {
-            let c = bc[i];
-            let r = u8_norm(linear_to_srgb_with_lut(c[0], srgb_lut));
-            let g = u8_norm(linear_to_srgb_with_lut(c[1], srgb_lut));
-            let b = u8_norm(linear_to_srgb_with_lut(c[2], srgb_lut));
-            *db.add(i) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        if pack.base {
+            let db = bp as *mut u32;
+            for i in i0..i1 {
+                let c = bc[i];
+                let r = u8_norm(linear_to_srgb_with_lut(c[0], srgb_lut));
+                let g = u8_norm(linear_to_srgb_with_lut(c[1], srgb_lut));
+                let b = u8_norm(linear_to_srgb_with_lut(c[2], srgb_lut));
+                *db.add(i) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
         }
-        if i0 < aorm_len {
+        if pack.aorm && i0 < aorm_len {
             let da = ap as *mut u32;
             let a1 = i1.min(aorm_len);
             if has_height {
@@ -855,7 +875,7 @@ fn pack_pbr_to_argb(
                 }
             }
         }
-        if has_emissive && i0 < em_len {
+        if pack.emissive && i0 < em_len {
             let de = ep as *mut u32;
             let e1 = i1.min(em_len);
             for i in i0..e1 {
@@ -866,7 +886,7 @@ fn pack_pbr_to_argb(
                 *de.add(i) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
             }
         }
-        if has_normal && i0 < nm_len {
+        if pack.normal && i0 < nm_len {
             let dn = np as *mut u32;
             let n1 = i1.min(nm_len);
             for i in i0..n1 {
@@ -1028,29 +1048,52 @@ impl MaterialGraphRunner {
             flags |= MAT_GRAPH_FLAG_HAS_NORMAL;
         }
 
-        self.cached_base.resize(px, 0);
-        self.cached_aorm.resize(px, 0);
+        let prev = if comparable && self.cached_base.len() == px { self.packed_outputs } else { None };
+        let prev_had_emissive = (self.cached_flags & MAT_GRAPH_FLAG_HAS_EMISSIVE) != 0 && self.cached_emissive.len() == px;
+        let prev_had_normal = (self.cached_flags & MAT_GRAPH_FLAG_HAS_NORMAL) != 0 && self.cached_normal.len() == px;
+        let pack = PackMask {
+            base: prev.is_none_or(|p| p[0] != output_keys[0]),
+            aorm: prev.is_none_or(|p| {
+                p[1] != output_keys[1] || p[2] != output_keys[2] || p[3] != output_keys[3] || p[5] != output_keys[5]
+            }),
+            emissive: has_emissive && prev.is_none_or(|p| !prev_had_emissive || p[6] != output_keys[6]),
+            normal: has_normal && prev.is_none_or(|p| !prev_had_normal || p[4] != output_keys[4] || p[3] != output_keys[3]),
+        };
+
+        if pack.base {
+            ensure_len_for_pack(&mut self.cached_base, px, pbr.base_color.data.len());
+        }
+        if pack.aorm {
+            let aorm_src = pbr.ao.data.len().min(pbr.roughness.data.len()).min(pbr.metallic.data.len());
+            let aorm_src = if graph.out_height.is_some() { aorm_src.min(pbr.height.data.len()) } else { aorm_src };
+            ensure_len_for_pack(&mut self.cached_aorm, px, aorm_src);
+        }
         if has_emissive {
-            self.cached_emissive.resize(px, 0);
+            if pack.emissive {
+                ensure_len_for_pack(&mut self.cached_emissive, px, pbr.emissive.data.len());
+            }
         } else {
             self.cached_emissive.clear();
         }
         if has_normal {
-            self.cached_normal.resize(px, 0);
+            if pack.normal {
+                ensure_len_for_pack(&mut self.cached_normal, px, pbr.normal.data.len());
+            }
         } else {
             self.cached_normal.clear();
         }
 
-        pack_pbr_to_argb(
-            &pbr,
-            has_emissive,
-            has_normal,
-            graph.out_height.is_some(),
-            &mut self.cached_base,
-            &mut self.cached_aorm,
-            &mut self.cached_emissive,
-            &mut self.cached_normal,
-        );
+        if pack.base || pack.aorm || pack.emissive || pack.normal {
+            pack_pbr_to_argb(
+                &pbr,
+                pack,
+                graph.out_height.is_some(),
+                &mut self.cached_base,
+                &mut self.cached_aorm,
+                &mut self.cached_emissive,
+                &mut self.cached_normal,
+            );
+        }
 
         self.packed_outputs = comparable.then_some(output_keys);
         self.cached_flags = flags;
@@ -1143,6 +1186,14 @@ mod tests {
         runner.eval_sync(sz, &descs, outputs, &mut base, &mut aorm, &mut em, &mut nrm);
         assert_eq!(runner.stats().nodes_evaluated, 1, "Only edited downstream HeightToNormal should re-evaluate");
         assert_eq!(runner.stats().nodes_reused, 5, "All 5 upstream/sibling nodes must be reused from DAG cache");
+
+        // Partial output repacking must match a cold evaluation bit-for-bit across all maps.
+        let mut cold = MaterialGraphRunner::default();
+        let (mut cbase, mut caorm, mut cem, mut cnrm) = (vec![0u32; px], vec![0u32; px], vec![0u32; px], vec![0u32; px]);
+        cold.eval_sync(sz, &descs, outputs, &mut cbase, &mut caorm, &mut cem, &mut cnrm);
+        assert_eq!(base, cbase);
+        assert_eq!(aorm, caorm);
+        assert_eq!(nrm, cnrm);
     }
 
     #[test]

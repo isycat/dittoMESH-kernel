@@ -19,7 +19,7 @@
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::carry::Carry;
-use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
+use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::dirty::DirtyFlags;
 use crate::edit::EditResult;
 use crate::edit_b5;
@@ -1066,9 +1066,19 @@ pub fn separate_by_loose_parts(mesh: &Mesh) -> Vec<Mesh> {
         let r = find(&mut parent, mesh.geom.tri_indices[t * 3]);
         groups.entry(r).or_default().push(t);
     }
+    let mut vert_remap = vec![0u32; vc];
+    let mut vert_stamp = vec![0u32; vc];
+    let mut stamp = 0u32;
     let mut out = Vec::with_capacity(groups.len());
     for (gi, (_, tris)) in groups.into_iter().enumerate() {
-        out.push(extract_submesh(mesh, &format!("{}_part_{gi}", mesh.name), &tris));
+        out.push(extract_submesh_stamped(
+            mesh,
+            &format!("{}_part_{gi}", mesh.name),
+            &tris,
+            &mut vert_remap,
+            &mut vert_stamp,
+            &mut stamp,
+        ));
     }
     out
 }
@@ -1089,38 +1099,82 @@ pub fn separate_by_material(mesh: &Mesh) -> Vec<Mesh> {
     }
     let mut keys: Vec<u32> = groups.keys().copied().collect();
     keys.sort_unstable();
+    let vc = mesh.geom.vertex_count();
+    let mut vert_remap = vec![0u32; vc];
+    let mut vert_stamp = vec![0u32; vc];
+    let mut stamp = 0u32;
     keys.into_iter()
-        .map(|k| extract_submesh(mesh, &format!("{}_mat_{k}", mesh.name), &groups[&k]))
+        .map(|k| {
+            extract_submesh_stamped(
+                mesh,
+                &format!("{}_mat_{k}", mesh.name),
+                &groups[&k],
+                &mut vert_remap,
+                &mut vert_stamp,
+                &mut stamp,
+            )
+        })
         .collect()
 }
 
-fn extract_submesh(src: &Mesh, name: &str, tris: &[usize]) -> Mesh {
-    let mut map: DetHashMap<u32, u32> = det_map_with_capacity(tris.len());
+fn extract_submesh_stamped(
+    src: &Mesh,
+    name: &str,
+    tris: &[usize],
+    vert_remap: &mut [u32],
+    vert_stamp: &mut [u32],
+    stamp: &mut u32,
+) -> Mesh {
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        vert_stamp.fill(0);
+        *stamp = 1;
+    }
+    let cur = *stamp;
     let mut pos = Vec::with_capacity(tris.len() * 3);
     let mut idx = Vec::with_capacity(tris.len() * 3);
     for &t in tris {
         let tb = t * 3;
         for k in 0..3 {
-            let ov = src.geom.tri_indices[tb + k];
-            let nv = *map.entry(ov).or_insert_with(|| {
+            let ou = src.geom.tri_indices[tb + k] as usize;
+            let nv = if vert_stamp[ou] == cur {
+                vert_remap[ou]
+            } else {
                 let id = (pos.len() / 3) as u32;
-                let ou = ov as usize;
+                vert_stamp[ou] = cur;
+                vert_remap[ou] = id;
                 pos.push(src.geom.px[ou]);
                 pos.push(src.geom.py[ou]);
                 pos.push(src.geom.pz[ou]);
                 id
-            });
+            };
             idx.push(nv);
         }
     }
     Mesh::from_triangles(name.to_string(), &pos, &idx)
 }
 
+fn extract_submesh(src: &Mesh, name: &str, tris: &[usize]) -> Mesh {
+    let vc = src.geom.vertex_count();
+    let mut vert_remap = vec![0u32; vc];
+    let mut vert_stamp = vec![0u32; vc];
+    let mut stamp = 0u32;
+    extract_submesh_stamped(src, name, tris, &mut vert_remap, &mut vert_stamp, &mut stamp)
+}
+
 /// **Mesh → Merge (`M`) → At Center / At Cursor / At Point**: collapses all selected vertices into one vertex at `target`!
 pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult {
     mesh.ensure_topology();
-    let sel: Vec<u32> = mesh.attrs.vert_select.iter_ones().collect();
-    if sel.len() < 2 {
+    let sel_count = mesh.attrs.vert_select.count_ones();
+    let Some(keep_u32) = mesh.attrs.vert_select.iter_ones().next() else {
+        return EditResult {
+            vert_count: mesh.geom.vertex_count() as u32,
+            edge_count: mesh.topo.as_ref().unwrap().live_edge_count() as u32,
+            face_count: mesh.topo.as_ref().unwrap().live_face_count() as u32,
+            tri_count: mesh.geom.tri_count() as u32,
+        };
+    };
+    if sel_count < 2 {
         return EditResult {
             vert_count: mesh.geom.vertex_count() as u32,
             edge_count: mesh.topo.as_ref().unwrap().live_edge_count() as u32,
@@ -1129,8 +1183,8 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
         };
     }
     let mut carry = Carry::welding(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
-    let keep = sel[0] as usize;
-    let is_sel: DetHashSet<u32> = sel.iter().copied().collect();
+    let keep = keep_u32 as usize;
+    let vert_select = &mesh.attrs.vert_select;
     let mut verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
         .collect();
@@ -1142,7 +1196,7 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
     for (f, p) in polys {
         let mut cleaned = Vec::with_capacity(p.len());
         for v in p {
-            let rv = if is_sel.contains(&v) { keep as u32 } else { v };
+            let rv = if vert_select.get(v as usize) { keep_u32 } else { v };
             if cleaned.last().copied() != Some(rv) {
                 cleaned.push(rv);
             }
@@ -1165,14 +1219,14 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
     let mut kept = Vec::with_capacity(verts.len());
     let mut compact_v = Vec::with_capacity(verts.len());
     for (v, &pt) in verts.iter().enumerate() {
-        if v == keep || !is_sel.contains(&(v as u32)) {
+        if v == keep || !vert_select.get(v) {
             remap[v] = compact_v.len() as u32;
             compact_v.push(pt);
             kept.push(v as u32);
         }
     }
     carry.keep_verts(&kept);
-    carry.weld((0..verts.len() as u32).map(|v| remap[if is_sel.contains(&v) { keep } else { v as usize }]).collect());
+    carry.weld((0..verts.len()).map(|v| remap[if vert_select.get(v) { keep } else { v }]).collect());
     carry.faces_from(from);
     let remapped_polys: Vec<Vec<u32>> = new_polys
         .into_iter()

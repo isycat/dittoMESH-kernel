@@ -1115,45 +1115,45 @@ pub fn inset_faces_ex(
 /// Stitches cancelled directed boundary half-edges into closed polygon loops,
 /// handling pinch vertices with multiple outgoing edges cleanly without dropping loops.
 pub(crate) fn stitch_boundary_loops(dir_edges: &DetHashSet<(u32, u32)>) -> Vec<Vec<u32>> {
-    let mut adj: DetHashMap<u32, Vec<u32>> = DetHashMap::default();
-    for &(a, b) in dir_edges {
-        adj.entry(a).or_default().push(b);
+    if dir_edges.is_empty() {
+        return Vec::new();
     }
-    for outs in adj.values_mut() {
-        outs.sort_unstable();
-    }
-    let mut used: DetHashSet<(u32, u32)> = det_set_with_capacity(dir_edges.len());
-    let mut keys: Vec<u32> = adj.keys().copied().collect();
-    keys.sort_unstable();
+    let mut edges: Vec<(u32, u32)> = dir_edges.iter().copied().collect();
+    edges.sort_unstable();
+    let ne = edges.len();
+    let mut used = vec![false; ne];
     let mut loops = Vec::new();
-    for start in keys {
-        loop {
-            let first_next = adj
-                .get(&start)
-                .and_then(|outs| outs.iter().copied().find(|&b| !used.contains(&(start, b))));
-            let Some(mut next) = first_next else { break };
-            let mut loop_v = vec![start];
-            used.insert((start, next));
-            let mut cur = next;
-            let mut steps = 0usize;
-            let limit = dir_edges.len() + 1;
-            while cur != start && steps < limit {
-                loop_v.push(cur);
-                let Some(n) = adj
-                    .get(&cur)
-                    .and_then(|outs| outs.iter().copied().find(|&b| !used.contains(&(cur, b))))
-                else {
-                    break;
-                };
-                used.insert((cur, n));
-                cur = n;
-                next = n;
-                steps += 1;
+    let find_unused = |v: u32, edges: &[(u32, u32)], used: &[bool]| -> Option<usize> {
+        let mut idx = edges.partition_point(|&(a, _)| a < v);
+        while idx < edges.len() && edges[idx].0 == v {
+            if !used[idx] {
+                return Some(idx);
             }
-            let _ = next;
-            if cur == start && loop_v.len() >= 3 {
-                loops.push(loop_v);
-            }
+            idx += 1;
+        }
+        None
+    };
+    for start_idx in 0..ne {
+        if used[start_idx] {
+            continue;
+        }
+        let (start, first_next) = edges[start_idx];
+        used[start_idx] = true;
+        let mut loop_v = vec![start];
+        let mut cur = first_next;
+        let mut steps = 0usize;
+        let limit = ne + 1;
+        while cur != start && steps < limit {
+            loop_v.push(cur);
+            let Some(ei) = find_unused(cur, &edges, &used) else {
+                break;
+            };
+            used[ei] = true;
+            cur = edges[ei].1;
+            steps += 1;
+        }
+        if cur == start && loop_v.len() >= 3 {
+            loops.push(loop_v);
         }
     }
     loops
@@ -2229,7 +2229,8 @@ fn same_cyclic_orientation(a: &[u32], b: &[u32]) -> bool {
 
 fn weld_spatial_vertex(
     welded_pos: &mut Vec<[f32; 3]>,
-    grid: &mut DetHashMap<(i32, i32, i32), Vec<u32>>,
+    grid_head: &mut DetHashMap<(i32, i32, i32), u32>,
+    grid_next: &mut Vec<u32>,
     p: [f32; 3],
     inv_cell: f32,
     weld_tol2: f32,
@@ -2242,13 +2243,15 @@ fn weld_spatial_vertex(
     for dx in -1..=1 {
         for dy in -1..=1 {
             for dz in -1..=1 {
-                if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                    for &vid in bucket {
+                if let Some(&head) = grid_head.get(&(cx + dx, cy + dy, cz + dz)) {
+                    let mut vid = head;
+                    while vid != NONE {
                         let d2 = dist_sq(welded_pos[vid as usize], p);
                         if d2 <= best_d2 {
                             best_d2 = d2;
                             best_id = vid;
                         }
+                        vid = grid_next[vid as usize];
                     }
                 }
             }
@@ -2259,7 +2262,8 @@ fn weld_spatial_vertex(
     } else {
         let id = welded_pos.len() as u32;
         welded_pos.push(p);
-        grid.entry((cx, cy, cz)).or_default().push(id);
+        let prev = grid_head.insert((cx, cy, cz), id).unwrap_or(NONE);
+        grid_next.push(prev);
         id
     }
 }
@@ -2311,7 +2315,8 @@ fn symmetrize_radial(
     let weld_tol2 = weld_tol * weld_tol;
     let inv_cell = 1.0 / weld_tol;
     let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
-    let mut grid: DetHashMap<(i32, i32, i32), Vec<u32>> = det_map_with_capacity(positions.len());
+    let mut grid_head: DetHashMap<(i32, i32, i32), u32> = det_map_with_capacity(positions.len());
+    let mut grid_next: Vec<u32> = Vec::with_capacity(positions.len());
 
     let mut parts: Vec<Weights> = Vec::with_capacity(positions.len());
     let mut out_polys: Vec<Option<(Vec<u32>, u32)>> = Vec::with_capacity(wedge_polys.len() * radial_count as usize);
@@ -2329,7 +2334,7 @@ fn symmetrize_radial(
                 } else {
                     from_radial_frame(radial_axis, c * u - s * v, s * u + c * v, w)
                 };
-                let vid = weld_spatial_vertex(&mut welded_pos, &mut grid, rp, inv_cell, weld_tol2);
+                let vid = weld_spatial_vertex(&mut welded_pos, &mut grid_head, &mut grid_next, rp, inv_cell, weld_tol2);
                 if vid as usize == parts.len() {
                     parts.push(on_outline(&positions, &polys[*source], pt));
                 }

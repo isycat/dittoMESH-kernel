@@ -401,6 +401,9 @@ impl MaskStack {
                 mask.iter_mut().zip(bitmap.row(y, x, x + run.len())).for_each(|(value, [painted])| *value = *painted);
             }
             for fx in self.active_effects() {
+                if fx.opacity <= 1e-6 {
+                    continue;
+                }
                 let top = if let MaskEffectOp::Filter(filter) = &fx.op {
                     let mut filtered = mask;
                     filter.apply_gray_lane(&mut filtered[..run.len()]);

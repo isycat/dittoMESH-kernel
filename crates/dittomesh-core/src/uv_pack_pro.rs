@@ -309,6 +309,13 @@ struct IslandMask {
     span_y: usize,
     span_x0: usize,
     span_mask: u64,
+    /// Second solid horizontal span on a different row (`span2_mask == 0` when none) for concave/tall skip!
+    span2_y: usize,
+    span2_x0: usize,
+    span2_mask: u64,
+    /// Up to 4 distinct `(row_y, leftmost_set_x)` probes for O(1) `row_first_free` row-skip and `ox` jump.
+    free_probes: [(usize, usize); 4],
+    free_probe_count: usize,
     /// Precomputed bottom-left corner mass score for rank-0 orientation choice.
     corner_score: usize,
 }
@@ -328,6 +335,85 @@ fn set_bit_span(row: &mut [u64], x0: usize, x1_incl: usize) {
         }
         row[w1] |= hi_mask;
     }
+}
+
+#[inline(always)]
+fn rasterize_tri_conservative(
+    rows: &mut [u64],
+    wpr: usize,
+    w_max: isize,
+    h_max: isize,
+    p: [[f32; 2]; 3],
+) {
+    let y_min_f = p[0][1].min(p[1][1]).min(p[2][1]);
+    let y_max_f = p[0][1].max(p[1][1]).max(p[2][1]);
+    let min_y = (y_min_f.floor() as isize).clamp(0, h_max);
+    let max_y = ((y_max_f - 1e-4).floor() as isize).clamp(min_y, h_max);
+    if min_y == max_y {
+        let y0 = min_y as f32;
+        let y1 = y0 + 1.0;
+        if y_min_f >= y0 && y_max_f <= y1 {
+            let sx_min = p[0][0].min(p[1][0]).min(p[2][0]);
+            let sx_max = p[0][0].max(p[1][0]).max(p[2][0]);
+            let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
+            let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
+            let row = &mut rows[(min_y as usize) * wpr..(min_y as usize + 1) * wpr];
+            if x0 == x1 {
+                row[x0 >> 6] |= 1u64 << (x0 & 63);
+            } else {
+                set_bit_span(row, x0, x1);
+            }
+            if x1 != (sx_max.floor() as isize).clamp(0, w_max) as usize {
+                let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
+                row[cx >> 6] |= 1u64 << (cx & 63);
+            }
+            return;
+        }
+    }
+    let edges: [(f32, f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
+        let a = p[k];
+        let b = p[(k + 1) % 3];
+        let dy = b[1] - a[1];
+        let has_dy = dy.abs() > 1e-6;
+        let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
+        let (x_lo, x_hi) = if a[0] < b[0] { (a[0], b[0]) } else { (b[0], a[0]) };
+        (a[0], a[1], x_lo, x_hi, a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
+    });
+    for cy in min_y..=max_y {
+        // Exact conservative strip rasterization over [cy, cy + 1]: guarantees sharp acute tips and
+        // thin diagonal triangles never poke outside their occupancy mask or violate tight margins!
+        let y0 = cy as f32;
+        let y1 = y0 + 1.0;
+        let mut sx_min = f32::INFINITY;
+        let mut sx_max = f32::NEG_INFINITY;
+        for &(ax, ay, x_lo, x_hi, lo, hi, slope_x, has_dy) in &edges {
+            if ay >= y0 && ay <= y1 {
+                sx_min = sx_min.min(ax);
+                sx_max = sx_max.max(ax);
+            }
+            if has_dy {
+                if lo <= y0 && hi >= y0 {
+                    let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
+                    sx_min = sx_min.min(x);
+                    sx_max = sx_max.max(x);
+                }
+                if lo <= y1 && hi >= y1 {
+                    let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
+                    sx_min = sx_min.min(x);
+                    sx_max = sx_max.max(x);
+                }
+            }
+        }
+        if sx_min <= sx_max {
+            let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
+            let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
+            let base = (cy as usize) * wpr;
+            set_bit_span(&mut rows[base..base + wpr], x0, x1);
+        }
+    }
+    let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
+    let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
+    rows[cy * wpr + (cx >> 6)] |= 1u64 << (cx & 63);
 }
 
 const PROXY_TRI_THRESHOLD: usize = 4096;
@@ -365,49 +451,7 @@ fn build_dense_island_proxy(
                     (raw[0] * s + raw[1] * c - min0.1) * scale,
                 ];
             }
-            let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
-            let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
-            let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
-                let a = p[k];
-                let b = p[(k + 1) % 3];
-                let dy = b[1] - a[1];
-                let has_dy = dy.abs() > 1e-6;
-                let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
-                (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
-            });
-            for cy in min_y..=max_y {
-                let y0 = cy as f32;
-                let y1 = y0 + 1.0;
-                let mut sx_min = f32::INFINITY;
-                let mut sx_max = f32::NEG_INFINITY;
-                for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
-                    if ay >= y0 && ay <= y1 {
-                        sx_min = sx_min.min(ax);
-                        sx_max = sx_max.max(ax);
-                    }
-                    if has_dy {
-                        let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
-                        if lo <= y0 && hi >= y0 {
-                            let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
-                            sx_min = sx_min.min(x);
-                            sx_max = sx_max.max(x);
-                        }
-                        if lo <= y1 && hi >= y1 {
-                            let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
-                            sx_min = sx_min.min(x);
-                            sx_max = sx_max.max(x);
-                        }
-                    }
-                }
-                if sx_min <= sx_max {
-                    let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
-                    let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
-                    set_bit_span(&mut dst[(cy as usize) * wpr..(cy as usize + 1) * wpr], x0, x1);
-                }
-            }
-            let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
-            let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
-            dst[cy * wpr + (cx >> 6)] |= 1u64 << (cx & 63);
+            rasterize_tri_conservative(dst, wpr, w_max, h_max, p);
         }
     };
 
@@ -513,52 +557,7 @@ fn rasterize_exact_island_mask(
             [m00 * raw_tri[1][0] + m01 * raw_tri[1][1] + tx, m10 * raw_tri[1][0] + m11 * raw_tri[1][1] + ty],
             [m00 * raw_tri[2][0] + m01 * raw_tri[2][1] + tx, m10 * raw_tri[2][0] + m11 * raw_tri[2][1] + ty],
         ];
-        let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
-        let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
-        let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
-            let a = p[k];
-            let b = p[(k + 1) % 3];
-            let dy = b[1] - a[1];
-            let has_dy = dy.abs() > 1e-6;
-            let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
-            (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
-        });
-        for cy in min_y..=max_y {
-            // Exact conservative strip rasterization over [cy, cy + 1]: guarantees sharp acute tips and
-            // thin diagonal triangles never poke outside their occupancy mask or violate tight margins!
-            let y0 = cy as f32;
-            let y1 = y0 + 1.0;
-            let mut sx_min = f32::INFINITY;
-            let mut sx_max = f32::NEG_INFINITY;
-            for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
-                if ay >= y0 && ay <= y1 {
-                    sx_min = sx_min.min(ax);
-                    sx_max = sx_max.max(ax);
-                }
-                if has_dy {
-                    let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
-                    if lo <= y0 && hi >= y0 {
-                        let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
-                        sx_min = sx_min.min(x);
-                        sx_max = sx_max.max(x);
-                    }
-                    if lo <= y1 && hi >= y1 {
-                        let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
-                        sx_min = sx_min.min(x);
-                        sx_max = sx_max.max(x);
-                    }
-                }
-            }
-            if sx_min <= sx_max {
-                let x0 = (sx_min.floor() as isize).clamp(0, w_max) as usize;
-                let x1 = ((sx_max - 1e-4).floor() as isize).clamp(x0 as isize, w_max) as usize;
-                let base = (cy as usize) * words_per_row;
-                set_bit_span(&mut rows[base..base + words_per_row], x0, x1);
-            }
-        }
-        let cx = (((p[0][0] + p[1][0] + p[2][0]) * (1.0 / 3.0)).floor() as isize).clamp(0, w_max) as usize;
-        let cy = (((p[0][1] + p[1][1] + p[2][1]) * (1.0 / 3.0)).floor() as isize).clamp(0, h_max) as usize;
-        rows[cy * words_per_row + (cx >> 6)] |= 1u64 << (cx & 63);
+        rasterize_tri_conservative(&mut rows, words_per_row, w_max, h_max, p);
     };
 
     if let Some(ptris) = proxy_tris {
@@ -575,6 +574,8 @@ fn rasterize_exact_island_mask(
     let mut non_empty = Vec::with_capacity(h);
     let mut best_probe = (0usize, 0usize, 0u64, 0u32);
     let mut best_span = (0usize, 0usize, 0usize); // (y, x0, len)
+    let mut second_span = (0usize, 0usize, 0usize); // (y, x0, len) on a row != best_span.0
+    let mut row_first_x = vec![usize::MAX; h];
     let mut corner_moment = 0usize;
     let mut total_bits = 1usize;
 
@@ -583,10 +584,14 @@ fn rasterize_exact_island_mask(
         let mut any = false;
         let mut cur_run_x0 = 0usize;
         let mut cur_run_len = 0usize;
+        let mut row_best_span = (0usize, 0usize); // (x0, len)
         for mw in 0..words_per_row {
             let bits = rows[base + mw];
             if bits != 0 {
-                any = true;
+                if !any {
+                    row_first_x[my] = (mw << 6) + bits.trailing_zeros() as usize;
+                    any = true;
+                }
                 let pop = bits.count_ones();
                 if pop > best_probe.3 {
                     best_probe = (my, mw, bits, pop);
@@ -600,8 +605,8 @@ fn rasterize_exact_island_mask(
                     cur_run_x0 = mw << 6;
                 }
                 cur_run_len += 64;
-                if cur_run_len > best_span.2 {
-                    best_span = (my, cur_run_x0, cur_run_len);
+                if cur_run_len > row_best_span.1 {
+                    row_best_span = (cur_run_x0, cur_run_len);
                 }
             } else if bits == 0 {
                 cur_run_len = 0;
@@ -626,12 +631,20 @@ fn rasterize_exact_island_mask(
                         cur_run_x0 = (mw << 6) + b;
                     }
                     cur_run_len += ones;
-                    if cur_run_len > best_span.2 {
-                        best_span = (my, cur_run_x0, cur_run_len);
+                    if cur_run_len > row_best_span.1 {
+                        row_best_span = (cur_run_x0, cur_run_len);
                     }
                     b += ones;
                 }
             }
+        }
+        if row_best_span.1 > best_span.2 {
+            if best_span.2 > 0 {
+                second_span = best_span;
+            }
+            best_span = (my, row_best_span.0, row_best_span.1);
+        } else if row_best_span.1 > second_span.2 && my != best_span.0 {
+            second_span = (my, row_best_span.0, row_best_span.1);
         }
         if any {
             non_empty.push(my);
@@ -639,6 +652,33 @@ fn rasterize_exact_island_mask(
     }
     let span_len = best_span.2.min(64).max(1);
     let span_mask = if span_len >= 64 { !0u64 } else { (1u64 << span_len) - 1 };
+    let (span2_y, span2_x0, span2_mask) = if second_span.2 >= 2 {
+        let l2 = second_span.2.min(64);
+        let m2 = if l2 >= 64 { !0u64 } else { (1u64 << l2) - 1 };
+        (second_span.0, second_span.1, m2)
+    } else {
+        (0, 0, 0)
+    };
+    let mut free_probes = [(0usize, 0usize); 4];
+    let mut free_probe_count = 0usize;
+    let mut add_free_probe = |ry: usize| {
+        if ry >= h || row_first_x[ry] == usize::MAX || free_probe_count >= 4 {
+            return;
+        }
+        for k in 0..free_probe_count {
+            if free_probes[k].0 == ry {
+                return;
+            }
+        }
+        free_probes[free_probe_count] = (ry, row_first_x[ry]);
+        free_probe_count += 1;
+    };
+    if !non_empty.is_empty() {
+        add_free_probe(best_span.0);
+        add_free_probe(best_probe.0);
+        add_free_probe(non_empty[0]);
+        add_free_probe(non_empty[non_empty.len() - 1]);
+    }
     let corner_score = w.max(h) * 8 + (corner_moment * 4) / total_bits;
 
     // Check densest row first, then top/bottom/mid, then remainder for ultra-fast collision reject!
@@ -671,30 +711,37 @@ fn rasterize_exact_island_mask(
         span_y: best_span.0,
         span_x0: best_span.1,
         span_mask,
+        span2_y,
+        span2_x0,
+        span2_mask,
+        free_probes,
+        free_probe_count,
         corner_score,
     })
 }
 
-/// Checks the island's longest solid horizontal span at `(ox, oy)` in 1 CPU cycle:
+/// Checks a contiguous solid horizontal span `(span_y, span_x0, span_mask)` at `(ox, oy)` in 1 CPU cycle:
 /// returns `0` if the span is completely free, or `skip >= 1` guaranteed-impossible horizontal cells to jump!
 /// Combines leading-zero jump across the span with trailing-ones warp across contiguous occupied runs (up to 64 cells!).
 #[inline(always)]
-fn solid_span_skip<const GRID: usize, const WORDS: usize>(
+fn solid_span_skip_at<const GRID: usize, const WORDS: usize>(
     occ: &[[u64; WORDS]; GRID],
-    mask: &IslandMask,
+    span_y: usize,
+    span_x0: usize,
+    span_mask: u64,
     ox: usize,
     oy: usize,
 ) -> usize {
-    let p = ox + mask.span_x0;
+    let p = ox + span_x0;
     let w = p >> 6;
     let b = p & 63;
-    let row = &occ[oy + mask.span_y];
+    let row = &occ[oy + span_y];
     let window = if b == 0 {
         row[w]
     } else {
         (row[w] >> b) | if w + 1 < WORDS { row[w + 1] << (64 - b) } else { 0 }
     };
-    let hit = window & mask.span_mask;
+    let hit = window & span_mask;
     if hit == 0 {
         0
     } else {
@@ -706,6 +753,16 @@ fn solid_span_skip<const GRID: usize, const WORDS: usize>(
         };
         jump + extra
     }
+}
+
+#[inline(always)]
+fn solid_span_skip<const GRID: usize, const WORDS: usize>(
+    occ: &[[u64; WORDS]; GRID],
+    mask: &IslandMask,
+    ox: usize,
+    oy: usize,
+) -> usize {
+    solid_span_skip_at(occ, mask.span_y, mask.span_x0, mask.span_mask, ox, oy)
 }
 
 #[inline(always)]
@@ -1054,6 +1111,40 @@ fn measure_island_at_angle(tris: &[u32], corner_uvs: &[[f32; 2]], ang: f32) -> (
     ((min_u, min_v), ((max_u - min_u).max(1e-5), (max_v - min_v).max(1e-5)), area_uv)
 }
 
+fn measure_island_at_4_angles(
+    tris: &[u32],
+    corner_uvs: &[[f32; 2]],
+    angs: [f32; 4],
+) -> ([(f32, f32); 4], [(f32, f32); 4], f32) {
+    let sc: [(f32, f32); 4] = std::array::from_fn(|k| angs[k].sin_cos());
+    let mut min_u = [f32::INFINITY; 4];
+    let mut min_v = [f32::INFINITY; 4];
+    let mut max_u = [f32::NEG_INFINITY; 4];
+    let mut max_v = [f32::NEG_INFINITY; 4];
+    let mut area_uv = 0.0f32;
+    for &ti in tris {
+        let tb = ti as usize * 3;
+        let p = [corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]];
+        for q in p {
+            let q0 = q[0];
+            let q1 = q[1];
+            for k in 0..4 {
+                let (s, c) = sc[k];
+                let u = q0 * c - q1 * s;
+                let v = q0 * s + q1 * c;
+                min_u[k] = min_u[k].min(u);
+                min_v[k] = min_v[k].min(v);
+                max_u[k] = max_u[k].max(u);
+                max_v[k] = max_v[k].max(v);
+            }
+        }
+        area_uv += 0.5 * ((p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1])).abs();
+    }
+    let mins = std::array::from_fn(|k| (min_u[k], min_v[k]));
+    let dims = std::array::from_fn(|k| ((max_u[k] - min_u[k]).max(1e-5), (max_v[k] - min_v[k]).max(1e-5)));
+    (mins, dims, area_uv)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackScoreMode {
     SquareEnvelope,
@@ -1088,12 +1179,64 @@ fn first_success<T: Send>(attempts: usize, run: impl Fn(usize, &dyn Fn() -> bool
     winner.into_inner().unwrap().map(|(_, result)| result)
 }
 
+const MODE_SQUARE_ENVELOPE: u8 = 0;
+const MODE_BOTTOM_LEFT_TIGHT: u8 = 1;
+const MODE_PERIMETER_COMPACT: u8 = 2;
+const MODE_BOUNDING_AREA: u8 = 3;
+const MODE_DIAGONAL_GRAVITY: u8 = 4;
+const MODE_CONTACT_NEST: u8 = 5;
+const MODE_WAVEFRONT: u8 = 6;
+
 /// Runs one greedy exact-shape placement pass over `order` using `mode`.
 /// Returns `Ok(placements)` on success, or `Err((placed_count, failing_island_idx))` for Guided Local Search!
 #[allow(clippy::too_many_arguments)]
 fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     order: &[usize],
     mode: PackScoreMode,
+    masks_per_island: &[Vec<(usize, u8, IslandMask)>],
+    geoms: &[IslandGeom],
+    scale: f32,
+    margin_cells: usize,
+    grid_w: usize,
+    grid_h: usize,
+    cell_to_u: f32,
+    cell_to_v: f32,
+    usable_w: f32,
+    usable_h: f32,
+    outrun: &dyn Fn() -> bool,
+) -> Result<Vec<IslandPlacement>, (usize, usize)> {
+    macro_rules! dispatch {
+        ($m:expr) => {
+            run_single_strategy_mode::<GRID, WORDS, { $m }>(
+                order,
+                masks_per_island,
+                geoms,
+                scale,
+                margin_cells,
+                grid_w,
+                grid_h,
+                cell_to_u,
+                cell_to_v,
+                usable_w,
+                usable_h,
+                outrun,
+            )
+        };
+    }
+    match mode {
+        PackScoreMode::SquareEnvelope => dispatch!(MODE_SQUARE_ENVELOPE),
+        PackScoreMode::BottomLeftTight => dispatch!(MODE_BOTTOM_LEFT_TIGHT),
+        PackScoreMode::PerimeterCompact => dispatch!(MODE_PERIMETER_COMPACT),
+        PackScoreMode::BoundingArea => dispatch!(MODE_BOUNDING_AREA),
+        PackScoreMode::DiagonalGravity => dispatch!(MODE_DIAGONAL_GRAVITY),
+        PackScoreMode::ContactNest => dispatch!(MODE_CONTACT_NEST),
+        PackScoreMode::Wavefront => dispatch!(MODE_WAVEFRONT),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_strategy_mode<const GRID: usize, const WORDS: usize, const MODE: u8>(
+    order: &[usize],
     masks_per_island: &[Vec<(usize, u8, IslandMask)>],
     geoms: &[IslandGeom],
     scale: f32,
@@ -1132,27 +1275,34 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
                 }
                 continue;
             }
-            let is_contact = mode == PackScoreMode::ContactNest;
-            for oy in 0..=max_y {
+            let min_nw = used_w.max(mask.w);
+            let probes = &mask.free_probes[..mask.free_probe_count];
+            let has_span2 = mask.span2_mask != 0;
+            'row: for oy in 0..=max_y {
                 let nh = used_h.max(oy + mask.h);
-                let min_nw = used_w.max(mask.w);
-                let row_lb = match mode {
-                    PackScoreMode::SquareEnvelope => min_nw.max(nh) * 16 + oy * 2,
-                    PackScoreMode::BottomLeftTight => (oy + mask.h) * 8 + oy,
-                    PackScoreMode::PerimeterCompact => (min_nw + nh) * 8 + oy,
-                    PackScoreMode::BoundingArea => min_nw * nh * 2 + oy,
-                    PackScoreMode::DiagonalGravity => (min_nw + nh) * 4 + oy * 2,
-                    PackScoreMode::ContactNest => (min_nw * nh * 2 + oy).saturating_sub(256),
-                    PackScoreMode::Wavefront => (oy + mask.h) * 9 + oy,
+                let row_lb = match MODE {
+                    MODE_SQUARE_ENVELOPE => min_nw.max(nh) * 16 + oy * 2,
+                    MODE_BOTTOM_LEFT_TIGHT => (oy + mask.h) * 8 + oy,
+                    MODE_PERIMETER_COMPACT => (min_nw + nh) * 8 + oy,
+                    MODE_BOUNDING_AREA => min_nw * nh * 2 + oy,
+                    MODE_DIAGONAL_GRAVITY => (min_nw + nh) * 4 + oy * 2,
+                    MODE_CONTACT_NEST => (min_nw * nh * 2 + oy).saturating_sub(256),
+                    _ => (oy + mask.h) * 9 + oy,
                 };
                 if row_lb >= best_score {
                     break;
                 }
-                let ff = row_first_free[oy + mask.span_y];
-                if ff >= grid_w {
-                    continue;
+                let mut ox = 0usize;
+                for &(py, px0) in probes {
+                    let ff = row_first_free[oy + py];
+                    if ff >= grid_w {
+                        continue 'row;
+                    }
+                    let req = ff.saturating_sub(px0);
+                    if req > ox {
+                        ox = req;
+                    }
                 }
-                let mut ox = ff.saturating_sub(mask.span_x0);
                 while ox <= max_x {
                     // 1-cycle solid-span `lzcnt` + `tzcnt` jump skips up to 64 occupied cells at once!
                     let skip = solid_span_skip(&occ_dilated, mask, ox, oy);
@@ -1160,24 +1310,39 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
                         ox += skip;
                         continue;
                     }
-                    let nw = used_w.max(ox + mask.w);
-                    let base_score = match mode {
-                        PackScoreMode::SquareEnvelope => nw.max(nh) * 16 + oy * 2 + ox,
-                        PackScoreMode::BottomLeftTight => (oy + mask.h) * 8 + oy + ox,
-                        PackScoreMode::PerimeterCompact => (nw + nh) * 8 + oy + ox,
-                        PackScoreMode::BoundingArea => nw * nh * 2 + oy + ox,
-                        PackScoreMode::DiagonalGravity => (nw + nh) * 4 + (ox + oy) * 2 + oy,
-                        PackScoreMode::ContactNest => nw * nh * 2 + oy + ox,
-                        PackScoreMode::Wavefront => (ox + mask.w).max(oy + mask.h) * 8 + (ox + mask.w) + (oy + mask.h) + oy,
-                    };
-                    if !is_contact && base_score >= best_score {
-                        break;
+                    if has_span2 {
+                        let skip2 = solid_span_skip_at(
+                            &occ_dilated,
+                            mask.span2_y,
+                            mask.span2_x0,
+                            mask.span2_mask,
+                            ox,
+                            oy,
+                        );
+                        if skip2 != 0 {
+                            ox += skip2;
+                            continue;
+                        }
                     }
-                    if is_contact && base_score.saturating_sub(256) >= best_score {
+                    let nw = used_w.max(ox + mask.w);
+                    let base_score = match MODE {
+                        MODE_SQUARE_ENVELOPE => nw.max(nh) * 16 + oy * 2 + ox,
+                        MODE_BOTTOM_LEFT_TIGHT => (oy + mask.h) * 8 + oy + ox,
+                        MODE_PERIMETER_COMPACT => (nw + nh) * 8 + oy + ox,
+                        MODE_BOUNDING_AREA => nw * nh * 2 + oy + ox,
+                        MODE_DIAGONAL_GRAVITY => (nw + nh) * 4 + (ox + oy) * 2 + oy,
+                        MODE_CONTACT_NEST => nw * nh * 2 + oy + ox,
+                        _ => (ox + mask.w).max(oy + mask.h) * 8 + (ox + mask.w) + (oy + mask.h) + oy,
+                    };
+                    if MODE == MODE_CONTACT_NEST {
+                        if base_score.saturating_sub(256) >= best_score {
+                            break;
+                        }
+                    } else if base_score >= best_score {
                         break;
                     }
                     if mask_fits(&occ_dilated, mask, ox, oy) {
-                        let score = if is_contact {
+                        let score = if MODE == MODE_CONTACT_NEST {
                             let c_bonus = contact_bonus(&occ_dilated, mask, ox, oy, grid_w, grid_h).min(128);
                             base_score.saturating_sub(c_bonus * 2)
                         } else {
@@ -1465,11 +1630,8 @@ pub fn pack_islands_exact_raster(
                     };
                     (min0, raw0, area_uv, min1, raw1, min2, raw2, min3, raw3, Some(proxy))
                 } else {
-                    let (min0, raw0, area_uv) = measure_island_at_angle(&isl.tris, corner_uvs, ang0);
-                    let (min1, raw1, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang1);
-                    let (min2, raw2, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang2);
-                    let (min3, raw3, _) = measure_island_at_angle(&isl.tris, corner_uvs, ang3);
-                    (min0, raw0, area_uv, min1, raw1, min2, raw2, min3, raw3, None)
+                    let (mins, dims, area_uv) = measure_island_at_4_angles(&isl.tris, corner_uvs, [ang0, ang1, ang2, ang3]);
+                    (mins[0], dims[0], area_uv, mins[1], dims[1], mins[2], dims[2], mins[3], dims[3], None)
                 };
             let td = td_scales.get(i).copied().unwrap_or(1.0);
             let sd0 = ((raw0.0 * td).max(1e-4), (raw0.1 * td).max(1e-4));
@@ -1944,37 +2106,62 @@ fn cut_island_seam_tree(
                 }
             }
         }
-        let mut cut_adj: Vec<Vec<(u32, usize)>> = vec![Vec::new(); nv];
+        // Flat CSR cut graph + O(1) degree-pruning (zero per-vertex heap Vecs and zero Vec::retain scans).
+        let mut cut_deg = vec![0u32; nv];
+        let mut cut_edge_count = 0usize;
         for (ei, e) in edges.iter().enumerate() {
             if !in_dual_tree[ei] {
-                cut_adj[e.u as usize].push((e.v, ei));
-                cut_adj[e.v as usize].push((e.u, ei));
+                cut_deg[e.u as usize] += 1;
+                cut_deg[e.v as usize] += 1;
+                cut_edge_count += 1;
             }
         }
-        let mut leaf_q: Vec<u32> = (0..nv).filter(|&v| cut_adj[v].len() == 1).map(|v| v as u32).collect();
+        let mut cut_off = vec![0u32; nv + 1];
+        for v in 0..nv {
+            cut_off[v + 1] = cut_off[v] + cut_deg[v];
+        }
+        let mut cut_adj = vec![(0u32, 0u32); cut_edge_count * 2];
+        let mut cut_cur = cut_off[..nv].to_vec();
+        let mut edge_in_cut = vec![false; edges.len()];
+        for (ei, e) in edges.iter().enumerate() {
+            if !in_dual_tree[ei] {
+                edge_in_cut[ei] = true;
+                let pu = cut_cur[e.u as usize] as usize;
+                cut_cur[e.u as usize] += 1;
+                cut_adj[pu] = (e.v, ei as u32);
+                let pv = cut_cur[e.v as usize] as usize;
+                cut_cur[e.v as usize] += 1;
+                cut_adj[pv] = (e.u, ei as u32);
+            }
+        }
+        let mut leaf_q: Vec<u32> = (0..nv).filter(|&v| cut_deg[v] == 1).map(|v| v as u32).collect();
         while let Some(leaf) = leaf_q.pop() {
             let lu = leaf as usize;
-            if cut_adj[lu].len() != 1 {
+            if cut_deg[lu] != 1 {
                 continue;
             }
-            let (nb, ei) = cut_adj[lu][0];
-            cut_adj[lu].clear();
-            let ns = &mut cut_adj[nb as usize];
-            ns.retain(|&(v, eid)| !(v == leaf && eid == ei));
-            if ns.len() == 1 {
-                leaf_q.push(nb);
+            let s = cut_off[lu] as usize;
+            let e = cut_off[lu + 1] as usize;
+            for &(nb, ei_u32) in &cut_adj[s..e] {
+                let ei = ei_u32 as usize;
+                if edge_in_cut[ei] {
+                    edge_in_cut[ei] = false;
+                    cut_deg[lu] = 0;
+                    let nbu = nb as usize;
+                    cut_deg[nbu] = cut_deg[nbu].saturating_sub(1);
+                    if cut_deg[nbu] == 1 {
+                        leaf_q.push(nb);
+                    }
+                    break;
+                }
             }
         }
         let mut seam_out: Vec<(u32, u32)> = Vec::new();
-        let mut edge_emitted = vec![false; edges.len()];
-        for nbs in &cut_adj {
-            for &(_, ei) in nbs {
-                if !edge_emitted[ei] && edges[ei].cnt >= 2 {
-                    edge_emitted[ei] = true;
-                    let ga = l2g[edges[ei].u as usize];
-                    let gb = l2g[edges[ei].v as usize];
-                    seam_out.push(if ga < gb { (ga, gb) } else { (gb, ga) });
-                }
+        for (ei, e) in edges.iter().enumerate() {
+            if edge_in_cut[ei] && e.cnt >= 2 {
+                let ga = l2g[e.u as usize];
+                let gb = l2g[e.v as usize];
+                seam_out.push(if ga < gb { (ga, gb) } else { (gb, ga) });
             }
         }
         if !seam_out.is_empty() {
@@ -3267,6 +3454,11 @@ mod tests {
             span_y: 0,
             span_x0: 0,
             span_mask: !0u64,
+            span2_y: 1,
+            span2_x0: 0,
+            span2_mask: 0xFFFFu64,
+            free_probes: [(0, 0), (1, 0), (0, 0), (0, 0)],
+            free_probe_count: 2,
             corner_score: 0,
         };
         for &(ox, oy) in &[(0usize, 0usize), (13usize, 5usize), (58usize, 2usize)] {

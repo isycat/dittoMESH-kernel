@@ -325,7 +325,18 @@ impl PackedPbrMaps {
 
     /// [`Self::sample_wrap`] for a run of texels, with the same results (including normals when present).
     /// Only decodes and filters the channels selected in `channels`.
-    fn sample_lanes(&self, u: &Lane, v: &Lane, len: usize, channels: u8, out: &mut [&mut Lane; 10], normal: Option<[&mut Lane; 3]>) {
+    /// When `const_v` is `Some(v0)`, all `len` lanes share the same V coordinate (e.g. unrotated UV fill rows),
+    /// skipping 64x redundant V wrapping and enabling a 2-tap horizontal fast path whenever `ty == 0`.
+    fn sample_lanes(
+        &self,
+        u: &Lane,
+        v: &Lane,
+        const_v: Option<f32>,
+        len: usize,
+        channels: u8,
+        out: &mut [&mut Lane; 10],
+        normal: Option<[&mut Lane; 3]>,
+    ) {
         let want_base = (channels & FILL_BASE) != 0;
         let want_aorm = (channels & FILL_AORM_ALL) != 0;
         let want_emissive = (channels & FILL_EMISSIVE) != 0;
@@ -335,14 +346,25 @@ impl PackedPbrMaps {
         }
         let n = len.min(SPAN);
         let (left, right, tx) = neighbor_lanes(u, self.width, n);
-        let (top, bottom, ty) = neighbor_lanes(v, self.height, n);
-        // Maps as detailed as the texture are read texel by texel.
-        let exact = tx[..n].iter().chain(&ty[..n]).fold(true, |exact, &t| exact & (t == 0.0));
         let stride = self.width as usize;
         let mut tap00 = [0usize; SPAN];
-        for s in 0..n {
-            tap00[s] = top[s] as usize * stride + left[s] as usize;
-        }
+        let (top, bottom, ty, ty_zero) = if let Some(v0) = const_v {
+            let (t0, b0, ty0) = neighbors_lane_scalar(v0, self.height);
+            let r_top = t0 as usize * stride;
+            for s in 0..n {
+                tap00[s] = r_top + left[s] as usize;
+            }
+            ([t0; SPAN], [b0; SPAN], [ty0; SPAN], ty0 == 0.0)
+        } else {
+            let (top, bottom, ty) = neighbor_lanes(v, self.height, n);
+            for s in 0..n {
+                tap00[s] = top[s] as usize * stride + left[s] as usize;
+            }
+            let ty_zero = ty[..n].iter().fold(true, |z, &t| z & (t == 0.0));
+            (top, bottom, ty, ty_zero)
+        };
+        // Maps as detailed as the texture are read texel by texel.
+        let exact = ty_zero && tx[..n].iter().fold(true, |exact, &t| exact & (t == 0.0));
         let [r, g, b, ao, roughness, metallic, height, er, eg, eb] = out;
         let lut = srgb_to_linear();
         if exact {
@@ -405,14 +427,113 @@ impl PackedPbrMaps {
             return;
         }
         let mut tap10 = [0usize; SPAN];
+        if ty_zero {
+            if const_v.is_some() {
+                let r_top = top[0] as usize * stride;
+                for s in 0..n {
+                    tap10[s] = r_top + right[s] as usize;
+                }
+            } else {
+                for s in 0..n {
+                    tap10[s] = top[s] as usize * stride + right[s] as usize;
+                }
+            }
+            #[inline(always)]
+            fn lay_lerp_x<F: Fn(u32) -> f32>(
+                map: &[u32],
+                tap00: &[usize; SPAN],
+                tap10: &[usize; SPAN],
+                tx: &Lane,
+                n: usize,
+                channels: &mut [(&mut Lane, u32)],
+                decode: F,
+            ) {
+                let mut t00 = [0u32; SPAN];
+                let mut t10 = [0u32; SPAN];
+                for s in 0..n {
+                    t00[s] = map[tap00[s]];
+                    t10[s] = map[tap10[s]];
+                }
+                for (lane, shift) in channels {
+                    let sh = *shift;
+                    for s in 0..n {
+                        let c00 = decode(t00[s] >> sh);
+                        let c10 = decode(t10[s] >> sh);
+                        lane[s] = c00 + (c10 - c00) * tx[s];
+                    }
+                }
+            }
+            if want_base {
+                lay_lerp_x(&self.base, &tap00, &tap10, &tx, n, &mut [(r, 16), (g, 8), (b, 0)], |v| lut[(v & 0xFF) as usize]);
+            }
+            if want_aorm {
+                if self.aorm.is_empty() {
+                    let [a0, r0, m0, h0] = self.aorm_at(0);
+                    if (channels & FILL_AO) != 0 { ao[..n].fill(a0); }
+                    if (channels & FILL_ROUGHNESS) != 0 { roughness[..n].fill(r0); }
+                    if (channels & FILL_METALLIC) != 0 { metallic[..n].fill(m0); }
+                    if (channels & FILL_HEIGHT) != 0 { height[..n].fill(h0); }
+                } else if (channels & FILL_AORM_ALL) == FILL_AORM_ALL {
+                    lay_lerp_x(&self.aorm, &tap00, &tap10, &tx, n, &mut [(ao, 16), (roughness, 8), (metallic, 0), (height, 24)], byte);
+                } else {
+                    let mut t00 = [0u32; SPAN];
+                    let mut t10 = [0u32; SPAN];
+                    for s in 0..n {
+                        t00[s] = self.aorm[tap00[s]];
+                        t10[s] = self.aorm[tap10[s]];
+                    }
+                    for (bit, lane, sh) in [
+                        (FILL_AO, ao, 16u32),
+                        (FILL_ROUGHNESS, roughness, 8),
+                        (FILL_METALLIC, metallic, 0),
+                        (FILL_HEIGHT, height, 24),
+                    ] {
+                        if (channels & bit) == 0 {
+                            continue;
+                        }
+                        for s in 0..n {
+                            let c00 = byte(t00[s] >> sh);
+                            let c10 = byte(t10[s] >> sh);
+                            lane[s] = c00 + (c10 - c00) * tx[s];
+                        }
+                    }
+                }
+            }
+            if want_emissive {
+                if self.emissive.is_empty() {
+                    [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
+                } else {
+                    let glow = self.glow;
+                    lay_lerp_x(&self.emissive, &tap00, &tap10, &tx, n, &mut [(er, 16), (eg, 8), (eb, 0)], |v| byte(v) * glow);
+                }
+            }
+            if want_normal {
+                if let Some([nx, ny, nz]) = normal {
+                    lay_lerp_x(&self.normal, &tap00, &tap10, &tx, n, &mut [(nx, 16), (ny, 8), (nz, 0)], byte);
+                }
+            }
+            return;
+        }
         let mut tap01 = [0usize; SPAN];
         let mut tap11 = [0usize; SPAN];
-        for s in 0..n {
-            let r_top = top[s] as usize * stride;
-            let r_bot = bottom[s] as usize * stride;
-            tap10[s] = r_top + right[s] as usize;
-            tap01[s] = r_bot + left[s] as usize;
-            tap11[s] = r_bot + right[s] as usize;
+        if const_v.is_some() {
+            let r_top = top[0] as usize * stride;
+            let r_bot = bottom[0] as usize * stride;
+            for s in 0..n {
+                let l = left[s] as usize;
+                let r = right[s] as usize;
+                tap10[s] = r_top + r;
+                tap01[s] = r_bot + l;
+                tap11[s] = r_bot + r;
+            }
+        } else {
+            for s in 0..n {
+                let r_top = top[s] as usize * stride;
+                let r_bot = bottom[s] as usize * stride;
+                tap10[s] = r_top + right[s] as usize;
+                tap01[s] = r_bot + left[s] as usize;
+                tap11[s] = r_bot + right[s] as usize;
+            }
         }
         let taps = [&tap00, &tap10, &tap01, &tap11];
         #[inline(always)]
@@ -542,6 +663,23 @@ fn neighbors(coordinate: f32, size: u32) -> (usize, usize, f32) {
     let last = size as i32 - 1;
     let wrap = |i: i32| if i < 0 { last } else if i > last { i - last - 1 } else { i } as usize;
     (wrap(first), wrap(first + 1), at - below)
+}
+
+/// Scalar counterpart of [`neighbor_lanes`] for a constant-V row.
+#[inline]
+fn neighbors_lane_scalar(coord: f32, size: u32) -> (u32, u32, f32) {
+    let rest = coord - coord.trunc();
+    let at = (if rest < 0.0 { rest + 1.0 } else { rest }) * size as f32 - 0.5;
+    let below = at.floor();
+    let i0 = below as i32;
+    if size.is_power_of_two() {
+        let mask = size - 1;
+        ((i0 as u32) & mask, ((i0 + 1) as u32) & mask, at - below)
+    } else {
+        let last = size as i32 - 1;
+        let wrap = |i: i32| if i < 0 { last } else if i > last { i - last - 1 } else { i } as u32;
+        (wrap(i0), wrap(i0 + 1), at - below)
+    }
 }
 
 /// [`neighbors`] for a run of texels.
@@ -888,29 +1026,113 @@ impl FillSampler<'_> {
         let (tw, th) = place.tile;
         let tile_y = if th.is_power_of_two() { y & (th - 1) } else { y % th };
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
+        let mut const_v: Option<f32> = None;
         if place.projection == ProjectionMode::Uv {
             let inv_tw = 1.0 / tw as f32;
             let cv = (tile_y as f32 + 0.5) * (1.0 / th as f32);
-            if tw.is_power_of_two() {
-                let mask = tw - 1;
-                for s in 0..len {
-                    u[s] = (((x0 + s) & mask) as f32 + 0.5) * inv_tw;
-                    v[s] = cv;
+            let (sin, cos) = place.rotation;
+            if sin == 0.0 {
+                let v_tr = ((cv - 0.5) * cos) * place.tiling + 0.5 + place.offset[1];
+                const_v = Some(v_tr);
+                let scale_u = cos * place.tiling;
+                let base_u = 0.5 + place.offset[0];
+                if tw.is_power_of_two() {
+                    let mask = tw - 1;
+                    for s in 0..len {
+                        let cu = (((x0 + s) & mask) as f32 + 0.5) * inv_tw - 0.5;
+                        u[s] = cu * scale_u + base_u;
+                        v[s] = v_tr;
+                    }
+                } else {
+                    for s in 0..len {
+                        let cu = (((x0 + s) % tw) as f32 + 0.5) * inv_tw - 0.5;
+                        u[s] = cu * scale_u + base_u;
+                        v[s] = v_tr;
+                    }
                 }
             } else {
+                if tw.is_power_of_two() {
+                    let mask = tw - 1;
+                    for s in 0..len {
+                        u[s] = (((x0 + s) & mask) as f32 + 0.5) * inv_tw;
+                        v[s] = cv;
+                    }
+                } else {
+                    for s in 0..len {
+                        u[s] = (((x0 + s) % tw) as f32 + 0.5) * inv_tw;
+                        v[s] = cv;
+                    }
+                }
                 for s in 0..len {
-                    u[s] = (((x0 + s) % tw) as f32 + 0.5) * inv_tw;
-                    v[s] = cv;
+                    (u[s], v[s]) = place.transform(u[s], v[s]);
                 }
             }
-        } else {
+        } else if let Some(pos) = place.position.filter(|_| place.projection != ProjectionMode::Triplanar) {
+            const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
+            const INV_PI: f32 = 1.0 / std::f32::consts::PI;
             let row_base = y * place.width + x0;
-            for s in 0..len {
-                (u[s], v[s]) = place.projected(row_base + s).unwrap_or_else(|| place.centre((x0 + s) % tw, tile_y));
+            let (mut px, mut py, mut pz, mut pa) = ([0.0f32; SPAN], [0.0f32; SPAN], [0.0f32; SPAN], [0.0f32; SPAN]);
+            pos.lanes3(row_base, &mut px[..len], &mut py[..len], &mut pz[..len]);
+            pos.lane(3, row_base, &mut pa[..len]);
+            let inv_tw = 1.0 / tw as f32;
+            let fallback_v = (tile_y as f32 + 0.5) * (1.0 / th as f32);
+            let tw_pow2 = tw.is_power_of_two();
+            let tw_mask = tw.wrapping_sub(1);
+            let (sin, cos) = place.rotation;
+            let (tiling, off_u, off_v) = (place.tiling, place.offset[0], place.offset[1]);
+            match place.projection {
+                ProjectionMode::Planar => {
+                    for s in 0..len {
+                        let (pu, pv) = if pa[s] >= 0.5 {
+                            (px[s], py[s])
+                        } else {
+                            let tx = if tw_pow2 { (x0 + s) & tw_mask } else { (x0 + s) % tw };
+                            ((tx as f32 + 0.5) * inv_tw, fallback_v)
+                        };
+                        let (cu, cv) = (pu - 0.5, pv - 0.5);
+                        u[s] = (cu * cos - cv * sin) * tiling + 0.5 + off_u;
+                        v[s] = (cu * sin + cv * cos) * tiling + 0.5 + off_v;
+                    }
+                }
+                ProjectionMode::Cylindrical => {
+                    for s in 0..len {
+                        let (pu, pv) = if pa[s] >= 0.5 {
+                            ((pz[s] - 0.5).atan2(px[s] - 0.5) * INV_TAU + 0.5, py[s])
+                        } else {
+                            let tx = if tw_pow2 { (x0 + s) & tw_mask } else { (x0 + s) % tw };
+                            ((tx as f32 + 0.5) * inv_tw, fallback_v)
+                        };
+                        let (cu, cv) = (pu - 0.5, pv - 0.5);
+                        u[s] = (cu * cos - cv * sin) * tiling + 0.5 + off_u;
+                        v[s] = (cu * sin + cv * cos) * tiling + 0.5 + off_v;
+                    }
+                }
+                ProjectionMode::Spherical => {
+                    for s in 0..len {
+                        let (pu, pv) = if pa[s] >= 0.5 {
+                            let (dx, dy, dz) = (px[s] - 0.5, py[s] - 0.5, pz[s] - 0.5);
+                            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+                            (dz.atan2(dx) * INV_TAU + 0.5, (dy / r).clamp(-1.0, 1.0).asin() * INV_PI + 0.5)
+                        } else {
+                            let tx = if tw_pow2 { (x0 + s) & tw_mask } else { (x0 + s) % tw };
+                            ((tx as f32 + 0.5) * inv_tw, fallback_v)
+                        };
+                        let (cu, cv) = (pu - 0.5, pv - 0.5);
+                        u[s] = (cu * cos - cv * sin) * tiling + 0.5 + off_u;
+                        v[s] = (cu * sin + cv * cos) * tiling + 0.5 + off_v;
+                    }
+                }
+                ProjectionMode::Uv | ProjectionMode::Triplanar => unreachable!(),
             }
-        }
-        for s in 0..len {
-            (u[s], v[s]) = place.transform(u[s], v[s]);
+        } else {
+            let inv_tw = 1.0 / tw as f32;
+            let fallback_v = (tile_y as f32 + 0.5) * (1.0 / th as f32);
+            let tw_pow2 = tw.is_power_of_two();
+            let tw_mask = tw.wrapping_sub(1);
+            for s in 0..len {
+                let tx = if tw_pow2 { (x0 + s) & tw_mask } else { (x0 + s) % tw };
+                (u[s], v[s]) = place.transform((tx as f32 + 0.5) * inv_tw, fallback_v);
+            }
         }
         let has_normal = (channels & FILL_NORMAL) != 0 && !maps.normal.is_empty();
         if edge_blend > 1e-4 && (0..len).any(|s| near_edge(u[s], edge_blend) | near_edge(v[s], edge_blend)) {
@@ -929,7 +1151,7 @@ impl FillSampler<'_> {
                 }
             }
         } else {
-            maps.sample_lanes(&u, &v, len, channels, &mut out, has_normal.then_some(normal));
+            maps.sample_lanes(&u, &v, const_v, len, channels, &mut out, has_normal.then_some(normal));
         }
         if (channels & FILL_EMISSIVE) != 0 {
             for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
@@ -1039,6 +1261,29 @@ mod tests {
         assert_eq!(glow([0xFFFF_0000, 0]), [1.0, 0.0]);
         assert_eq!(glow([0xCCFF_0000, 0xCC00_00FF]), [4.0, 0.0]);
         assert_eq!(glow([0xCCFF_0000, 0xFFFF_0000]), [4.0, 4.0 * 64.0 / 255.0], "One strength for both");
+    }
+
+    #[test]
+    fn packed_maps_unrotated_uv_constant_v_and_ty_zero_match_float_exact() {
+        for (stack_w, stack_h, tiling) in [(64u32, 32u32, 1.0f32), (96, 32, 1.0), (64, 64, 2.0), (48, 32, 1.5)] {
+            let make = |use_packed: bool| {
+                let mut stack = MaterialLayerStack::new(stack_w, stack_h);
+                let id = stack.add_fill_layer("Fill", [0.5, 0.5, 0.5, 1.0], 0.0, 0.5, 0.5);
+                if use_packed {
+                    assert!(stack.set_fill_packed_maps(id, packed()));
+                } else {
+                    assert!(stack.set_fill_pbr_maps(id, Some(packed().to_pbr())));
+                }
+                let layer = stack.get_layer_mut(id).unwrap();
+                layer.projection = ProjectionMode::Uv;
+                layer.projection_tiling = tiling;
+                layer.uv_rotation_rad = 0.0;
+                layer.uv_offset = [0.0, 0.0];
+                stack.evaluate_full();
+                stack
+            };
+            assert_same(&make(true), &make(false), &format!("unrotated {stack_w}x{stack_h} tiling={tiling}"));
+        }
     }
 
     #[test]

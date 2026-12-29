@@ -459,35 +459,53 @@ impl NurbsSurface3D {
                         .collect()
                 })
                 .collect();
-            for j in 0..=sv {
-                let v = j as f32 * inv_sv;
-                let bv = &bv_nz[j];
-                for i in 0..=su {
-                    let u = i as f32 * inv_su;
-                    let bu = &bu_nz[i];
-                    let mut num = [0.0f32; 3];
-                    let mut den = 0.0f32;
-                    for &(cj, bv_j) in bv {
-                        let row_off = cj * self.nu;
-                        for &(ci, bu_i) in bu {
-                            let cp = self.grid[row_off + ci];
-                            let w = bu_i * bv_j * cp[3].max(1e-6);
-                            num[0] += cp[0] * w;
-                            num[1] += cp[1] * w;
-                            num[2] += cp[2] * w;
-                            den += w;
-                        }
-                    }
-                    let pos = if den > 1e-9 {
-                        let inv = 1.0 / den;
-                        [num[0] * inv, num[1] * inv, num[2] * inv]
-                    } else {
-                        [0.0; 3]
-                    };
-                    verts.push(pos);
-                    uvs.push([u, v]);
-                }
+            let row_len = su + 1;
+            let total_v = row_len * (sv + 1);
+            // SAFETY: `[f32; 3]` and `[f32; 2]` are Copy POD; `parallel_for` writes every row `0..=sv`.
+            unsafe {
+                verts.set_len(total_v);
+                uvs.set_len(total_v);
             }
+            let v_addr = verts.as_mut_ptr() as usize;
+            let uv_addr = uvs.as_mut_ptr() as usize;
+            let nu = self.nu;
+            let grid = &self.grid;
+            let bu_ref = &bu_nz;
+            let bv_ref = &bv_nz;
+            let grain = if total_v >= 4096 { 4 } else { sv + 1 };
+            parallel_for(sv + 1, grain, |j0, j1| {
+                for j in j0..j1 {
+                    let v = j as f32 * inv_sv;
+                    let bv = &bv_ref[j];
+                    let base = j * row_len;
+                    let v_row = unsafe { std::slice::from_raw_parts_mut((v_addr as *mut [f32; 3]).add(base), row_len) };
+                    let uv_row = unsafe { std::slice::from_raw_parts_mut((uv_addr as *mut [f32; 2]).add(base), row_len) };
+                    for i in 0..=su {
+                        let u = i as f32 * inv_su;
+                        let bu = &bu_ref[i];
+                        let mut num = [0.0f32; 3];
+                        let mut den = 0.0f32;
+                        for &(cj, bv_j) in bv {
+                            let row_off = cj * nu;
+                            for &(ci, bu_i) in bu {
+                                let cp = grid[row_off + ci];
+                                let w = bu_i * bv_j * cp[3].max(1e-6);
+                                num[0] += cp[0] * w;
+                                num[1] += cp[1] * w;
+                                num[2] += cp[2] * w;
+                                den += w;
+                            }
+                        }
+                        v_row[i] = if den > 1e-9 {
+                            let inv = 1.0 / den;
+                            [num[0] * inv, num[1] * inv, num[2] * inv]
+                        } else {
+                            [0.0; 3]
+                        };
+                        uv_row[i] = [u, v];
+                    }
+                }
+            });
         } else {
             for j in 0..=sv {
                 let v = j as f32 * inv_sv;

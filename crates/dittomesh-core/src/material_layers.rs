@@ -270,7 +270,7 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
     let nt = texs.len();
     let mut cov = coverage.to_vec();
 
-    // Parallel initial seam-frontier discovery (computed ONCE for all maps!)
+    // Parallel initial seam-frontier discovery via 3-row sliding column-OR (computed ONCE for all maps).
     let mut row_frontiers: Vec<Vec<u32>> = vec![Vec::new(); th];
     let rf_p = row_frontiers.as_mut_ptr() as usize;
     let cov_ref = cov.as_slice();
@@ -278,21 +278,23 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
         let rf = rf_p as *mut Vec<u32>;
         for y in y0..y1 {
             let mut local = Vec::new();
-            let y_lo = y.saturating_sub(1);
-            let y_hi = (y + 1).min(th - 1);
+            let r_prev = &cov_ref[y.saturating_sub(1) * tw..][..tw];
+            let r_cur = &cov_ref[y * tw..][..tw];
+            let r_next = &cov_ref[(y + 1).min(th - 1) * tw..][..tw];
             let row = y * tw;
-            for x in 0..tw {
-                if cov_ref[row + x] != 0 { continue; }
-                let x_lo = x.saturating_sub(1);
-                let x_hi = (x + 1).min(tw - 1);
-                'outer: for ny in y_lo..=y_hi {
-                    let nrow = ny * tw;
-                    for nx in x_lo..=x_hi {
-                        if cov_ref[nrow + nx] != 0 {
-                            local.push((row + x) as u32);
-                            break 'outer;
-                        }
+            if tw > 0 {
+                let mut prev_col = 0u8;
+                let mut cur_col = r_prev[0] | r_cur[0] | r_next[0];
+                for x in 0..tw - 1 {
+                    let next_col = r_prev[x + 1] | r_cur[x + 1] | r_next[x + 1];
+                    if r_cur[x] == 0 && (prev_col | cur_col | next_col) != 0 {
+                        local.push((row + x) as u32);
                     }
+                    prev_col = cur_col;
+                    cur_col = next_col;
+                }
+                if r_cur[tw - 1] == 0 && (prev_col | cur_col) != 0 {
+                    local.push((row + tw - 1) as u32);
                 }
             }
             if !local.is_empty() {
@@ -312,8 +314,11 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
     let mut out_colors: Vec<[f32; 4]> = Vec::new();
     let mut next_frontier = Vec::new();
     let tex_ptrs: Vec<usize> = texs.iter_mut().map(|t| t.data.as_mut_ptr() as usize).collect();
+    let tw_pow2 = tw.is_power_of_two();
+    let tw_shift = tw.trailing_zeros();
+    let tw_mask = tw.wrapping_sub(1);
 
-    for _ in 0..margin_px {
+    for step in 0..margin_px {
         if frontier.is_empty() { break; }
         let flen = frontier.len();
         let needed = flen * nt;
@@ -330,8 +335,7 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
             let oc = oc_p as *mut [f32; 4];
             for i in s..e {
                 let idx = f_ref[i] as usize;
-                let y = idx / tw;
-                let x = idx % tw;
+                let (y, x) = if tw_pow2 { (idx >> tw_shift, idx & tw_mask) } else { (idx / tw, idx % tw) };
                 let y_lo = y.saturating_sub(1);
                 let y_hi = (y + 1).min(th - 1);
                 let x_lo = x.saturating_sub(1);
@@ -378,11 +382,13 @@ pub fn dilate_tex2d_batch(texs: &mut [&mut Tex2D], coverage: &[u8], margin_px: u
                 *cov_ptr.add(idx) = 1;
             }
         });
+        if step + 1 == margin_px {
+            break;
+        }
         next_frontier.clear();
         for &idx_u32 in &frontier {
             let idx = idx_u32 as usize;
-            let y = idx / tw;
-            let x = idx % tw;
+            let (y, x) = if tw_pow2 { (idx >> tw_shift, idx & tw_mask) } else { (idx / tw, idx % tw) };
             let y_lo = y.saturating_sub(1);
             let y_hi = (y + 1).min(th - 1);
             let x_lo = x.saturating_sub(1);
@@ -6766,11 +6772,34 @@ fn resample_tex(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
 
 /// For maps whose texels are identifiers.
 fn resample_nearest(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
+    if src.width == nw && src.height == nh {
+        return src.clone();
+    }
     let at = |i: u32, from: u32, to: u32| (u64::from(i) * u64::from(from) / u64::from(to)) as usize;
-    let data = (0..nh)
-        .flat_map(|y| (0..nw).map(move |x| (x, y)))
-        .map(|(x, y)| src.data[at(y, src.height, nh) * src.width as usize + at(x, src.width, nw)])
-        .collect();
+    let sw = src.width as usize;
+    let nw_u = nw as usize;
+    let nh_u = nh as usize;
+    let total = nw_u * nh_u;
+    let sx_lut: Vec<usize> = (0..nw).map(|x| at(x, src.width, nw)).collect();
+    let mut data: Vec<[f32; 4]> = Vec::with_capacity(total);
+    // SAFETY: `[f32; 4]` is Copy; every texel `0..total` is written below.
+    unsafe { data.set_len(total) };
+    let fill_rows = |from: usize, to: usize, dst_p: usize| unsafe {
+        let dp = dst_p as *mut [f32; 4];
+        for y in from..to {
+            let src_row = &src.data[at(y as u32, src.height, nh) * sw..];
+            let dst_row = y * nw_u;
+            for (x, &sx) in sx_lut.iter().enumerate() {
+                *dp.add(dst_row + x) = src_row[sx];
+            }
+        }
+    };
+    let dst_p = data.as_mut_ptr() as usize;
+    if total >= 16_384 {
+        parallel_for(nh_u, 16, |from, to| fill_rows(from, to, dst_p));
+    } else {
+        fill_rows(0, nh_u, dst_p);
+    }
     Tex2D { width: nw, height: nh, data }
 }
 
@@ -7234,8 +7263,8 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
         stack.composite.height.sample_clamp(au, av)[0]
     };
 
-    // Accumulate height & normal per quantized 3D world position so even split UV-seam vertices
-    // receive the EXACT SAME displacement vector (mathematically guaranteed 0 cracks!).
+    // Accumulate height per vertex first in O(1) array indexing, then merge by quantized 3D position
+    // so split UV-seam vertices get identical displacement with 6x fewer hash probes.
     #[inline]
     fn quant_pos(x: f32, y: f32, z: f32) -> (i64, i64, i64) {
         (
@@ -7244,7 +7273,8 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
             (z as f64 * 10_000.0).round() as i64,
         )
     }
-    let mut pos_acc: crate::det_hash::DetHashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = crate::det_hash::det_map_with_capacity(vc);
+    let mut vert_h = vec![0.0f64; vc];
+    let mut vert_cnt = vec![0u32; vc];
     for t in 0..tc {
         let tb = t * 3;
         let stack = stack_of(t);
@@ -7258,15 +7288,22 @@ pub fn displace_mesh_from_heights(stacks: &[(Option<u32>, &MaterialLayerStack)],
             } else {
                 continue;
             };
-            let hv = stack.map_or(midlevel, |stack| sample_height(stack, uv)) as f64;
-            let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
-            let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
-            entry.0 += hv;
-            entry.1 += 1;
-            entry.2[0] += mesh.geom.nx[v] as f64;
-            entry.2[1] += mesh.geom.ny[v] as f64;
-            entry.2[2] += mesh.geom.nz[v] as f64;
+            vert_h[v] += stack.map_or(midlevel, |stack| sample_height(stack, uv)) as f64;
+            vert_cnt[v] += 1;
         }
+    }
+    let mut pos_acc: crate::det_hash::DetHashMap<(i64, i64, i64), (f64, u32, [f64; 3])> = crate::det_hash::det_map_with_capacity(vc);
+    for v in 0..vc {
+        let cnt = vert_cnt[v];
+        if cnt == 0 { continue; }
+        let key = quant_pos(mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+        let entry = pos_acc.entry(key).or_insert((0.0, 0, [0.0; 3]));
+        entry.0 += vert_h[v];
+        entry.1 += cnt;
+        let cf = cnt as f64;
+        entry.2[0] += mesh.geom.nx[v] as f64 * cf;
+        entry.2[1] += mesh.geom.ny[v] as f64 * cf;
+        entry.2[2] += mesh.geom.nz[v] as f64 * cf;
     }
     let mut moved = 0u32;
     for v in 0..vc {

@@ -236,8 +236,9 @@ impl<'a> Reduce<'a> {
     /// Writes the blocks of one tile, whose edge is a multiple of the block's.
     fn average<const N: usize>(&self, tex: &TiledTex<N>, alpha: Option<&TiledTex>, [x0, y0, x1, y1]: Rect, origin: [u32; 2], out_w: u32, out: &mut [[f32; N]]) {
         let factor = self.factor as usize;
+        let factor_shift = factor.trailing_zeros();
         let count = (x1 - x0) as usize;
-        let out_count = count / factor;
+        let out_count = count >> factor_shift;
         let mut sums = [([0.0f32; N], 0.0f32); SIDE as usize];
         for row in (y0..y1).step_by(factor) {
             sums[..out_count].fill(([0.0; N], 0.0));
@@ -246,20 +247,60 @@ impl<'a> Reduce<'a> {
                 let paint = alpha.map(|alpha| alpha.data.span(y, x0 as usize, x1 as usize));
                 let first = y * self.width + x0 as usize;
                 let inside = self.inside.get(first..first + count);
-                for (i, texel) in texels.iter().enumerate() {
-                    let mut weight = if inside.is_none_or(|inside| inside[i] != 0) { 1.0 } else { OUTSIDE };
-                    if let Some(paint) = paint {
-                        weight *= paint[i].iter().copied().fold(0.0, f32::max);
+                match (inside, paint) {
+                    (Some(inside), Some(paint)) => {
+                        for i in 0..count {
+                            let base_w = if inside[i] != 0 { 1.0 } else { OUTSIDE };
+                            let p = paint[i];
+                            let weight = base_w * p[0].max(p[1]).max(p[2]).max(p[3]).max(0.0);
+                            let texel = texels[i];
+                            let (sum, total) = &mut sums[i >> factor_shift];
+                            for k in 0..N {
+                                sum[k] += texel[k] * weight;
+                            }
+                            *total += weight;
+                        }
                     }
-                    let (sum, total) = &mut sums[i / factor];
-                    sum.iter_mut().zip(texel).for_each(|(sum, value)| *sum += value * weight);
-                    *total += weight;
+                    (None, Some(paint)) => {
+                        for i in 0..count {
+                            let p = paint[i];
+                            let weight = p[0].max(p[1]).max(p[2]).max(p[3]).max(0.0);
+                            let texel = texels[i];
+                            let (sum, total) = &mut sums[i >> factor_shift];
+                            for k in 0..N {
+                                sum[k] += texel[k] * weight;
+                            }
+                            *total += weight;
+                        }
+                    }
+                    (Some(inside), None) => {
+                        for i in 0..count {
+                            let weight = if inside[i] != 0 { 1.0 } else { OUTSIDE };
+                            let texel = texels[i];
+                            let (sum, total) = &mut sums[i >> factor_shift];
+                            for k in 0..N {
+                                sum[k] += texel[k] * weight;
+                            }
+                            *total += weight;
+                        }
+                    }
+                    (None, None) => {
+                        for i in 0..count {
+                            let texel = texels[i];
+                            let (sum, total) = &mut sums[i >> factor_shift];
+                            for k in 0..N {
+                                sum[k] += texel[k];
+                            }
+                            *total += 1.0;
+                        }
+                    }
                 }
             }
-            let at = ((row - origin[1]) / self.factor * out_w + (x0 - origin[0]) / self.factor) as usize;
-            for (out, (sum, total)) in out[at..].iter_mut().zip(&sums[..count / factor]) {
+            let at = (((row - origin[1]) >> factor_shift) * out_w + ((x0 - origin[0]) >> factor_shift)) as usize;
+            for (out, (sum, total)) in out[at..].iter_mut().zip(&sums[..out_count]) {
                 if *total > 0.0 {
-                    *out = sum.map(|sum| sum / total);
+                    let inv = 1.0 / *total;
+                    *out = sum.map(|sum| sum * inv);
                 }
             }
         }
@@ -270,6 +311,9 @@ impl<'a> Reduce<'a> {
 fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps {
     static SRGB_TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     let (w, h) = (maps.width / factor, maps.height / factor);
+    let src_w = maps.width as usize;
+    let f = factor as usize;
+    let out_w = w as usize;
     let block_count = factor * factor;
     let inv_count = 1.0 / block_count as f32;
     let half_block = block_count >> 1;
@@ -283,79 +327,106 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
         // SAFETY: every row belongs to one call, and all `w * h` pixels are written before read.
         unsafe { out.set_len(total) };
         let texels = out.as_mut_ptr() as usize;
+        let span_w = out_w * f;
         if color {
             let to_linear = SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
-                    for x in 0..w as usize {
+                    let base_row = y * f * src_w;
+                    // SAFETY: each row `y` is exclusively owned in `from..to`, and `out` outlives the loop.
+                    let dst_row = unsafe { std::slice::from_raw_parts_mut((texels as *mut u32).add(y * out_w), out_w) };
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        let x_off = x * f;
                         let mut sums = [0.0f32; 4];
-                        for sy in 0..factor as usize {
-                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
-                            for &px in &map[first..first + factor as usize] {
+                        for sy in 0..f {
+                            let row_start = base_row + sy * src_w + x_off;
+                            for &px in &map[row_start..row_start + f] {
                                 sums[0] += to_linear[(px >> 24) as usize];
                                 sums[1] += to_linear[((px >> 16) & 0xFF) as usize];
                                 sums[2] += to_linear[((px >> 8) & 0xFF) as usize];
                                 sums[3] += to_linear[(px & 0xFF) as usize];
                             }
                         }
-                        let px = sums.iter().fold(0u32, |px, sum| {
+                        let mut px = 0u32;
+                        for sum in sums {
                             let value = linear_to_srgb_lut(sum * inv_count);
-                            px << 8 | (value * 255.0 + 0.5) as u32
-                        });
-                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
-                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
+                            px = (px << 8) | (value * 255.0 + 0.5) as u32;
+                        }
+                        *dst = px;
                     }
                 }
             });
-        } else if block_count.is_power_of_two() {
+        } else if block_count.is_power_of_two() && factor <= MAX_FACTOR {
+            // For `factor <= 8`, each byte sum is at most 64 * 255 = 16320 < 65536, so two channels fit in one u32.
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
-                    for x in 0..w as usize {
-                        let mut s0 = 0u32;
-                        let mut s1 = 0u32;
-                        let mut s2 = 0u32;
-                        let mut s3 = 0u32;
-                        for sy in 0..factor as usize {
-                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
-                            for &px in &map[first..first + factor as usize] {
-                                s0 += px >> 24;
-                                s1 += (px >> 16) & 0xFF;
-                                s2 += (px >> 8) & 0xFF;
-                                s3 += px & 0xFF;
-                            }
+                    let base_row = y * f * src_w;
+                    // SAFETY: each row `y` is exclusively owned in `from..to`, and `out` outlives the loop.
+                    let dst_row = unsafe { std::slice::from_raw_parts_mut((texels as *mut u32).add(y * out_w), out_w) };
+                    if f == 2 {
+                        let r0 = &map[base_row..base_row + span_w];
+                        let r1 = &map[base_row + src_w..base_row + src_w + span_w];
+                        for x in 0..out_w {
+                            let i = x * 2;
+                            let (p0, p1, p2, p3) = (r0[i], r0[i + 1], r1[i], r1[i + 1]);
+                            let ag = ((p0 >> 8) & 0x00FF_00FF)
+                                + ((p1 >> 8) & 0x00FF_00FF)
+                                + ((p2 >> 8) & 0x00FF_00FF)
+                                + ((p3 >> 8) & 0x00FF_00FF);
+                            let rb = (p0 & 0x00FF_00FF)
+                                + (p1 & 0x00FF_00FF)
+                                + (p2 & 0x00FF_00FF)
+                                + (p3 & 0x00FF_00FF);
+                            dst_row[x] = ((((ag >> 16) + 2) >> 2) << 24)
+                                | ((((rb >> 16) + 2) >> 2) << 16)
+                                | ((((ag & 0xFFFF) + 2) >> 2) << 8)
+                                | (((rb & 0xFFFF) + 2) >> 2);
                         }
-                        let px = (((s0 + half_block) >> block_shift) << 24)
-                            | (((s1 + half_block) >> block_shift) << 16)
-                            | (((s2 + half_block) >> block_shift) << 8)
-                            | ((s3 + half_block) >> block_shift);
-                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
-                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
+                    } else {
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let x_off = x * f;
+                            let mut ag = 0u32;
+                            let mut rb = 0u32;
+                            for sy in 0..f {
+                                let row_start = base_row + sy * src_w + x_off;
+                                for &px in &map[row_start..row_start + f] {
+                                    ag += (px >> 8) & 0x00FF_00FF;
+                                    rb += px & 0x00FF_00FF;
+                                }
+                            }
+                            *dst = ((((ag >> 16) + half_block) >> block_shift) << 24)
+                                | ((((rb >> 16) + half_block) >> block_shift) << 16)
+                                | ((((ag & 0xFFFF) + half_block) >> block_shift) << 8)
+                                | (((rb & 0xFFFF) + half_block) >> block_shift);
+                        }
                     }
                 }
             });
         } else {
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
-                    for x in 0..w as usize {
+                    let base_row = y * f * src_w;
+                    // SAFETY: each row `y` is exclusively owned in `from..to`, and `out` outlives the loop.
+                    let dst_row = unsafe { std::slice::from_raw_parts_mut((texels as *mut u32).add(y * out_w), out_w) };
+                    for (x, dst) in dst_row.iter_mut().enumerate() {
+                        let x_off = x * f;
                         let mut s0 = 0u32;
                         let mut s1 = 0u32;
                         let mut s2 = 0u32;
                         let mut s3 = 0u32;
-                        for sy in 0..factor as usize {
-                            let first = (y * factor as usize + sy) * maps.width as usize + x * factor as usize;
-                            for &px in &map[first..first + factor as usize] {
+                        for sy in 0..f {
+                            let row_start = base_row + sy * src_w + x_off;
+                            for &px in &map[row_start..row_start + f] {
                                 s0 += px >> 24;
                                 s1 += (px >> 16) & 0xFF;
                                 s2 += (px >> 8) & 0xFF;
                                 s3 += px & 0xFF;
                             }
                         }
-                        let px = (((s0 + half_block) / block_count) << 24)
+                        *dst = (((s0 + half_block) / block_count) << 24)
                             | (((s1 + half_block) / block_count) << 16)
                             | (((s2 + half_block) / block_count) << 8)
                             | ((s3 + half_block) / block_count);
-                        // SAFETY: every row belongs to one call, and `out` outlives the loop.
-                        unsafe { *(texels as *mut u32).add(y * w as usize + x) = px };
                     }
                 }
             });
@@ -421,20 +492,7 @@ fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
         .mesh_maps
         .iter()
         .filter(|(_, map)| (map.width, map.height) == size)
-        .map(|(kind, map)| {
-            let mut data: Vec<[f32; 4]> = Vec::with_capacity(count);
-            // SAFETY: `[f32; 4]` is Copy and every index `0..count` is written in `parallel_for` below before read.
-            unsafe { data.set_len(count) };
-            let data_ptr = data.as_mut_ptr() as usize;
-            parallel_for(count, 4096, |from, to| {
-                let out = data_ptr as *mut [f32; 4];
-                for i in from..to {
-                    // SAFETY: disjoint `[from..to)` ranges, and `data` outlives the loop.
-                    unsafe { *out.add(i) = map.texel(picked_ref[i]) };
-                }
-            });
-            (*kind, Tex2D { width: small.width, height: small.height, data }.into())
-        })
+        .map(|(kind, map)| (*kind, map.gather(picked_ref, small.width, small.height)))
         .collect();
     if !inside.is_empty() && stack.uv_gutter_source.len() == inside.len() {
         let mut mask: Vec<u8> = Vec::with_capacity(count);

@@ -1272,7 +1272,8 @@ fn split_tri_by_plane_with_d(tri: Tri3, d: [f64; 3], out: &mut Vec<Tri3>) {
                 let e1 = sub3_f64(t.c, t.b);
                 let e2 = sub3_f64(t.a, t.c);
                 let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
-                if t.area_sq() > 1e-24 && 4.0 * t.area_sq() > max_e2 * 1e-16 {
+                let area_sq = t.area_sq();
+                if area_sq > 1e-24 && 4.0 * area_sq > max_e2 * 1e-16 {
                     out.push(t);
                 }
             }
@@ -1710,10 +1711,15 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
                 if cross <= 1e-11 {
                     continue;
                 }
+                let min_x = a[0].min(b[0]).min(c[0]) - 1e-9;
+                let max_x = a[0].max(b[0]).max(c[0]) + 1e-9;
+                let min_y = a[1].min(b[1]).min(c[1]) - 1e-9;
+                let max_y = a[1].max(b[1]).max(c[1]) + 1e-9;
                 let mut has_inner = false;
                 for &oi_v in &idx {
                     if oi_v == i_prev || oi_v == i_cur || oi_v == i_next { continue; }
                     let p = ring2[oi_v];
+                    if p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y { continue; }
                     // Ignore duplicate bridge endpoints sitting exactly on `(a, b, c)`.
                     let eq = |u: [f64; 2], v: [f64; 2]| (u[0] - v[0]).abs() < 1e-9 && (u[1] - v[1]).abs() < 1e-9;
                     if eq(p, a) || eq(p, b) || eq(p, c) { continue; }
