@@ -279,15 +279,6 @@ impl Carry {
         }
     }
 
-    /// The faces are renumbered: face `i` is the one that was `order[i]`.
-    pub(crate) fn keep_faces(&mut self, order: &[u32]) {
-        if self.active {
-            self.faces = order.iter().map(|&f| self.faces.get(f as usize).copied().unwrap_or(NONE)).collect();
-            let mut joined = std::mem::take(&mut self.joined);
-            self.joined = order.iter().enumerate().filter_map(|(i, f)| Some((i as u32, joined.remove(f)?))).collect();
-        }
-    }
-
     /// Several old vertices became one: `new_of[old]` is the new vertex, or [`NONE`].
     pub(crate) fn weld(&mut self, new_of: Vec<u32>) {
         if self.active {

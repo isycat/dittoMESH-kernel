@@ -15,7 +15,7 @@ use crate::carry::Carry;
 use crate::det_hash::{DetHashMap, DetHashSet};
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
-use crate::edit_b5::{extract_polys, rebuild_from_flat_polys, rebuild_from_polys};
+use crate::edit_b5::{extract_polys_flat, rebuild_from_flat_polys};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
@@ -804,30 +804,34 @@ pub fn edit_solidify_faces(
         u.push(UndoEntry::snapshot("Solidify Faces", geom, Some(topo), attrs));
     }
 
-    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let (mut positions, offsets, corners, faces) = extract_polys_flat(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let mut from = Vec::with_capacity(faces.len() * 2);
     let has_sel = attrs.face_select.count_ones() > 0;
-    let mut target_faces = Vec::new();
-    let mut other_faces = Vec::new();
-    for (poly, f) in polys.into_iter().zip(faces) {
+    let mut target_faces: Vec<(usize, u32)> = Vec::with_capacity(faces.len());
+    let mut out_offsets = Vec::with_capacity(faces.len() * 2 + 1);
+    out_offsets.push(0u32);
+    let mut out_corners = Vec::with_capacity(corners.len() * 2);
+    for (idx, &f) in faces.iter().enumerate() {
         if !has_sel || attrs.face_select.get(f as usize) {
-            target_faces.push((poly, f));
+            target_faces.push((idx, f));
         } else {
-            other_faces.push(poly);
+            out_corners.extend_from_slice(&corners[offsets[idx] as usize..offsets[idx + 1] as usize]);
+            out_offsets.push(out_corners.len() as u32);
             from.push(f);
         }
     }
     if target_faces.is_empty() {
         carry.faces_from(from);
-        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces, carry);
+        return rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry);
     }
 
     // Collect boundary edges of target region & duplicate target vertices (dense O(1) remap, zero vertex hashing).
     let orig_vc = positions.len();
     let mut edge_cnt: DetHashMap<(u32, u32), u32> = crate::det_hash::det_map_with_capacity(target_faces.len() * 2);
     let mut dup_map = vec![u32::MAX; orig_vc];
-    for (poly, _) in &target_faces {
+    for &(idx, _) in &target_faces {
+        let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
@@ -847,16 +851,24 @@ pub fn edit_solidify_faces(
         }
     }
 
-    let mut out_polys = other_faces;
-    out_polys.reserve(target_faces.len() * 2);
-    for (mut poly, f) in target_faces {
-        let mut shifted: Vec<u32> = poly.iter().map(|&v| dup_map[v as usize]).collect();
-        if thickness <= 0.0 {
-            shifted.reverse();
-        }
-        // Rim quads on boundary edges (computed before reversing `poly`)
-        let base_len = out_polys.len();
+    for (idx, f) in target_faces {
+        let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
         let n = poly.len();
+        // Original face (reversed if thickness > 0 so normals point outward)
+        if thickness > 0.0 {
+            out_corners.extend(poly.iter().rev().copied());
+        } else {
+            out_corners.extend_from_slice(poly);
+        }
+        out_offsets.push(out_corners.len() as u32);
+        // Shifted face (reversed if thickness <= 0)
+        if thickness <= 0.0 {
+            out_corners.extend(poly.iter().rev().map(|&v| dup_map[v as usize]));
+        } else {
+            out_corners.extend(poly.iter().map(|&v| dup_map[v as usize]));
+        }
+        out_offsets.push(out_corners.len() as u32);
+        // Rim quads on boundary edges
         for i in 0..n {
             let a = poly[i];
             let b = poly[(i + 1) % n];
@@ -865,27 +877,18 @@ pub fn edit_solidify_faces(
                 let a2 = dup_map[a as usize];
                 let b2 = dup_map[b as usize];
                 if thickness > 0.0 {
-                    out_polys.push(vec![a, b, b2, a2]);
+                    out_corners.extend_from_slice(&[a, b, b2, a2]);
                 } else {
-                    out_polys.push(vec![a, a2, b2, b]);
+                    out_corners.extend_from_slice(&[a, a2, b2, b]);
                 }
+                out_offsets.push(out_corners.len() as u32);
             }
         }
-        let rim_count = out_polys.len() - base_len;
-        // Original face (reversed if thickness > 0 so normals point outward)
-        if thickness > 0.0 {
-            poly.reverse();
-        }
-        out_polys.push(poly);
-        out_polys.push(shifted);
-        if rim_count > 0 {
-            out_polys[base_len..].rotate_right(2);
-        }
-        from.resize(out_polys.len(), f);
+        from.resize(out_offsets.len() - 1, f);
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry)
 }
 
 /// Blender Edit Mode **Wireframe Faces**: replaces selected (or all) faces with hollow beveled frames
