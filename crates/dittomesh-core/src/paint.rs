@@ -13,9 +13,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::det_hash::DetHashMap;
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
-use crate::material_graph::{ColorDepth, ColorSpace, f32_to_f16, linear_to_srgb};
+use crate::material_graph::{ColorDepth, ColorSpace, f32_to_f16, linear_to_srgb_lut};
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 use crate::ray_bvh::RayBvh;
@@ -168,19 +169,21 @@ fn ensure_vertex_colors(attrs: &mut AttributeStore, vc: usize) -> &mut [[f32; 4]
     }
 }
 
-fn symmetry_signs(sym: SymmetryFlags) -> Vec<[f32; 3]> {
+fn symmetry_signs(sym: SymmetryFlags) -> ([[f32; 3]; 8], usize) {
     let xs: &[f32] = if (sym.0 & SymmetryFlags::X.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
     let ys: &[f32] = if (sym.0 & SymmetryFlags::Y.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
     let zs: &[f32] = if (sym.0 & SymmetryFlags::Z.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
-    let mut out = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    let mut out = [[1.0f32; 3]; 8];
+    let mut n = 0usize;
     for &x in xs {
         for &y in ys {
             for &z in zs {
-                out.push([x, y, z]);
+                out[n] = [x, y, z];
+                n += 1;
             }
         }
     }
-    out
+    (out, n)
 }
 
 // ============================================================================
@@ -207,49 +210,56 @@ pub fn vertex_paint_dab(
     if matches!(params.kind, PaintBrushKind::Blur | PaintBrushKind::Smear | PaintBrushKind::Sharpen) {
         geom.ensure_adjacency();
     }
-    let mask_copy: Option<Vec<f32>> = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec());
-    let hidden = attrs.vert_hide.clone();
-    let colors = ensure_vertex_colors(attrs, vc);
+    let _ = ensure_vertex_colors(attrs, vc);
+    let color_key = (AttrDomain::Vertex, semantic::COLOR0.to_string());
+    let Some(mut color_col) = attrs.columns.remove(&color_key) else {
+        return 0;
+    };
+    let AttrColumn::Vec4(colors) = &mut color_col else {
+        attrs.columns.insert(color_key, color_col);
+        return 0;
+    };
+    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
+    let hidden = &attrs.vert_hide;
 
     let r = params.radius.max(1e-5);
     let r2 = r * r;
     let inv_r = 1.0 / r;
+    let use_pbvh = pbvh.valid && !pbvh.leaves.is_empty();
     let mut hits = Vec::new();
+    let mut touched_leaves = Vec::new();
+    let mut probe_hits = Vec::new();
     let mut total_mod = 0u32;
 
-    for sym in symmetry_signs(params.symmetry) {
+    let (syms, sym_count) = symmetry_signs(params.symmetry);
+    for &sym in &syms[..sym_count] {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = [normal[0] * sym[0], normal[1] * sym[1], normal[2] * sym[2]];
         let sd = [stroke_delta[0] * sym[0], stroke_delta[1] * sym[1], stroke_delta[2] * sym[2]];
 
-        hits.clear();
-        if pbvh.valid && !pbvh.leaves.is_empty() {
-            pbvh.query_sphere(sc, r, &mut hits);
-        }
-
         // Gather candidate vertices inside brush sphere.
         let mut cand: Vec<(usize, f32)> = Vec::new();
-        let mut visit = |vid: u32| {
+        let mut visit = |vid: u32| -> bool {
             let v = vid as usize;
             if hidden.get(v) {
-                return;
+                return false;
             }
             let dx = geom.px[v] - sc[0];
             let dy = geom.py[v] - sc[1];
             let dz = geom.pz[v] - sc[2];
             let d2 = dx * dx + dy * dy + dz * dz;
             if d2 >= r2 {
-                return;
+                return false;
             }
             if params.normal_cull_dot > -0.99 {
                 let dot = geom.nx[v] * sn[0] + geom.ny[v] * sn[1] + geom.nz[v] * sn[2];
                 if dot < params.normal_cull_dot {
-                    return;
+                    return false;
                 }
             }
-            let unmasked = (1.0 - mask_copy.as_ref().map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
+            let unmasked = (1.0 - mask.map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
             if unmasked <= 1e-6 {
-                return;
+                return false;
             }
             let mut w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * params.strength * unmasked;
             if let Some(st) = stamp {
@@ -259,19 +269,29 @@ pub fn vertex_paint_dab(
             }
             if w > 1e-6 {
                 cand.push((v, w.clamp(0.0, 1.0)));
+                true
+            } else {
+                false
             }
         };
 
-        if !hits.is_empty() {
+        touched_leaves.clear();
+        if use_pbvh {
+            hits.clear();
+            pbvh.query_sphere(sc, r, &mut hits);
             for &li in &hits {
+                let mut leaf_hit = false;
                 let leaf = pbvh.leaves[li as usize];
                 for vid in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
-                    visit(vid);
+                    leaf_hit |= visit(vid);
+                }
+                if leaf_hit {
+                    touched_leaves.push(li);
                 }
             }
         } else {
             for v in 0..vc as u32 {
-                visit(v);
+                let _ = visit(v);
             }
         }
         if cand.is_empty() {
@@ -337,19 +357,25 @@ pub fn vertex_paint_dab(
                 let mut updates = Vec::with_capacity(cand.len());
                 for &(v, w) in &cand {
                     let nbrs = geom.adjacency.neighbors_of(v as u32);
+                    let vx = geom.px[v];
+                    let vy = geom.py[v];
+                    let vz = geom.pz[v];
                     let mut best_c = colors[v];
-                    let mut best_dot = 0.0f32;
+                    let mut best_dot_sq = 0.0f32;
                     for &nb in nbrs {
                         let nu = nb as usize;
                         // Pull color from upwind neighbor in direction `-stroke_delta`.
-                        let ex = geom.px[v] - geom.px[nu];
-                        let ey = geom.py[v] - geom.py[nu];
-                        let ez = geom.pz[v] - geom.pz[nu];
-                        let len = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-12);
-                        let dot = (ex * sd[0] + ey * sd[1] + ez * sd[2]) / len;
-                        if dot > best_dot {
-                            best_dot = dot;
-                            best_c = colors[nu];
+                        let ex = vx - geom.px[nu];
+                        let ey = vy - geom.py[nu];
+                        let ez = vz - geom.pz[nu];
+                        let raw_dot = ex * sd[0] + ey * sd[1] + ez * sd[2];
+                        if raw_dot > 0.0 {
+                            let len2 = (ex * ex + ey * ey + ez * ez).max(1e-24);
+                            let dot_sq = raw_dot * raw_dot;
+                            if dot_sq > best_dot_sq * len2 {
+                                best_dot_sq = dot_sq / len2;
+                                best_c = colors[nu];
+                            }
                         }
                     }
                     updates.push((v, blend_rgba(colors[v], best_c, w, PaintBlendMode::Mix)));
@@ -359,21 +385,25 @@ pub fn vertex_paint_dab(
                 }
             }
             PaintBrushKind::Clone => {
-                let snap = colors.to_vec();
+                // Read from `colors` into a local O(|cand|) buffer first so we never clone the whole mesh's color array!
+                let mut updates = Vec::with_capacity(cand.len());
                 for &(v, w) in &cand {
                     let tx = geom.px[v] + params.clone_offset[0];
                     let ty = geom.py[v] + params.clone_offset[1];
                     let tz = geom.pz[v] + params.clone_offset[2];
                     let mut best_v = v;
                     let mut best_d2 = f32::INFINITY;
-                    let mut probe_hits = Vec::new();
-                    if pbvh.valid && !pbvh.leaves.is_empty() {
+                    if use_pbvh {
+                        probe_hits.clear();
                         pbvh.query_sphere([tx, ty, tz], r, &mut probe_hits);
                         for &li in &probe_hits {
                             let leaf = pbvh.leaves[li as usize];
                             for vid in leaf.vert_start..(leaf.vert_start + leaf.vert_count) {
                                 let vu = vid as usize;
-                                let d2 = (geom.px[vu] - tx).powi(2) + (geom.py[vu] - ty).powi(2) + (geom.pz[vu] - tz).powi(2);
+                                let ddx = geom.px[vu] - tx;
+                                let ddy = geom.py[vu] - ty;
+                                let ddz = geom.pz[vu] - tz;
+                                let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
                                 if d2 < best_d2 {
                                     best_d2 = d2;
                                     best_v = vu;
@@ -381,19 +411,33 @@ pub fn vertex_paint_dab(
                             }
                         }
                     }
-                    colors[v] = blend_rgba(colors[v], snap[best_v], w, params.blend);
+                    updates.push((v, blend_rgba(colors[v], colors[best_v], w, params.blend)));
+                }
+                for (v, c) in updates {
+                    colors[v] = c;
                 }
             }
             PaintBrushKind::Mask => {}
         }
 
-        if let (Some(&(v0, _)), Some(&(v1, _))) = (cand.first(), cand.last()) {
-            let lo = v0.min(v1) as u32;
-            let hi = v0.max(v1) as u32;
-            dirty.mark_vertex_range(lo, hi - lo + 1, DirtyFlags::COLORS_PAINT);
+        if use_pbvh {
+            for &li in &touched_leaves {
+                let leaf = pbvh.leaves[li as usize];
+                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, DirtyFlags::COLORS_PAINT);
+            }
+        } else {
+            let (mut lo, mut hi) = (usize::MAX, 0usize);
+            for &(v, _) in &cand {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            if lo <= hi {
+                dirty.mark_vertex_range(lo as u32, (hi - lo + 1) as u32, DirtyFlags::COLORS_PAINT);
+            }
         }
         total_mod += cand.len() as u32;
     }
+    attrs.columns.insert(color_key, color_col);
     total_mod
 }
 
@@ -408,35 +452,62 @@ pub fn vertex_paint_fill(
     face_set_filter: Option<i32>,
 ) -> u32 {
     let vc = geom.vertex_count();
-    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec());
-    let fsets = attrs.get_i32(AttrDomain::Face, semantic::FACE_SET).map(|s| s.to_vec());
-    let mut allowed = vec![face_set_filter.is_none(); vc];
-    if let (Some(target_fs), Some(fs)) = (face_set_filter, fsets.as_ref()) {
+    if vc == 0 {
+        return 0;
+    }
+    let _ = ensure_vertex_colors(attrs, vc);
+    let color_key = (AttrDomain::Vertex, semantic::COLOR0.to_string());
+    let Some(mut color_col) = attrs.columns.remove(&color_key) else {
+        return 0;
+    };
+    let AttrColumn::Vec4(colors) = &mut color_col else {
+        attrs.columns.insert(color_key, color_col);
+        return 0;
+    };
+    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
+    let fsets = attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
+    let allowed: Option<Vec<bool>> = if let (Some(target_fs), Some(fs)) = (face_set_filter, fsets) {
+        let mut flags = vec![false; vc];
         for t in 0..geom.tri_count() {
             let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if fs.get(f).copied().unwrap_or(0) == target_fs {
                 let tb = t * 3;
-                allowed[geom.tri_indices[tb] as usize] = true;
-                allowed[geom.tri_indices[tb + 1] as usize] = true;
-                allowed[geom.tri_indices[tb + 2] as usize] = true;
+                flags[geom.tri_indices[tb] as usize] = true;
+                flags[geom.tri_indices[tb + 1] as usize] = true;
+                flags[geom.tri_indices[tb + 2] as usize] = true;
             }
         }
-    }
-    let hidden = attrs.vert_hide.clone();
-    let colors = ensure_vertex_colors(attrs, vc);
-    let mut count = 0u32;
-    for v in 0..vc {
-        if !allowed[v] || hidden.get(v) {
-            continue;
+        Some(flags)
+    } else if face_set_filter.is_some() {
+        Some(vec![false; vc])
+    } else {
+        None
+    };
+    let hidden = &attrs.vert_hide;
+    let count = std::sync::atomic::AtomicU32::new(0);
+    let cp = colors.as_mut_ptr() as usize;
+    let allowed_ref = allowed.as_deref();
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let dst = cp as *mut [f32; 4];
+        let mut local = 0u32;
+        for v in beg..end {
+            if allowed_ref.is_some_and(|a| !a[v]) || hidden.get(v) {
+                continue;
+            }
+            let unmasked = (1.0 - mask.map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
+            if unmasked > 1e-6 {
+                let cell = dst.add(v);
+                *cell = blend_rgba(*cell, color, strength * unmasked, blend);
+                local += 1;
+            }
         }
-        let unmasked = (1.0 - mask.as_ref().map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
-        if unmasked > 1e-6 {
-            colors[v] = blend_rgba(colors[v], color, strength * unmasked, blend);
-            count += 1;
+        if local > 0 {
+            count.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+    });
+    attrs.columns.insert(color_key, color_col);
     dirty.mark_all_dirty(vc as u32);
-    count
+    count.into_inner()
 }
 
 /// Blender 5 Vertex Paint **Gradient Tool** (Linear or Radial ramp from `start_color` at `p0` to `end_color` at `p1`).
@@ -454,38 +525,61 @@ pub fn vertex_paint_gradient(
     blend: PaintBlendMode,
 ) -> u32 {
     let vc = geom.vertex_count();
+    if vc == 0 {
+        return 0;
+    }
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let dz = p1[2] - p0[2];
     let len2 = (dx * dx + dy * dy + dz * dz).max(1e-12);
-    let len = len2.sqrt();
-    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec());
-    let hidden = attrs.vert_hide.clone();
-    let colors = ensure_vertex_colors(attrs, vc);
-
-    for v in 0..vc {
-        if hidden.get(v) {
-            continue;
+    let inv_len2 = 1.0 / len2;
+    let inv_len = 1.0 / len2.sqrt();
+    let _ = ensure_vertex_colors(attrs, vc);
+    let color_key = (AttrDomain::Vertex, semantic::COLOR0.to_string());
+    let Some(mut color_col) = attrs.columns.remove(&color_key) else {
+        return 0;
+    };
+    let AttrColumn::Vec4(colors) = &mut color_col else {
+        attrs.columns.insert(color_key, color_col);
+        return 0;
+    };
+    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
+    let hidden = &attrs.vert_hide;
+    let cp = colors.as_mut_ptr() as usize;
+    let dc = [
+        end_color[0] - start_color[0],
+        end_color[1] - start_color[1],
+        end_color[2] - start_color[2],
+        end_color[3] - start_color[3],
+    ];
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let dst = cp as *mut [f32; 4];
+        for v in beg..end {
+            if hidden.get(v) {
+                continue;
+            }
+            let unmasked = (1.0 - mask.map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
+            if unmasked <= 1e-6 {
+                continue;
+            }
+            let rx = geom.px[v] - p0[0];
+            let ry = geom.py[v] - p0[1];
+            let rz = geom.pz[v] - p0[2];
+            let t = match kind {
+                GradientKind::Linear => ((rx * dx + ry * dy + rz * dz) * inv_len2).clamp(0.0, 1.0),
+                GradientKind::Radial => ((rx * rx + ry * ry + rz * rz).sqrt() * inv_len).clamp(0.0, 1.0),
+            };
+            let c = [
+                start_color[0] + dc[0] * t,
+                start_color[1] + dc[1] * t,
+                start_color[2] + dc[2] * t,
+                start_color[3] + dc[3] * t,
+            ];
+            let cell = dst.add(v);
+            *cell = blend_rgba(*cell, c, strength * unmasked, blend);
         }
-        let unmasked = (1.0 - mask.as_ref().map_or(0.0, |m| m.get(v).copied().unwrap_or(0.0))).clamp(0.0, 1.0);
-        if unmasked <= 1e-6 {
-            continue;
-        }
-        let rx = geom.px[v] - p0[0];
-        let ry = geom.py[v] - p0[1];
-        let rz = geom.pz[v] - p0[2];
-        let t = match kind {
-            GradientKind::Linear => ((rx * dx + ry * dy + rz * dz) / len2).clamp(0.0, 1.0),
-            GradientKind::Radial => ((rx * rx + ry * ry + rz * rz).sqrt() / len).clamp(0.0, 1.0),
-        };
-        let c = [
-            start_color[0] + (end_color[0] - start_color[0]) * t,
-            start_color[1] + (end_color[1] - start_color[1]) * t,
-            start_color[2] + (end_color[2] - start_color[2]) * t,
-            start_color[3] + (end_color[3] - start_color[3]) * t,
-        ];
-        colors[v] = blend_rgba(colors[v], c, strength * unmasked, blend);
-    }
+    });
+    attrs.columns.insert(color_key, color_col);
     dirty.mark_all_dirty(vc as u32);
     vc as u32
 }
@@ -507,55 +601,78 @@ pub fn vertex_paint_dirty_colors(
         return 0;
     }
     geom.ensure_adjacency();
+    let lo = dirt_angle_rad.min(highlight_angle_rad);
+    let hi = dirt_angle_rad.max(highlight_angle_rad).max(lo + 1e-4);
+    let inv_span = 1.0 / (hi - lo);
     let mut vals = vec![0.5f32; vc];
-    for v in 0..vc {
-        let nbrs = geom.adjacency.neighbors_of(v as u32);
-        if nbrs.is_empty() {
-            continue;
-        }
-        let mut dot_sum = 0.0f32;
-        for &nb in nbrs {
-            let nu = nb as usize;
-            let ex = geom.px[nu] - geom.px[v];
-            let ey = geom.py[nu] - geom.py[v];
-            let ez = geom.pz[nu] - geom.pz[v];
-            let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-12);
-            let d = (ex * geom.nx[v] + ey * geom.ny[v] + ez * geom.nz[v]) / el;
-            // Positive `d` means neighbors sit ABOVE tangent plane -> concave cavity!
-            dot_sum += d;
-        }
-        let mean_d = (dot_sum / nbrs.len() as f32).clamp(-1.0, 1.0);
-        // Convert to angle around pi/2: cavity > pi/2 -> smaller brightness, ridge < pi/2 -> brighter!
-        let angle = std::f32::consts::FRAC_PI_2 - mean_d.asin();
-        let lo = dirt_angle_rad.min(highlight_angle_rad);
-        let hi = dirt_angle_rad.max(highlight_angle_rad).max(lo + 1e-4);
-        let mut norm = ((angle - lo) / (hi - lo)).clamp(0.0, 1.0);
-        if dirt_only {
-            norm = norm.min(1.0);
-        }
-        vals[v] = norm;
-    }
-
-    let bs = blur_strength.clamp(0.0, 1.0);
-    for _ in 0..blur_iterations {
-        let prev = vals.clone();
-        for v in 0..vc {
-            let nbrs = geom.adjacency.neighbors_of(v as u32);
+    let vals_p = vals.as_mut_ptr() as usize;
+    let g_ref: &GeometryStore = geom;
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let vp = vals_p as *mut f32;
+        for v in beg..end {
+            let nbrs = g_ref.adjacency.neighbors_of(v as u32);
             if nbrs.is_empty() {
                 continue;
             }
-            let avg = nbrs.iter().map(|&nb| prev[nb as usize]).sum::<f32>() / nbrs.len() as f32;
-            vals[v] = prev[v] + (avg - prev[v]) * bs;
+            let mut dot_sum = 0.0f32;
+            for &nb in nbrs {
+                let nu = nb as usize;
+                let ex = g_ref.px[nu] - g_ref.px[v];
+                let ey = g_ref.py[nu] - g_ref.py[v];
+                let ez = g_ref.pz[nu] - g_ref.pz[v];
+                let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-12);
+                let d = (ex * g_ref.nx[v] + ey * g_ref.ny[v] + ez * g_ref.nz[v]) / el;
+                dot_sum += d;
+            }
+            let mean_d = (dot_sum / nbrs.len() as f32).clamp(-1.0, 1.0);
+            let angle = std::f32::consts::FRAC_PI_2 - mean_d.asin();
+            let mut norm = ((angle - lo) * inv_span).clamp(0.0, 1.0);
+            if dirt_only {
+                norm = norm.min(1.0);
+            }
+            *vp.add(v) = norm;
+        }
+    });
+
+    let bs = blur_strength.clamp(0.0, 1.0);
+    if blur_iterations > 0 {
+        let mut next_vals = vec![0.0f32; vc];
+        for _ in 0..blur_iterations {
+            let src: &[f32] = &vals;
+            let dst_p = next_vals.as_mut_ptr() as usize;
+            parallel_for(vc, 4096, |beg, end| unsafe {
+                let dp = dst_p as *mut f32;
+                for v in beg..end {
+                    let nbrs = g_ref.adjacency.neighbors_of(v as u32);
+                    if nbrs.is_empty() {
+                        *dp.add(v) = src[v];
+                        continue;
+                    }
+                    let mut sum = 0.0f32;
+                    for &nb in nbrs {
+                        sum += src[nb as usize];
+                    }
+                    let avg = sum / nbrs.len() as f32;
+                    *dp.add(v) = src[v] + (avg - src[v]) * bs;
+                }
+            });
+            std::mem::swap(&mut vals, &mut next_vals);
         }
     }
 
     let colors = ensure_vertex_colors(attrs, vc);
-    for v in 0..vc {
-        let g = vals[v];
-        colors[v][0] = (colors[v][0] * g).clamp(0.0, 1.0);
-        colors[v][1] = (colors[v][1] * g).clamp(0.0, 1.0);
-        colors[v][2] = (colors[v][2] * g).clamp(0.0, 1.0);
-    }
+    let cp = colors.as_mut_ptr() as usize;
+    let vals_r: &[f32] = &vals;
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let dst = cp as *mut [f32; 4];
+        for v in beg..end {
+            let g = vals_r[v];
+            let c = &mut *dst.add(v);
+            c[0] = (c[0] * g).clamp(0.0, 1.0);
+            c[1] = (c[1] * g).clamp(0.0, 1.0);
+            c[2] = (c[2] * g).clamp(0.0, 1.0);
+        }
+    });
     dirty.mark_all_dirty(vc as u32);
     vc as u32
 }
@@ -663,48 +780,73 @@ impl TextureTile {
     /// Packs tile pixels into tightly packed RGBA8 bytes for GPU upload.
     pub fn pack_rgba8(&self) -> Vec<u8> {
         let srgb = self.color_depth == ColorDepth::U8Srgb;
-        let mut out = vec![0u8; self.pixels.len() * 4];
-        for (i, p) in self.pixels.iter().enumerate() {
-            let b = i * 4;
-            let enc = |v: f32| {
-                let c = v.clamp(0.0, 1.0);
-                ((if srgb { linear_to_srgb(c) } else { c }) * 255.0 + 0.5) as u8
-            };
-            out[b] = enc(p[0]);
-            out[b + 1] = enc(p[1]);
-            out[b + 2] = enc(p[2]);
-            out[b + 3] = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
+        let n = self.pixels.len();
+        let mut out = vec![0u8; n * 4];
+        let src = &self.pixels;
+        let dst_p = out.as_mut_ptr() as usize;
+        parallel_for(n, 8192, |beg, end| unsafe {
+            let dst = dst_p as *mut u8;
+            for i in beg..end {
+                let p = src[i];
+                let b = i * 4;
+                if srgb {
+                    *dst.add(b) = (linear_to_srgb_lut(p[0]) * 255.0 + 0.5) as u8;
+                    *dst.add(b + 1) = (linear_to_srgb_lut(p[1]) * 255.0 + 0.5) as u8;
+                    *dst.add(b + 2) = (linear_to_srgb_lut(p[2]) * 255.0 + 0.5) as u8;
+                } else {
+                    *dst.add(b) = (p[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *dst.add(b + 1) = (p[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *dst.add(b + 2) = (p[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+                *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        });
         out
     }
 
     /// Packs tile pixels into **16-bit unsigned integer (`u16`, 0..65535)** RGBA samples (64 bpp).
     pub fn pack_rgba16_unorm(&self, srgb: bool) -> Vec<u16> {
-        let mut out = vec![0u16; self.pixels.len() * 4];
-        for (i, p) in self.pixels.iter().enumerate() {
-            let b = i * 4;
-            let enc = |v: f32| {
-                let c = v.clamp(0.0, 1.0);
-                ((if srgb { linear_to_srgb(c) } else { c }) * 65535.0 + 0.5) as u16
-            };
-            out[b] = enc(p[0]);
-            out[b + 1] = enc(p[1]);
-            out[b + 2] = enc(p[2]);
-            out[b + 3] = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-        }
+        let n = self.pixels.len();
+        let mut out = vec![0u16; n * 4];
+        let src = &self.pixels;
+        let dst_p = out.as_mut_ptr() as usize;
+        parallel_for(n, 8192, |beg, end| unsafe {
+            let dst = dst_p as *mut u16;
+            for i in beg..end {
+                let p = src[i];
+                let b = i * 4;
+                if srgb {
+                    *dst.add(b) = (linear_to_srgb_lut(p[0]) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 1) = (linear_to_srgb_lut(p[1]) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 2) = (linear_to_srgb_lut(p[2]) * 65535.0 + 0.5) as u16;
+                } else {
+                    *dst.add(b) = (p[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 1) = (p[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                    *dst.add(b + 2) = (p[2].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                }
+                *dst.add(b + 3) = (p[3].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            }
+        });
         out
     }
 
     /// Packs unclamped HDR tile pixels into **16-bit IEEE 754 half-float (`u16`)** RGBA samples (64 bpp `RGBA16F`).
     pub fn pack_rgba16f(&self) -> Vec<u16> {
-        let mut out = vec![0u16; self.pixels.len() * 4];
-        for (i, p) in self.pixels.iter().enumerate() {
-            let b = i * 4;
-            out[b] = f32_to_f16(p[0]);
-            out[b + 1] = f32_to_f16(p[1]);
-            out[b + 2] = f32_to_f16(p[2]);
-            out[b + 3] = f32_to_f16(p[3]);
-        }
+        let n = self.pixels.len();
+        let mut out = vec![0u16; n * 4];
+        let src = &self.pixels;
+        let dst_p = out.as_mut_ptr() as usize;
+        parallel_for(n, 8192, |beg, end| unsafe {
+            let dst = dst_p as *mut u16;
+            for i in beg..end {
+                let p = src[i];
+                let b = i * 4;
+                *dst.add(b) = f32_to_f16(p[0]);
+                *dst.add(b + 1) = f32_to_f16(p[1]);
+                *dst.add(b + 2) = f32_to_f16(p[2]);
+                *dst.add(b + 3) = f32_to_f16(p[3]);
+            }
+        });
         out
     }
 
@@ -755,25 +897,6 @@ impl UdimTextureSet {
     }
 }
 
-#[inline]
-fn get_tri_uvs(geom: &GeometryStore, attrs: &AttributeStore, tri: usize) -> Option<[[f32; 2]; 3]> {
-    let tb = tri * 3;
-    if let Some(cuv) = attrs.get_vec2(AttrDomain::Corner, semantic::UV0) {
-        if cuv.len() >= tb + 3 {
-            return Some([cuv[tb], cuv[tb + 1], cuv[tb + 2]]);
-        }
-    }
-    if let Some(vuv) = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        let a = geom.tri_indices[tb] as usize;
-        let b = geom.tri_indices[tb + 1] as usize;
-        let c = geom.tri_indices[tb + 2] as usize;
-        if a < vuv.len() && b < vuv.len() && c < vuv.len() {
-            return Some([vuv[a], vuv[b], vuv[c]]);
-        }
-    }
-    None
-}
-
 /// **3D-to-2D Texture Projection Paint Dab** across UV seams and UDIM tiles!
 /// Finds every triangle overlapping the 3D brush sphere, rasterizes its UV triangle in pixel space,
 /// evaluates exact 3D world position + interpolated normal + falloff + alpha stamp + 12 blend modes,
@@ -821,22 +944,13 @@ pub fn texture_paint_3d_dab(
         y1: u32,
     }
 
-    for sym in symmetry_signs(params.symmetry) {
+    let (syms, sym_count) = symmetry_signs(params.symmetry);
+    for &sym in &syms[..sym_count] {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = [normal[0] * sym[0], normal[1] * sym[1], normal[2] * sym[2]];
 
-        // Snapshot for Soften/Smear/Clone brushes.
-        let snap_tiles: Option<HashMap<u32, Vec<[f32; 4]>>> = if matches!(
-            params.kind,
-            PaintBrushKind::Blur | PaintBrushKind::Smear | PaintBrushKind::Clone
-        ) {
-            Some(canvas.tiles.iter().map(|(&id, t)| (id, t.pixels.clone())).collect())
-        } else {
-            None
-        };
-
         // Group sphere-overlapping triangles by UDIM tile with precomputed pixel-space edge equations.
-        let mut by_tile: HashMap<u32, Vec<PaintTri>> = HashMap::new();
+        let mut by_tile: DetHashMap<u32, Vec<PaintTri>> = DetHashMap::default();
         for t in 0..tc {
             let tb = t * 3;
             let a = geom.tri_indices[tb] as usize;
@@ -890,7 +1004,18 @@ pub fn texture_paint_3d_dab(
             });
         }
 
+        let needs_snap = matches!(
+            params.kind,
+            PaintBrushKind::Blur | PaintBrushKind::Smear | PaintBrushKind::Clone
+        );
+
         // Race-free 16-core parallel scanline-band rasterization per UDIM tile!
+        let do_normal_cull = params.normal_cull_dot > -0.99;
+        let cull_thresh = params.normal_cull_dot;
+        let cull_thresh2 = cull_thresh * cull_thresh;
+        let cull_nonneg = cull_thresh >= 0.0;
+        const INV_9: f32 = 1.0 / 9.0;
+
         for (udim, tris) in by_tile {
             if tris.is_empty() { continue; }
             let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
@@ -898,6 +1023,8 @@ pub fn texture_paint_3d_dab(
             let th = tile.height as usize;
             let w_f = tile.width as f32;
             let h_f = tile.height as f32;
+            let clone_dx = (params.clone_offset[0] * w_f) as i32;
+            let clone_dy = (params.clone_offset[1] * h_f) as i32;
             let mut min_x = tile.width;
             let mut min_y = tile.height;
             let mut max_x = 0u32;
@@ -908,6 +1035,36 @@ pub fn texture_paint_3d_dab(
                 max_x = max_x.max(pt.x1);
                 max_y = max_y.max(pt.y1);
             }
+            // Copy only the sub-rect that Blur/Smear/Clone can read instead of cloning the whole tile!
+            let (snap_x0, snap_y0, snap_w, snap_buf): (usize, usize, usize, Option<Vec<[f32; 4]>>) = if needs_snap {
+                let (sx0, sx1, sy0, sy1) = if params.kind == PaintBrushKind::Blur {
+                    (
+                        min_x.saturating_sub(1) as usize,
+                        (max_x + 1).min(tile.width - 1) as usize,
+                        min_y.saturating_sub(1) as usize,
+                        (max_y + 1).min(tile.height - 1) as usize,
+                    )
+                } else {
+                    let max_xi = tw as i32 - 1;
+                    let max_yi = th as i32 - 1;
+                    (
+                        (min_x as i32 + clone_dx).clamp(0, max_xi) as usize,
+                        (max_x as i32 + clone_dx).clamp(0, max_xi) as usize,
+                        (min_y as i32 + clone_dy).clamp(0, max_yi) as usize,
+                        (max_y as i32 + clone_dy).clamp(0, max_yi) as usize,
+                    )
+                };
+                let sw = sx1 - sx0 + 1;
+                let sh = sy1 - sy0 + 1;
+                let mut buf = Vec::with_capacity(sw * sh);
+                for y in sy0..=sy1 {
+                    let start = y * tw + sx0;
+                    buf.extend_from_slice(&tile.pixels[start..start + sw]);
+                }
+                (sx0, sy0, sw, Some(buf))
+            } else {
+                (0, 0, 0, None)
+            };
             let band_h = 32usize;
             let b_start = min_y as usize / band_h;
             let b_end = max_y as usize / band_h;
@@ -917,7 +1074,11 @@ pub fn texture_paint_3d_dab(
             let px_p = tile.pixels.as_mut_ptr() as usize;
             let mk_p = tile.mask.as_mut_ptr() as usize;
             let cnt_p = band_counts.as_mut_ptr() as usize;
-            let snap_slice: Option<&[[f32; 4]]> = snap_tiles.as_ref().and_then(|m| m.get(&udim)).map(|v| v.as_slice());
+            let snap_slice: Option<&[[f32; 4]]> = snap_buf.as_deref();
+            let snap_x1 = snap_x0 + snap_w.saturating_sub(1);
+            let snap_y1 = if snap_w > 0 { snap_y0 + (snap_buf.as_ref().map_or(0, |v| v.len()) / snap_w).saturating_sub(1) } else { 0 };
+            let tw_i32 = tw as i32 - 1;
+            let th_i32 = th as i32 - 1;
 
             parallel_for(n_bands, 1, |bi_beg, bi_end| unsafe {
                 let dpx = px_p as *mut [f32; 4];
@@ -936,10 +1097,12 @@ pub fn texture_paint_3d_dab(
                         let dl0_dy = (pt.p2[0] - pt.p1[0]) * pt.inv_denom;
                         let dl1_dy = (pt.p0[0] - pt.p2[0]) * pt.inv_denom;
                         let fx0 = pt.x0 as f32 + 0.5;
+                        let fy0 = y_beg as f32 + 0.5;
+                        let mut l0_row = dl0_dx * (fx0 - pt.p2[0]) + dl0_dy * (fy0 - pt.p2[1]);
+                        let mut l1_row = dl1_dx * (fx0 - pt.p2[0]) + dl1_dy * (fy0 - pt.p2[1]);
                         for py in y_beg..=y_end {
-                            let fy = py as f32 + 0.5;
-                            let mut l0 = (pt.p1[1] - pt.p2[1]) * (fx0 - pt.p2[0]) * pt.inv_denom + dl0_dy * (fy - pt.p2[1]);
-                            let mut l1 = (pt.p2[1] - pt.p0[1]) * (fx0 - pt.p2[0]) * pt.inv_denom + dl1_dy * (fy - pt.p2[1]);
+                            let mut l0 = l0_row;
+                            let mut l1 = l1_row;
                             let row_off = py as usize * tw;
                             for px in pt.x0..=pt.x1 {
                                 let l2 = 1.0 - l0 - l1;
@@ -952,16 +1115,20 @@ pub fn texture_paint_3d_dab(
                                     let dz = wz - sc[2];
                                     let d2 = dx * dx + dy * dy + dz * dz;
                                     if d2 < r2 {
-                                        let mut pass = true;
-                                        if params.normal_cull_dot > -0.99 {
+                                        let pass = if do_normal_cull {
                                             let nx = pt.na[0] * l0 + pt.nb[0] * l1 + pt.nc[0] * l2;
                                             let ny = pt.na[1] * l0 + pt.nb[1] * l1 + pt.nc[1] * l2;
                                             let nz = pt.na[2] * l0 + pt.nb[2] * l1 + pt.nc[2] * l2;
-                                            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-                                            if (nx * sn[0] + ny * sn[1] + nz * sn[2]) / nl < params.normal_cull_dot {
-                                                pass = false;
+                                            let dot = nx * sn[0] + ny * sn[1] + nz * sn[2];
+                                            let n2 = (nx * nx + ny * ny + nz * nz).max(1e-24);
+                                            if cull_nonneg {
+                                                dot >= 0.0 && dot * dot >= cull_thresh2 * n2
+                                            } else {
+                                                dot >= 0.0 || dot * dot <= cull_thresh2 * n2
                                             }
-                                        }
+                                        } else {
+                                            true
+                                        };
                                         if pass {
                                             let idx = row_off + px as usize;
                                             let mut weight = eval_falloff(params.falloff, d2.sqrt() * inv_r) * params.strength;
@@ -982,25 +1149,41 @@ pub fn texture_paint_3d_dab(
                                                         }
                                                         PaintBrushKind::Blur => {
                                                             if let Some(snap) = snap_slice {
-                                                                let (mut sr, mut sg, mut sb, mut sa, mut cnt) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                                                                for oy in -1i32..=1 {
-                                                                    let ny = (py as i32 + oy).clamp(0, th as i32 - 1) as usize;
-                                                                    for ox in -1i32..=1 {
-                                                                        let nx = (px as i32 + ox).clamp(0, tw as i32 - 1) as usize;
-                                                                        let c = snap[ny * tw + nx];
+                                                                let pxu = px as usize;
+                                                                let pyu = py as usize;
+                                                                let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                                                if pxu > snap_x0 && pxu < snap_x1 && pyu > snap_y0 && pyu < snap_y1 {
+                                                                    let lx = pxu - snap_x0;
+                                                                    let r1 = (pyu - snap_y0) * snap_w + lx;
+                                                                    let r0 = r1 - snap_w;
+                                                                    let r2 = r1 + snap_w;
+                                                                    for &c in &[
+                                                                        snap[r0 - 1], snap[r0], snap[r0 + 1],
+                                                                        snap[r1 - 1], snap[r1], snap[r1 + 1],
+                                                                        snap[r2 - 1], snap[r2], snap[r2 + 1],
+                                                                    ] {
                                                                         sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
-                                                                        cnt += 1.0;
+                                                                    }
+                                                                } else {
+                                                                    for oy in -1i32..=1 {
+                                                                        let ny = (py as i32 + oy).clamp(0, th_i32) as usize - snap_y0;
+                                                                        let srow = ny * snap_w;
+                                                                        for ox in -1i32..=1 {
+                                                                            let nx = (px as i32 + ox).clamp(0, tw_i32) as usize - snap_x0;
+                                                                            let c = snap[srow + nx];
+                                                                            sr += c[0]; sg += c[1]; sb += c[2]; sa += c[3];
+                                                                        }
                                                                     }
                                                                 }
-                                                                let avg = [sr / cnt, sg / cnt, sb / cnt, sa / cnt];
+                                                                let avg = [sr * INV_9, sg * INV_9, sb * INV_9, sa * INV_9];
                                                                 *dpx.add(idx) = blend_rgba(*dpx.add(idx), avg, weight, PaintBlendMode::Mix);
                                                             }
                                                         }
                                                         PaintBrushKind::Smear | PaintBrushKind::Clone => {
                                                             if let Some(snap) = snap_slice {
-                                                                let ox = (px as i32 + (params.clone_offset[0] * w_f) as i32).clamp(0, tw as i32 - 1) as usize;
-                                                                let oy = (py as i32 + (params.clone_offset[1] * h_f) as i32).clamp(0, th as i32 - 1) as usize;
-                                                                let src = snap[oy * tw + ox];
+                                                                let ox = (px as i32 + clone_dx).clamp(0, tw_i32) as usize - snap_x0;
+                                                                let oy = (py as i32 + clone_dy).clamp(0, th_i32) as usize - snap_y0;
+                                                                let src = snap[oy * snap_w + ox];
                                                                 *dpx.add(idx) = blend_rgba(*dpx.add(idx), src, weight, params.blend);
                                                             }
                                                         }
@@ -1015,6 +1198,8 @@ pub fn texture_paint_3d_dab(
                                 l0 += dl0_dx;
                                 l1 += dl1_dx;
                             }
+                            l0_row += dl0_dy;
+                            l1_row += dl1_dy;
                         }
                     }
                     *dcnt.add(bi) = local_hits;
@@ -1049,7 +1234,7 @@ pub fn dilate_uv_seams(
         return;
     }
 
-    let mut coverage: HashMap<u32, Vec<u8>> = canvas
+    let mut coverage: DetHashMap<u32, Vec<u8>> = canvas
         .tiles
         .iter()
         .map(|(&id, t)| (id, vec![0u8; (t.width * t.height) as usize]))
@@ -1093,10 +1278,12 @@ pub fn dilate_uv_seams(
                 let dl0_dy = (p2[0] - p1[0]) * inv_d;
                 let dl1_dy = (p0[0] - p2[0]) * inv_d;
                 let fx0 = x0 as f32 + 0.5;
+                let fy0 = y0 as f32 + 0.5;
+                let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+                let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
                 for py in y0..=y1 {
-                    let fy = py as f32 + 0.5;
-                    let mut l0 = (p1[1] - p2[1]) * (fx0 - p2[0]) * inv_d + dl0_dy * (fy - p2[1]);
-                    let mut l1 = (p2[1] - p0[1]) * (fx0 - p2[0]) * inv_d + dl1_dy * (fy - p2[1]);
+                    let mut l0 = l0_row;
+                    let mut l1 = l1_row;
                     let row = py as usize * tw;
                     for px in x0..=x1 {
                         let l2 = 1.0 - l0 - l1;
@@ -1106,6 +1293,8 @@ pub fn dilate_uv_seams(
                         l0 += dl0_dx;
                         l1 += dl1_dx;
                     }
+                    l0_row += dl0_dy;
+                    l1_row += dl1_dy;
                 }
             }
         });
@@ -1139,17 +1328,28 @@ pub fn dilate_uv_seams(
             let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
             let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
             let tw = tile.width as usize;
+            let dl0_dx = (p1[1] - p2[1]) * inv_d;
+            let dl1_dx = (p2[1] - p0[1]) * inv_d;
+            let dl0_dy = (p2[0] - p1[0]) * inv_d;
+            let dl1_dy = (p0[0] - p2[0]) * inv_d;
+            let fx0 = x0 as f32 + 0.5;
+            let fy0 = y0 as f32 + 0.5;
+            let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+            let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
             for py in y0..=y1 {
-                let fy = py as f32 + 0.5;
+                let mut l0 = l0_row;
+                let mut l1 = l1_row;
+                let row = py as usize * tw;
                 for px in x0..=x1 {
-                    let fx = px as f32 + 0.5;
-                    let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
-                    let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
                     let l2 = 1.0 - l0 - l1;
                     if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                        cov[py as usize * tw + px as usize] = 1;
+                        cov[row + px as usize] = 1;
                     }
+                    l0 += dl0_dx;
+                    l1 += dl1_dx;
                 }
+                l0_row += dl0_dy;
+                l1_row += dl1_dy;
             }
         }
     }
@@ -1281,15 +1481,34 @@ pub fn bake_vertex_colors_to_texture(
     seam_bleed_px: u32,
 ) -> u32 {
     let Some(colors) = attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) else { return 0; };
+    let tc = geom.tri_count();
+    if tc == 0 || canvas.tiles.is_empty() {
+        return 0;
+    }
+    let corner_uvs = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    if corner_uvs.is_none() && vert_uvs.is_none() {
+        return 0;
+    }
     let mut written = 0u32;
-    for t in 0..geom.tri_count() {
-        let Some(uvs) = get_tri_uvs(geom, attrs, t) else { continue; };
+    for t in 0..tc {
         let tb = t * 3;
-        let c0 = colors[geom.tri_indices[tb] as usize];
-        let c1 = colors[geom.tri_indices[tb + 1] as usize];
-        let c2 = colors[geom.tri_indices[tb + 2] as usize];
-        let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) / 3.0;
-        let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) / 3.0;
+        let a = geom.tri_indices[tb] as usize;
+        let b = geom.tri_indices[tb + 1] as usize;
+        let c = geom.tri_indices[tb + 2] as usize;
+        let uvs = if let Some(cu) = corner_uvs {
+            [cu[tb], cu[tb + 1], cu[tb + 2]]
+        } else if let Some(vu) = vert_uvs {
+            if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+            [vu[a], vu[b], vu[c]]
+        } else {
+            continue;
+        };
+        let c0 = colors[a];
+        let c1 = colors[b];
+        let c2 = colors[c];
+        let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
+        let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
         let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
         let Some(tile) = canvas.tiles.get_mut(&udim) else { continue; };
         let tile_u0 = ((udim - 1001) % 10) as f32;
@@ -1307,15 +1526,22 @@ pub fn bake_vertex_colors_to_texture(
         let y0 = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).clamp(0, tile.height as i32 - 1) as u32;
         let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).clamp(0, tile.height as i32 - 1) as u32;
         let tw = tile.width as usize;
+        let dl0_dx = (p1[1] - p2[1]) * inv_d;
+        let dl1_dx = (p2[1] - p0[1]) * inv_d;
+        let dl0_dy = (p2[0] - p1[0]) * inv_d;
+        let dl1_dy = (p0[0] - p2[0]) * inv_d;
+        let fx0 = x0 as f32 + 0.5;
+        let fy0 = y0 as f32 + 0.5;
+        let mut l0_row = dl0_dx * (fx0 - p2[0]) + dl0_dy * (fy0 - p2[1]);
+        let mut l1_row = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
         for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
+            let mut l0 = l0_row;
+            let mut l1 = l1_row;
+            let row = py as usize * tw;
             for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let l0 = ((p1[1] - p2[1]) * (fx - p2[0]) + (p2[0] - p1[0]) * (fy - p2[1])) * inv_d;
-                let l1 = ((p2[1] - p0[1]) * (fx - p2[0]) + (p0[0] - p2[0]) * (fy - p2[1])) * inv_d;
                 let l2 = 1.0 - l0 - l1;
                 if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
-                    tile.pixels[py as usize * tw + px as usize] = [
+                    tile.pixels[row + px as usize] = [
                         c0[0] * l0 + c1[0] * l1 + c2[0] * l2,
                         c0[1] * l0 + c1[1] * l1 + c2[1] * l2,
                         c0[2] * l0 + c1[2] * l1 + c2[2] * l2,
@@ -1323,7 +1549,11 @@ pub fn bake_vertex_colors_to_texture(
                     ];
                     written += 1;
                 }
+                l0 += dl0_dx;
+                l1 += dl1_dx;
             }
+            l0_row += dl0_dy;
+            l1_row += dl1_dy;
         }
         tile.mark_dirty_rect(x0, y0, (x1 + 1).min(tile.width), (y1 + 1).min(tile.height));
     }
@@ -1341,17 +1571,35 @@ pub fn bake_texture_to_vertex_colors(
     canvas: &UdimTextureSet,
 ) -> u32 {
     let vc = geom.vertex_count();
+    let tc = geom.tri_count();
+    let corner_uvs = attrs.get_vec2(AttrDomain::Corner, semantic::UV0).filter(|u| u.len() == tc * 3);
+    let vert_uvs = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
+    if corner_uvs.is_none() && vert_uvs.is_none() {
+        return 0;
+    }
     let mut sum = vec![[0.0f32; 4]; vc];
     let mut cnt = vec![0u32; vc];
-    for t in 0..geom.tri_count() {
-        let Some(uvs) = get_tri_uvs(geom, attrs, t) else { continue; };
+    for t in 0..tc {
         let tb = t * 3;
+        let a = geom.tri_indices[tb] as usize;
+        let b = geom.tri_indices[tb + 1] as usize;
+        let c = geom.tri_indices[tb + 2] as usize;
+        let uvs = if let Some(cu) = corner_uvs {
+            [cu[tb], cu[tb + 1], cu[tb + 2]]
+        } else if let Some(vu) = vert_uvs {
+            if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+            [vu[a], vu[b], vu[c]]
+        } else {
+            continue;
+        };
+        let verts = [a, b, c];
         for k in 0..3 {
-            if let Some(c) = canvas.sample_uv(uvs[k][0], uvs[k][1]) {
-                let v = geom.tri_indices[tb + k] as usize;
-                for ch in 0..4 {
-                    sum[v][ch] += c[ch];
-                }
+            if let Some(col) = canvas.sample_uv(uvs[k][0], uvs[k][1]) {
+                let v = verts[k];
+                sum[v][0] += col[0];
+                sum[v][1] += col[1];
+                sum[v][2] += col[2];
+                sum[v][3] += col[3];
                 cnt[v] += 1;
             }
         }

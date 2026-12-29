@@ -2,7 +2,11 @@
 
 use std::fmt::Write as _;
 
+use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::geometry::GeometryStore;
+use crate::io_scene::{attach_face_slots, attach_polygon_corner_uvs, expand_polygon_corners_to_triangles};
+use crate::own_normals;
+use crate::pool::parallel_for;
 use crate::scene::Mesh;
 
 /// Parses Wavefront `.obj` text into a `Mesh`, preserving arbitrary n-gons.
@@ -10,6 +14,17 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut face_offsets: Vec<u32> = vec![0];
     let mut face_verts: Vec<u32> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    // The UV of every corner in `face_verts`.
+    let mut corner_uvs: Vec<Option<[f32; 2]>> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    // The normal of every corner in `face_verts`, zeros without one.
+    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
+    let mut materials: Vec<String> = Vec::new();
+    let mut slots: Vec<u32> = Vec::new();
+    // Faces before the first material.
+    const NO_MATERIAL: u32 = u32::MAX;
+    let mut slot = NO_MATERIAL;
 
     for (line_no, raw_line) in obj_text.lines().enumerate() {
         let line = raw_line.trim();
@@ -27,10 +42,27 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                 let z = parse_f32(parts.next(), line_no)?;
                 positions.push([x, y, z]);
             }
+            "vt" => {
+                let u = parse_f32(parts.next(), line_no)?;
+                let v = parts.next().map_or(Ok(0.0), |v| parse_f32(Some(v), line_no))?;
+                uvs.push([u, v]);
+            }
+            "vn" => normals.push([parse_f32(parts.next(), line_no)?, parse_f32(parts.next(), line_no)?, parse_f32(parts.next(), line_no)?]),
+            "usemtl" => {
+                let name = line["usemtl".len()..].trim();
+                let known = materials.iter().position(|m| m == name).unwrap_or_else(|| {
+                    materials.push(name.to_string());
+                    materials.len() - 1
+                });
+                slot = known as u32;
+            }
             "f" => {
                 let start_len = face_verts.len();
                 for tok in parts {
-                    let v_str = tok.split('/').next().unwrap_or("");
+                    let mut refs = tok.split('/');
+                    let v_str = refs.next().unwrap_or("");
+                    let uv = refs.next().and_then(|t| listed(&uvs, t));
+                    let normal = refs.next().and_then(|n| listed(&normals, n));
                     let raw_idx: i64 = v_str
                         .parse()
                         .map_err(|_| format!("line {}: invalid face vertex index '{tok}'", line_no + 1))?;
@@ -49,18 +81,45 @@ pub fn import_obj(name: &str, obj_text: &str) -> Result<Mesh, String> {
                         return Err(format!("line {}: vertex index {} out of bounds", line_no + 1, idx));
                     }
                     face_verts.push(idx as u32);
+                    corner_uvs.push(uv);
+                    corner_normals.push(normal.unwrap_or_default());
                 }
                 if face_verts.len() - start_len >= 3 {
                     face_offsets.push(face_verts.len() as u32);
+                    slots.push(slot);
                 } else {
                     face_verts.truncate(start_len);
+                    corner_uvs.truncate(start_len);
+                    corner_normals.truncate(start_len);
                 }
             }
             _ => {}
         }
     }
 
-    Ok(Mesh::from_polygons(name, &positions, &face_offsets, &face_verts))
+    let mut mesh = Mesh::from_polygons(name, &positions, &face_offsets, &face_verts);
+    if corner_uvs.iter().any(Option::is_some) {
+        let corner_uvs: Vec<[f32; 2]> = corner_uvs.into_iter().map(Option::unwrap_or_default).collect();
+        attach_polygon_corner_uvs(&mut mesh, positions.len(), &face_offsets, &face_verts, &corner_uvs);
+    }
+    if !normals.is_empty() {
+        let corner_normals = expand_polygon_corners_to_triangles(&mesh, &face_offsets, &face_verts, &corner_normals);
+        own_normals::keep_imported(&mut mesh, &corner_normals);
+    }
+    if !materials.is_empty() && slots.contains(&NO_MATERIAL) {
+        materials.push("Default".into());
+    }
+    let last = materials.len().saturating_sub(1) as u32;
+    attach_face_slots(&mut mesh, slots.into_iter().map(|s| s.min(last)).collect());
+    mesh.material_names = materials;
+    Ok(mesh)
+}
+
+/// What a corner of a face names: counted from 1, or back from the last one so far if it is negative.
+fn listed<T: Copy>(list: &[T], number: &str) -> Option<T> {
+    let number: isize = number.parse().ok()?;
+    let at = if number < 0 { list.len().checked_add_signed(number) } else { number.unsigned_abs().checked_sub(1) };
+    list.get(at?).copied()
 }
 
 /// Exports a `Mesh` to Wavefront `.obj` text (preserving n-gon faces when topology is present).
@@ -103,22 +162,39 @@ pub fn export_ply_binary(mesh: &Mesh) -> Vec<u8> {
     let header = format!(
         "ply\nformat binary_little_endian 1.0\nelement vertex {vc}\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face {tc}\nproperty list uchar int vertex_indices\nend_header\n"
     );
-    let mut bytes = Vec::with_capacity(header.len() + vc * 24 + tc * 13);
-    bytes.extend_from_slice(header.as_bytes());
-    for v in 0..vc {
-        bytes.extend_from_slice(&mesh.geom.px[v].to_le_bytes());
-        bytes.extend_from_slice(&mesh.geom.py[v].to_le_bytes());
-        bytes.extend_from_slice(&mesh.geom.pz[v].to_le_bytes());
-        bytes.extend_from_slice(&mesh.geom.nx[v].to_le_bytes());
-        bytes.extend_from_slice(&mesh.geom.ny[v].to_le_bytes());
-        bytes.extend_from_slice(&mesh.geom.nz[v].to_le_bytes());
-    }
-    for tri in mesh.geom.tri_indices.chunks_exact(3) {
-        bytes.push(3u8);
-        bytes.extend_from_slice(&(tri[0] as i32).to_le_bytes());
-        bytes.extend_from_slice(&(tri[1] as i32).to_le_bytes());
-        bytes.extend_from_slice(&(tri[2] as i32).to_le_bytes());
-    }
+    let hlen = header.len();
+    let vbytes = vc * 24;
+    let total = hlen + vbytes + tc * 13;
+    let mut bytes = vec![0u8; total];
+    bytes[..hlen].copy_from_slice(header.as_bytes());
+
+    let out_addr = bytes.as_mut_ptr() as usize;
+    let g = &mesh.geom;
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let base = (out_addr as *mut u8).add(hlen);
+        for v in beg..end {
+            let dst = std::slice::from_raw_parts_mut(base.add(v * 24), 24);
+            dst[0..4].copy_from_slice(&g.px[v].to_le_bytes());
+            dst[4..8].copy_from_slice(&g.py[v].to_le_bytes());
+            dst[8..12].copy_from_slice(&g.pz[v].to_le_bytes());
+            dst[12..16].copy_from_slice(&g.nx[v].to_le_bytes());
+            dst[16..20].copy_from_slice(&g.ny[v].to_le_bytes());
+            dst[20..24].copy_from_slice(&g.nz[v].to_le_bytes());
+        }
+    });
+    let tri_base = hlen + vbytes;
+    let indices = &g.tri_indices;
+    parallel_for(tc, 4096, |beg, end| unsafe {
+        let base = (out_addr as *mut u8).add(tri_base);
+        for t in beg..end {
+            let dst = std::slice::from_raw_parts_mut(base.add(t * 13), 13);
+            let tb = t * 3;
+            dst[0] = 3u8;
+            dst[1..5].copy_from_slice(&(indices[tb] as i32).to_le_bytes());
+            dst[5..9].copy_from_slice(&(indices[tb + 1] as i32).to_le_bytes());
+            dst[9..13].copy_from_slice(&(indices[tb + 2] as i32).to_le_bytes());
+        }
+    });
     bytes
 }
 
@@ -128,115 +204,133 @@ fn parse_f32(tok: Option<&str>, line_no: usize) -> Result<f32, String> {
         .map_err(|_| format!("line {}: invalid float", line_no + 1))
 }
 
-/// Exports triangles to **Binary STL** (`80B header + u32 tri_count + 50B per triangle`).
+/// STL files say neither their unit nor which way is up. Slicers and CAD programs take them as millimeters with Z up,
+/// while a scene is in meters with Y up.
+const STL_UNITS_PER_METER: f32 = 1000.0;
+
+fn stl_to_scene([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x / STL_UNITS_PER_METER, z / STL_UNITS_PER_METER, -y / STL_UNITS_PER_METER]
+}
+
+fn scene_to_stl([x, y, z]: [f32; 3]) -> [f32; 3] {
+    [x * STL_UNITS_PER_METER, -z * STL_UNITS_PER_METER, y * STL_UNITS_PER_METER]
+}
+
+/// Joins the corners that triangles share. STL files store the position of each corner on its own.
+struct StlWelder {
+    geom: GeometryStore,
+    known: DetHashMap<[i64; 3], u32>,
+    cell: f64,
+}
+
+impl StlWelder {
+    /// `largest` is the largest coordinate of the file. Numbers that differ by rounding only are one position, at any size.
+    fn new(largest: f32, triangles: usize) -> Self {
+        Self {
+            geom: GeometryStore::with_capacity(triangles / 2 + 16, triangles),
+            known: det_map_with_capacity(triangles),
+            cell: (f64::from(largest) * 2f64.powi(-21)).max(f64::from(f32::MIN_POSITIVE)),
+        }
+    }
+
+    fn add(&mut self, corners: [[f32; 3]; 3], face: u32) -> bool {
+        let ids = corners.map(|p| {
+            let key = p.map(|c| (f64::from(c) / self.cell).round() as i64);
+            *self.known.entry(key).or_insert_with(|| self.geom.push_vertex(stl_to_scene(p)))
+        });
+        let whole = ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0];
+        if whole {
+            self.geom.push_triangle(ids[0], ids[1], ids[2], face);
+        }
+        whole
+    }
+
+    fn finish(mut self, name: impl Into<String>) -> Mesh {
+        self.geom.recompute_normals_full();
+        self.geom.recompute_aabb();
+        Mesh::from_parts(name, self.geom, None)
+    }
+}
+
+fn largest(coordinates: impl Iterator<Item = f32>) -> f32 {
+    coordinates.map(f32::abs).filter(|c| c.is_finite()).fold(0.0, f32::max)
+}
+
+/// Exports triangles to **Binary STL** in millimeters with Z up (`80B header + u32 tri_count + 50B per triangle`).
 pub fn export_stl_binary(geom: &GeometryStore) -> Vec<u8> {
     let tc = geom.tri_count();
-    let mut buf = Vec::with_capacity(84 + tc * 50);
-    let mut header = [0u8; 80];
+    let mut buf = vec![0u8; 84 + tc * 50];
     let label = b"dittomesh binary STL";
-    header[..label.len()].copy_from_slice(label);
-    buf.extend_from_slice(&header);
-    buf.extend_from_slice(&(tc as u32).to_le_bytes());
+    buf[..label.len()].copy_from_slice(label);
+    buf[80..84].copy_from_slice(&(tc as u32).to_le_bytes());
 
-    for t in 0..tc {
-        let tb = t * 3;
-        let a = geom.tri_indices[tb] as usize;
-        let b = geom.tri_indices[tb + 1] as usize;
-        let c = geom.tri_indices[tb + 2] as usize;
-        let pa = [geom.px[a], geom.py[a], geom.pz[a]];
-        let pb = [geom.px[b], geom.py[b], geom.pz[b]];
-        let pc = [geom.px[c], geom.py[c], geom.pz[c]];
-        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-        let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
-        let l = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(1e-12);
-        let n = [cr[0] / l, cr[1] / l, cr[2] / l];
-        for v in [n, pa, pb, pc] {
-            for f in v {
-                buf.extend_from_slice(&f.to_le_bytes());
+    let buf_addr = buf.as_mut_ptr() as usize;
+    parallel_for(tc, 4096, |beg, end| unsafe {
+        let base = (buf_addr as *mut u8).add(84);
+        for t in beg..end {
+            let tb = t * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            let [pa, pb, pc] = [a, b, c].map(|v| scene_to_stl([geom.px[v], geom.py[v], geom.pz[v]]));
+            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+            let cr = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+            let l = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt().max(f32::MIN_POSITIVE);
+            let n = [cr[0] / l, cr[1] / l, cr[2] / l];
+            let dst = std::slice::from_raw_parts_mut(base.add(t * 50), 50);
+            let mut off = 0usize;
+            for v in [n, pa, pb, pc] {
+                for f in v {
+                    dst[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                    off += 4;
+                }
             }
+            dst[48] = 0;
+            dst[49] = 0;
         }
-        buf.extend_from_slice(&0u16.to_le_bytes());
-    }
+    });
     buf
 }
 
-/// Imports a **Binary STL** buffer with fast spatial-hash vertex welding into a watertight `Mesh`!
+/// Imports a **Binary STL** buffer in millimeters with Z up into a watertight `Mesh`.
 pub fn import_stl_binary(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> {
-    use std::collections::HashMap;
-    if bytes.len() < 84 {
-        return None;
+    let count = u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?) as usize;
+    let (triangles, _) = bytes.get(84..84usize.checked_add(count.checked_mul(50)?)?)?.as_chunks::<50>();
+    let coordinate = |t: &[u8; 50], at: usize| f32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]);
+    // A normal comes first.
+    let largest = largest(triangles.iter().flat_map(|t| (0..9).map(move |k| coordinate(t, 12 + k * 4))));
+    let mut mesh = StlWelder::new(largest, count);
+    for (face, t) in triangles.iter().enumerate() {
+        mesh.add(std::array::from_fn(|c| std::array::from_fn(|k| coordinate(t, 12 + c * 12 + k * 4))), face as u32);
     }
-    let tc = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
-    if bytes.len() < 84 + tc * 50 {
-        return None;
-    }
-    let mut g = GeometryStore::with_capacity(tc / 2 + 16, tc);
-    let mut weld: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(tc);
-    let inv = 1e4f32;
-    let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-
-    for t in 0..tc {
-        let base = 84 + t * 50 + 12;
-        let mut ids = [0u32; 3];
-        for (k, id) in ids.iter_mut().enumerate() {
-            let o = base + k * 12;
-            let p = [read_f32(o), read_f32(o + 4), read_f32(o + 8)];
-            let key = ((p[0] * inv).round() as i32, (p[1] * inv).round() as i32, (p[2] * inv).round() as i32);
-            *id = *weld.entry(key).or_insert_with(|| g.push_vertex(p));
-        }
-        if ids[0] != ids[1] && ids[1] != ids[2] && ids[2] != ids[0] {
-            g.push_triangle(ids[0], ids[1], ids[2], t as u32);
-        }
-    }
-    g.recompute_normals_full();
-    g.recompute_aabb();
-    Some(Mesh::from_parts(name, g, None))
+    Some(mesh.finish(name))
 }
 
-/// Imports an **ASCII STL** text buffer with spatial-hash vertex welding into a watertight `Mesh`.
+/// Imports an **ASCII STL** text in millimeters with Z up into a watertight `Mesh`.
 pub fn import_stl_ascii(name: impl Into<String>, text: &str) -> Option<Mesh> {
-    use std::collections::HashMap;
-    let mut g = GeometryStore::with_capacity(256, 256);
-    let mut weld: HashMap<(i32, i32, i32), u32> = HashMap::new();
-    let inv = 1e4f32;
-    let mut loop_ids = [0u32; 3];
-    let mut loop_count = 0usize;
-    let mut tri_id = 0u32;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    let mut triangles: Vec<[[f32; 3]; 3]> = Vec::new();
+    let mut corners: Vec<[f32; 3]> = Vec::with_capacity(3);
+    for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let Some(tag) = parts.next() else {
-            continue;
-        };
+        let Some(tag) = parts.next() else { continue };
         if tag.eq_ignore_ascii_case("vertex") {
-            let x: f32 = parts.next()?.parse().ok()?;
-            let y: f32 = parts.next()?.parse().ok()?;
-            let z: f32 = parts.next()?.parse().ok()?;
-            let key = ((x * inv).round() as i32, (y * inv).round() as i32, (z * inv).round() as i32);
-            let id = *weld.entry(key).or_insert_with(|| g.push_vertex([x, y, z]));
-            if loop_count < 3 {
-                loop_ids[loop_count] = id;
-                loop_count += 1;
-            }
-            if loop_count == 3 {
-                if loop_ids[0] != loop_ids[1] && loop_ids[1] != loop_ids[2] && loop_ids[2] != loop_ids[0] {
-                    g.push_triangle(loop_ids[0], loop_ids[1], loop_ids[2], tri_id);
-                    tri_id += 1;
-                }
-                loop_count = 0;
+            let mut next = || parts.next()?.parse::<f32>().ok();
+            corners.push([next()?, next()?, next()?]);
+            if let Ok(triangle) = <[_; 3]>::try_from(corners.as_slice()) {
+                triangles.push(triangle);
+                corners.clear();
             }
         } else if tag.eq_ignore_ascii_case("endloop") || tag.eq_ignore_ascii_case("endfacet") {
-            loop_count = 0;
+            corners.clear();
         }
     }
-    if g.tri_count() == 0 {
-        return None;
+    let mut mesh = StlWelder::new(largest(triangles.iter().flatten().flatten().copied()), triangles.len());
+    let mut face = 0;
+    for triangle in triangles {
+        face += u32::from(mesh.add(triangle, face));
     }
-    g.recompute_normals_full();
-    g.recompute_aabb();
-    Some(Mesh::from_parts(name, g, None))
+    (face > 0).then(|| mesh.finish(name))
 }
 
 /// Auto-detects **Binary STL** vs **ASCII STL** and imports into a watertight `Mesh`.
@@ -261,113 +355,7 @@ pub fn import_stl_auto(name: impl Into<String>, bytes: &[u8]) -> Option<Mesh> {
     import_stl_binary(label, bytes)
 }
 
-/// Exports a `Mesh` to a self-contained **glTF 2.0 Binary (`.glb`)** buffer (positions, normals, optional UV0, u32 indices).
+/// Exports a `Mesh` to a self-contained **glTF 2.0 Binary (`.glb`)** buffer (positions, normals, tangents, optional UV0, u32 indices).
 pub fn export_glb(mesh: &Mesh) -> Vec<u8> {
-    use crate::attr::{AttrColumn, AttrDomain, semantic};
-    let g = &mesh.geom;
-    let vc = g.vertex_count();
-    let tc = g.tri_count();
-    let uvs = match mesh.attrs.get(AttrDomain::Vertex, semantic::UV0) {
-        Some(AttrColumn::Vec2(v)) if v.len() == vc => Some(v.as_slice()),
-        _ => None,
-    };
-
-    let pos_bytes = vc * 12;
-    let nrm_bytes = vc * 12;
-    let uv_bytes = if uvs.is_some() { vc * 8 } else { 0 };
-    let idx_bytes = tc * 12;
-    let raw_bin_len = pos_bytes + nrm_bytes + uv_bytes + idx_bytes;
-    let bin_len = (raw_bin_len + 3) & !3;
-
-    let mut bin = Vec::with_capacity(bin_len);
-    for v in 0..vc {
-        bin.extend_from_slice(&g.px[v].to_le_bytes());
-        bin.extend_from_slice(&g.py[v].to_le_bytes());
-        bin.extend_from_slice(&g.pz[v].to_le_bytes());
-    }
-    for v in 0..vc {
-        bin.extend_from_slice(&g.nx[v].to_le_bytes());
-        bin.extend_from_slice(&g.ny[v].to_le_bytes());
-        bin.extend_from_slice(&g.nz[v].to_le_bytes());
-    }
-    if let Some(uv) = uvs {
-        for &[u, v] in uv {
-            bin.extend_from_slice(&u.to_le_bytes());
-            bin.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    for &i in &g.tri_indices {
-        bin.extend_from_slice(&i.to_le_bytes());
-    }
-    while bin.len() < bin_len {
-        bin.push(0);
-    }
-
-    let bb = g.aabb;
-    let json_str = if uvs.is_some() {
-        format!(
-            concat!(
-                r#"{{"asset":{{"version":"2.0","generator":"dittomesh"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
-                r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}],"#,
-                r#""buffers":[{{"byteLength":{}}}],"#,
-                r#""bufferViews":["#,
-                r#"{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},"#,
-                r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},"#,
-                r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},"#,
-                r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"#,
-                r#""accessors":["#,
-                r#"{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},"#,
-                r#"{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},"#,
-                r#"{{"bufferView":2,"componentType":5126,"count":{},"type":"VEC2"}},"#,
-                r#"{{"bufferView":3,"componentType":5125,"count":{},"type":"SCALAR"}}]}}"#
-            ),
-            bin_len,
-            pos_bytes,
-            pos_bytes, nrm_bytes,
-            pos_bytes + nrm_bytes, uv_bytes,
-            pos_bytes + nrm_bytes + uv_bytes, idx_bytes,
-            vc, bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2],
-            vc, vc, tc * 3
-        )
-    } else {
-        format!(
-            concat!(
-                r#"{{"asset":{{"version":"2.0","generator":"dittomesh"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0}}],"#,
-                r#""meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}},"indices":2}}]}}],"#,
-                r#""buffers":[{{"byteLength":{}}}],"#,
-                r#""bufferViews":["#,
-                r#"{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},"#,
-                r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},"#,
-                r#"{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}],"#,
-                r#""accessors":["#,
-                r#"{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},"#,
-                r#"{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},"#,
-                r#"{{"bufferView":2,"componentType":5125,"count":{},"type":"SCALAR"}}]}}"#
-            ),
-            bin_len,
-            pos_bytes,
-            pos_bytes, nrm_bytes,
-            pos_bytes + nrm_bytes, idx_bytes,
-            vc, bb.min[0], bb.min[1], bb.min[2], bb.max[0], bb.max[1], bb.max[2],
-            vc, tc * 3
-        )
-    };
-
-    let mut json_bytes = json_str.into_bytes();
-    while !json_bytes.len().is_multiple_of(4) {
-        json_bytes.push(b' ');
-    }
-
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut glb = Vec::with_capacity(total_len);
-    glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
-    glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
-    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
-    glb.extend_from_slice(&json_bytes);
-    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
-    glb.extend_from_slice(&bin);
-    glb
+    crate::io_scene::export_glb_scene(mesh, None, &[])
 }

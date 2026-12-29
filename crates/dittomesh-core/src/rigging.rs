@@ -15,6 +15,8 @@
 //! - **Rig Actions & Pose Keyframe Interpolation (`RigAction`)** + **Pose-Space Corrective Shape Drivers**!
 //! - **Zero-Alloc Skin Output**: `evaluate()` outputs `Vec<BoneMat3x4>` (LBS) and `Vec<DualQuat>` (DQS)!
 
+use std::sync::Arc;
+
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
@@ -64,8 +66,8 @@ fn len3(a: [f32; 3]) -> f32 {
 
 #[inline]
 fn norm3(a: [f32; 3]) -> [f32; 3] {
-    let l = len3(a).max(1e-12);
-    [a[0] / l, a[1] / l, a[2] / l]
+    let inv = 1.0 / len3(a).max(1e-12);
+    [a[0] * inv, a[1] * inv, a[2] * inv]
 }
 
 /// Unit quaternion `[x, y, z, w]`.
@@ -119,17 +121,16 @@ pub fn quat_from_axis_angle(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
 pub fn quat_from_two_vectors(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
     let f = norm3(from);
     let t = norm3(to);
-    let d = dot3(f, t).clamp(-1.0, 1.0);
-    if d > 0.999_99 {
-        return quat_identity();
-    }
-    if d < -0.999_99 {
+    // One plus their dot product, which would lose its digits where they point almost opposite ways.
+    let sum = add3(f, t);
+    let w = 0.5 * dot3(sum, sum);
+    if w < 1e-12 {
         let ortho = if f[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
         let ax = norm3(cross3(f, ortho));
         return [ax[0], ax[1], ax[2], 0.0];
     }
     let c = cross3(f, t);
-    quat_norm([c[0], c[1], c[2], 1.0 + d])
+    quat_norm([c[0], c[1], c[2], w])
 }
 
 #[inline]
@@ -148,8 +149,9 @@ pub fn quat_slerp(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
         ]);
     }
     let theta = dot.clamp(-1.0, 1.0).acos();
-    let s0 = ((1.0 - t) * theta).sin() / theta.sin();
-    let s1 = (t * theta).sin() / theta.sin();
+    let inv_sin = 1.0 / theta.sin();
+    let s0 = ((1.0 - t) * theta).sin() * inv_sin;
+    let s1 = (t * theta).sin() * inv_sin;
     quat_norm([
         a[0] * s0 + b[0] * s1,
         a[1] * s0 + b[1] * s1,
@@ -179,7 +181,7 @@ pub fn quat_to_euler_xyz(q: [f32; 4]) -> [f32; 3] {
 }
 
 /// Rigid + non-uniform scale transform for bone pose evaluation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoneTransform {
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
@@ -270,7 +272,7 @@ impl BoneTransform {
 // Bone, B-Bone, Constraints & Corrective Drivers
 // ============================================================================
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BendyBoneParams {
     pub segments: u32,
     pub curve_in_x: f32,
@@ -304,7 +306,7 @@ impl Default for BendyBoneParams {
 }
 
 /// Per-bone IK angular limits, axis locks & stiffness (e.g. hinge-only knee/elbow!).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IkLimits {
     pub lock: [bool; 3],
     pub use_limit: [bool; 3],
@@ -346,7 +348,7 @@ pub enum RollRecalcMode {
 }
 
 /// Complete Blender 5 Bone Constraint stack (all 22 constraints!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoneConstraint {
     /// Analytical 2-Bone IK (exact closed-form with Pole Target!) or Multi-Bone FABRIK IK when `chain_len != 2`!
     Ik {
@@ -415,7 +417,7 @@ pub enum BoneConstraint {
 }
 
 /// Hierarchical Blender 5 Bone Collection (replaces legacy fixed 32 bone layers!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoneCollection {
     pub name: String,
     pub parent: Option<usize>,
@@ -434,7 +436,7 @@ pub enum KeyframeInterp {
     SmoothStep = 2,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoneKeyframe {
     pub time: f32,
     pub bone_id: u16,
@@ -445,7 +447,7 @@ pub struct BoneKeyframe {
 }
 
 /// Reusable Pose Library / Animation Action clip evaluated at any timestamp `t`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RigAction {
     pub name: String,
     pub keyframes: Vec<BoneKeyframe>,
@@ -574,9 +576,9 @@ impl SparseWeightTable {
     /// Bakes top-4 strongest influences per vertex into GPU-ready `SKIN_INDICES4` + `SKIN_WEIGHTS4` (zero per-vertex alloc!).
     pub fn bake_to_gpu_top4(&self, attrs: &mut AttributeStore) {
         let vc = self.per_vertex.len();
-        let mut indices = vec![[0u16; 4]; vc];
-        let mut weights = vec![[0.0f32; 4]; vc];
-        for (v, list) in self.per_vertex.iter().enumerate() {
+        let mut indices: Vec<[u16; 4]> = Vec::with_capacity(vc);
+        let mut weights: Vec<[f32; 4]> = Vec::with_capacity(vc);
+        for list in &self.per_vertex {
             let mut top_b = [0u16; 4];
             let mut top_w = [0.0f32; 4];
             for &(bid, w) in list {
@@ -609,8 +611,8 @@ impl SparseWeightTable {
                     top_w[k] *= inv;
                 }
             }
-            indices[v] = top_b;
-            weights[v] = top_w;
+            indices.push(top_b);
+            weights.push(top_w);
         }
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(indices));
         attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
@@ -618,7 +620,7 @@ impl SparseWeightTable {
 }
 
 /// Pose-Space Corrective Shape Key Driver (drives `ShapeKeyStack` weight from a bone's local bend angle!).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CorrectiveShapeDriver {
     pub bone_id: u16,
     pub shape_key_idx: usize,
@@ -628,7 +630,7 @@ pub struct CorrectiveShapeDriver {
     pub angle_full_rad: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bone {
     pub name: String,
     pub parent: Option<u16>,
@@ -684,12 +686,14 @@ pub struct EvaluatedPose {
 }
 
 /// Hierarchical Blender 5.3+ Skeleton & Constraint Solver.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Skeleton {
     pub name: String,
     pub bones: Vec<Bone>,
     pub collections: Vec<BoneCollection>,
     pub drivers: Vec<CorrectiveShapeDriver>,
+    /// The animations of this skeleton. Their keys are in seconds, relative to the bones at rest.
+    pub actions: Vec<Arc<RigAction>>,
 }
 
 impl Skeleton {
@@ -699,6 +703,7 @@ impl Skeleton {
             bones: Vec::new(),
             collections: Vec::new(),
             drivers: Vec::new(),
+            actions: Vec::new(),
         }
     }
 
@@ -782,6 +787,24 @@ impl Skeleton {
         }
     }
 
+    /// Takes a bone out of use. Its number stays, and what it already moves follows its parent, as do its children.
+    pub fn retire_bone(&mut self, bone_id: u16) -> bool {
+        let Some(bone) = self.bones.get_mut(bone_id as usize) else { return false };
+        let parent = bone.parent;
+        bone.name.clear();
+        bone.deform = false;
+        bone.constraints.clear();
+        bone.pose_location = [0.0; 3];
+        bone.pose_rotation = quat_identity();
+        bone.pose_scale = [1.0; 3];
+        for child in self.bones.iter_mut().filter(|b| b.parent == Some(bone_id)) {
+            child.parent = parent;
+            child.connected = false;
+        }
+        self.forget_bone_in_clips(bone_id, false);
+        true
+    }
+
     /// Renames `bone_id` in place. Returns `false` if out of range or `new_name` is blank.
     pub fn rename_bone(&mut self, bone_id: u16, new_name: impl Into<String>) -> bool {
         let trimmed = new_name.into().trim().to_string();
@@ -810,6 +833,46 @@ impl Skeleton {
         b.head = head;
         b.tail = tail;
         b.roll = roll;
+        true
+    }
+
+    /// Changes the rest of a bone so that, in the pose it has now, it goes from `head` to `tail`. In rest that is
+    /// [`Self::set_bone_rest`]. `roll` is the roll at rest.
+    pub fn place_bone(&mut self, bone_id: u16, head: [f32; 3], tail: [f32; 3], roll: f32) -> bool {
+        if !head.iter().chain(&tail).all(|v| v.is_finite()) || !roll.is_finite() || len3(sub3(tail, head)) < 1e-4 {
+            return false;
+        }
+        let Some(bone) = self.bones.get(bone_id as usize).cloned() else {
+            return false;
+        };
+        let to_rest = match bone.parent.map(usize::from).filter(|&p| p < self.bones.len()) {
+            Some(p) => self.bones[p].rest_transform().mul(self.evaluate().world_transforms[p].inverse()),
+            None => BoneTransform::IDENTITY,
+        };
+        let from = to_rest.transform_point(head);
+        let along = sub3(to_rest.transform_point(tail), from);
+        let wanted = norm3(along);
+        let up = [0.0, 1.0, 0.0];
+        // At rest a bone is turned from upright about a level axis. The turn sought takes `shown`, where the roll and
+        // the pose point an upright bone, to `wanted`, so its axis is also square to the line between those two.
+        let shown = quat_rotate(quat_mul(quat_from_axis_angle(up, roll), quat_norm(bone.pose_rotation)), up);
+        let mut axis = cross3(up, sub3(shown, wanted));
+        if len3(axis) < 1e-7 {
+            axis = cross3(up, shown);
+        }
+        let axis = if len3(axis) < 1e-7 { [1.0, 0.0, 0.0] } else { norm3(axis) };
+        let square = |v: [f32; 3]| sub3(v, scale3(axis, dot3(v, axis)));
+        let (shown, turned) = (square(shown), square(wanted));
+        let angle = dot3(axis, cross3(shown, turned)).atan2(dot3(shown, turned));
+        let direction = quat_rotate(quat_from_axis_angle(axis, angle), up);
+        let bone = &mut self.bones[bone_id as usize];
+        bone.roll = roll;
+        bone.head = from;
+        bone.tail = add3(from, direction);
+        let moved = quat_rotate(bone.rest_transform().rotation, bone.pose_location);
+        let stretch = if bone.pose_scale[1].abs() > 1e-6 { bone.pose_scale[1] } else { 1.0 };
+        bone.head = sub3(from, moved);
+        bone.tail = add3(bone.head, scale3(direction, len3(along) / stretch));
         true
     }
 
@@ -907,6 +970,7 @@ impl Skeleton {
                 true
             }
         });
+        self.forget_bone_in_clips(bone_id, true);
         true
     }
 
@@ -916,6 +980,7 @@ impl Skeleton {
             return false;
         }
         let pose = self.evaluate();
+        let before = Skeleton { bones: self.bones.clone(), ..Skeleton::default() };
         for (i, b) in self.bones.iter_mut().enumerate() {
             let wt = pose.world_transforms[i];
             let new_head = wt.translation;
@@ -937,6 +1002,7 @@ impl Skeleton {
             b.roll = new_roll;
         }
         self.reset_pose();
+        self.rebase_clips(&before);
         true
     }
 
@@ -1448,39 +1514,47 @@ impl Skeleton {
         let Some(AttrColumn::U16x4(bone_ids)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { return false; };
         let Some(AttrColumn::Vec4(weights)) = attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { return false; };
 
-        let rest_world: Vec<BoneTransform> = self.bones.iter().map(Bone::rest_transform).collect();
-        let inv_rest: Vec<BoneTransform> = rest_world.iter().map(|t| t.inverse()).collect();
-        let bbone_mats: Vec<Vec<BoneMat3x4>> = (0..self.bones.len())
-            .map(|bi| {
-                if self.bones[bi].bbone.segments <= 1 {
-                    vec![pose.skin_lbs[bi]]
-                } else {
-                    let segs = self.evaluate_bbone_segments(pose, bi as u16);
-                    let len = self.bones[bi].length();
-                    let ns = segs.len();
-                    segs.into_iter()
-                        .enumerate()
-                        .map(|(s, st)| {
-                            let u = (s as f32 + 0.5) / ns as f32;
-                            let seg_rest = rest_world[bi].mul(BoneTransform {
-                                translation: [0.0, u * len, 0.0],
-                                rotation: quat_identity(),
-                                scale: [1.0, 1.0, 1.0],
-                            });
-                            st.mul(seg_rest.inverse()).to_mat3x4()
-                        })
-                        .collect()
+        let nb = self.bones.len();
+        // Precomputed linear row `(y_row[0..3] . rp + y_row[3]) = local_y / bone_len` for B-bones.
+        let mut bbone_u_row = vec![[0.0f32; 4]; nb];
+        let mut seg_starts = Vec::with_capacity(nb + 1);
+        let mut seg_mats = Vec::with_capacity(nb * 2);
+        seg_starts.push(0u32);
+        for bi in 0..nb {
+            if self.bones[bi].bbone.segments <= 1 {
+                seg_mats.push(pose.skin_lbs[bi]);
+            } else {
+                let rw = self.bones[bi].rest_transform();
+                let inv_rw = rw.inverse().to_mat3x4();
+                let len = self.bones[bi].length();
+                let inv_len = 1.0 / len;
+                bbone_u_row[bi] = [
+                    inv_rw.m10 * inv_len,
+                    inv_rw.m11 * inv_len,
+                    inv_rw.m12 * inv_len,
+                    inv_rw.ty * inv_len,
+                ];
+                let segs = self.evaluate_bbone_segments(pose, bi as u16);
+                let ns = segs.len();
+                for (s, st) in segs.into_iter().enumerate() {
+                    let u = (s as f32 + 0.5) / ns as f32;
+                    let seg_rest = rw.mul(BoneTransform {
+                        translation: [0.0, u * len, 0.0],
+                        rotation: quat_identity(),
+                        scale: [1.0, 1.0, 1.0],
+                    });
+                    seg_mats.push(st.mul(seg_rest.inverse()).to_mat3x4());
                 }
-            })
-            .collect();
+            }
+            seg_starts.push(seg_mats.len() as u32);
+        }
 
-        let inv_lens: Vec<f32> = self.bones.iter().map(|b| 1.0 / b.length()).collect();
         let px_p = geom.px.as_mut_ptr() as usize;
         let py_p = geom.py.as_mut_ptr() as usize;
         let pz_p = geom.pz.as_mut_ptr() as usize;
-        let inv_lens_ref = &inv_lens;
-        let inv_ref = &inv_rest;
-        let mats_ref = &bbone_mats;
+        let u_row_ref = &bbone_u_row;
+        let starts_ref = &seg_starts;
+        let mats_ref = &seg_mats;
 
         parallel_for(vc, 2048, |s, e| unsafe {
             let dpx = px_p as *mut f32;
@@ -1495,15 +1569,17 @@ impl Skeleton {
                     let w = ws[k];
                     if w <= 1e-6 { continue; }
                     let bi = bs[k] as usize;
-                    if bi >= mats_ref.len() { continue; }
-                    let seg_list = &mats_ref[bi];
-                    let m = if seg_list.len() == 1 {
-                        seg_list[0]
+                    if bi >= nb { continue; }
+                    let sb = starts_ref[bi] as usize;
+                    let se = starts_ref[bi + 1] as usize;
+                    let seg_len = se - sb;
+                    let m = if seg_len == 1 {
+                        mats_ref[sb]
                     } else {
-                        let local = inv_ref[bi].transform_point(rp);
-                        let u = (local[1] * inv_lens_ref[bi]).clamp(0.0, 0.9999);
-                        let si = (u * seg_list.len() as f32) as usize;
-                        seg_list[si.min(seg_list.len() - 1)]
+                        let r = u_row_ref[bi];
+                        let u = (r[0] * rp[0] + r[1] * rp[1] + r[2] * rp[2] + r[3]).clamp(0.0, 0.9999);
+                        let si = ((u * seg_len as f32) as usize).min(seg_len - 1);
+                        mats_ref[sb + si]
                     };
                     ox += (m.m00 * rp[0] + m.m01 * rp[1] + m.m02 * rp[2] + m.tx) * w;
                     oy += (m.m10 * rp[0] + m.m11 * rp[1] + m.m12 * rp[2] + m.ty) * w;
@@ -1592,8 +1668,13 @@ impl Skeleton {
         if vc == 0 || env_bones.is_empty() {
             return false;
         }
-        let mut indices = vec![[0u16; 4]; vc];
-        let mut weights = vec![[0.0f32; 4]; vc];
+        let mut indices: Vec<[u16; 4]> = Vec::with_capacity(vc);
+        let mut weights: Vec<[f32; 4]> = Vec::with_capacity(vc);
+        // SAFETY: Copy POD types; `parallel_for(vc, ...)` below writes every index `0..vc` unconditionally.
+        unsafe {
+            indices.set_len(vc);
+            weights.set_len(vc);
+        }
         let idx_p = indices.as_mut_ptr() as usize;
         let wts_p = weights.as_mut_ptr() as usize;
         let bones_ref = &env_bones;
@@ -1999,6 +2080,36 @@ pub fn mirror_bone_name(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placed_bone_shows_where_it_was_put_in_any_pose() {
+        let mut state = 7u32;
+        let mut next = |scale: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+        };
+        for case in 0..2000 {
+            let posed = case % 4 != 0;
+            let mut skel = Skeleton::new("Rig");
+            for i in 0..3u16 {
+                let head = [next(1.0), next(1.0), next(1.0)];
+                let tail = add3(head, [next(1.0), 1.5 + next(1.0), next(1.0)]);
+                skel.add_bone("Bone", i.checked_sub(1), head, tail, next(3.0));
+                if posed {
+                    skel.bones[i as usize].pose_rotation = quat_norm([next(1.0), next(1.0), next(1.0), 1.0]);
+                }
+            }
+            let (head, roll) = ([next(2.0), next(2.0), next(2.0)], next(3.1));
+            // Every fifth is almost upright, where a small tilt is easily lost.
+            let tail = if case % 5 == 0 { add3(head, [0.001, 1.0, 0.0]) } else { add3(head, [next(1.0), next(1.0), next(1.0) + 0.1]) };
+            assert!(skel.place_bone(1, head, tail, roll));
+            let pose = skel.evaluate();
+            assert!(len3(sub3(pose.world_transforms[1].translation, head)) < 1e-4, "{case}");
+            let off = len3(sub3(pose.world_tails[1], tail));
+            assert!(off < 2e-4, "{case}: {off}");
+            assert_eq!(skel.bones[1].roll, roll);
+        }
+    }
 
     #[test]
     fn delete_bone_reparents_children_and_remaps_indices() {

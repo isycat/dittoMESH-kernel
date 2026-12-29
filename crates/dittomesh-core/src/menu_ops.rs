@@ -17,14 +17,17 @@
 //! - **Sculpt & UV Menus:** `mask_sharpen`, `mask_contrast`, `face_set_from_masked`,
 //!   `face_set_from_visible`, `face_set_extract`, `uv_rip_corners`, `uv_randomize_islands`.
 
-use std::collections::{HashMap, HashSet};
-
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+use crate::carry::Carry;
+use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
 use crate::dirty::DirtyFlags;
 use crate::edit::EditResult;
+use crate::edit_b5;
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
+use crate::weight_paint::VertexKdTree;
 use crate::selection::SelectionDomain;
 use crate::topology::{HalfEdgeMesh, NONE};
 
@@ -107,41 +110,11 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 1.0, 0.0] }
 }
 
-fn rebuild_mesh_from_polys(mesh: &mut Mesh, verts: &[[f32; 3]], polys: &[Vec<u32>]) -> EditResult {
-    let mut offsets = Vec::with_capacity(polys.len() + 1);
-    let mut flat = Vec::with_capacity(polys.len() * 4);
-    offsets.push(0u32);
-    for p in polys {
-        if p.len() >= 3 {
-            flat.extend_from_slice(p);
-            offsets.push(flat.len() as u32);
-        }
-    }
-    let mut ng = GeometryStore::with_capacity(verts.len(), flat.len());
-    for &p in verts {
-        ng.push_vertex(p);
-    }
-    let nt = HalfEdgeMesh::from_polygons(verts.len(), &offsets, &flat);
-    for (fi, p) in polys.iter().enumerate() {
-        if p.len() < 3 { continue; }
-        for k in 1..(p.len() - 1) {
-            ng.push_triangle(p[0], p[k], p[k + 1], fi as u32);
-        }
-    }
-    ng.recompute_normals_full();
-    ng.recompute_aabb();
-    let res = EditResult {
-        vert_count: ng.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: ng.tri_count() as u32,
-    };
-    mesh.attrs.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    mesh.geom = ng;
-    mesh.topo = Some(nt);
-    mesh.pbvh.invalidate();
+/// Puts a mesh of these polygons in place of the old one. The faces of `carry` are numbered as `polys`.
+fn rebuild_mesh_from_polys(mesh: &mut Mesh, verts: Vec<[f32; 3]>, polys: Vec<Vec<u32>>, carry: Carry) -> EditResult {
+    let topo = mesh.topo.as_mut().expect("the caller has built the topology");
+    let res = edit_b5::rebuild_from_polys(&mut mesh.geom, topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty, verts, polys, carry);
     mesh.ray_bvh.invalidate();
-    mesh.dirty.mark_all_dirty(res.vert_count);
     res
 }
 
@@ -171,6 +144,81 @@ fn extract_live_polygons(topo: &HalfEdgeMesh) -> Vec<(u32, Vec<u32>)> {
 // 1. Normals & Shading Menu (`Alt+N` + Object/Face Shading)
 // ============================================================================
 
+/// Returns per-vertex starting unit normals, seeded from `own_normals` when present so iterative
+/// normal operations (`smooth_normals`, `spherize_normals`) build on the mesh's active shading.
+fn starting_vertex_normals(mesh: &Mesh) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let vc = mesh.geom.vertex_count();
+    let mut nx = mesh.geom.nx.clone();
+    let mut ny = mesh.geom.ny.clone();
+    let mut nz = mesh.geom.nz.clone();
+    nx.resize(vc, 0.0);
+    ny.resize(vc, 1.0);
+    nz.resize(vc, 0.0);
+    if let Some(own) = own_normals::read(&mesh.geom, &mesh.attrs) {
+        let mut sx = vec![0.0f32; vc];
+        let mut sy = vec![0.0f32; vc];
+        let mut sz = vec![0.0f32; vc];
+        for (n, &v) in own.iter().zip(&mesh.geom.tri_indices) {
+            let vi = v as usize;
+            if vi < vc && *n != [0.0; 3] {
+                sx[vi] += n[0];
+                sy[vi] += n[1];
+                sz[vi] += n[2];
+            }
+        }
+        for v in 0..vc {
+            let l = (sx[v] * sx[v] + sy[v] * sy[v] + sz[v] * sz[v]).sqrt();
+            if l > 1e-12 {
+                let inv = 1.0 / l;
+                nx[v] = sx[v] * inv;
+                ny[v] = sy[v] * inv;
+                nz[v] = sz[v] * inv;
+            }
+        }
+    }
+    (nx, ny, nz)
+}
+
+/// Writes per-vertex custom normals `(nx, ny, nz)` into `own_normals` without mutating the geometric
+/// vertex normals in `mesh.geom.nx/ny/nz`, and clears the legacy `use_custom_normals` flag.
+fn store_vertex_normals_as_own(mesh: &mut Mesh, nx: &[f32], ny: &[f32], nz: &[f32], only_selected: bool) {
+    let vc = mesh.geom.vertex_count();
+    let tc = mesh.geom.tri_count();
+    let mut corners = if only_selected {
+        own_normals::read(&mesh.geom, &mesh.attrs).unwrap_or_else(|| vec![[0.0; 3]; tc * 3])
+    } else {
+        vec![[0.0; 3]; tc * 3]
+    };
+    for (c, &v) in mesh.geom.tri_indices.iter().enumerate() {
+        let vi = v as usize;
+        if vi < vc && (!only_selected || mesh.attrs.vert_select.get(vi)) {
+            corners[c] = [nx[vi], ny[vi], nz[vi]];
+        }
+    }
+    own_normals::write(&mesh.geom, &mut mesh.attrs, &corners);
+    if let Some(AttrColumn::U32(col)) = mesh.attrs.get_mut(AttrDomain::Mesh, "use_custom_normals") {
+        if let Some(flag) = col.first_mut() {
+            *flag = 0;
+        }
+    }
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
+}
+
+/// **Mesh → Normals → Reset Vectors**: clears custom normals and recomputes geometric vertex normals.
+pub fn reset_normals(mesh: &mut Mesh) {
+    own_normals::forget(&mut mesh.attrs);
+    if let Some(AttrColumn::U32(col)) = mesh.attrs.get_mut(AttrDomain::Mesh, "use_custom_normals") {
+        if let Some(flag) = col.first_mut() {
+            *flag = 0;
+        }
+    }
+    mesh.geom.recompute_normals_full();
+    let vc = mesh.geom.vertex_count() as u32;
+    mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+    mesh.dirty.mark_vertex_range(0, vc, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
+}
+
 /// **Mesh → Normals → Recalculate Inside (`Shift+Ctrl+N`)**: orients every closed shell inward!
 pub fn recalculate_normals_inside(mesh: &mut Mesh) -> EditResult {
     mesh.recalculate_normals_outside();
@@ -188,6 +236,15 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
     let mut ay = vec![0.0f32; vc];
     let mut az = vec![0.0f32; vc];
     let pw = weight_power.clamp(0.1, 10.0);
+    let pow_w = |x: f32| -> f32 {
+        if (pw - 1.0).abs() < 1e-6 {
+            x
+        } else if (pw - 2.0).abs() < 1e-6 {
+            x * x
+        } else {
+            x.powf(pw)
+        }
+    };
 
     for t in 0..tc {
         let tb = t * 3;
@@ -202,32 +259,52 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
         let cr = cross3(e01, e02);
         let area2 = dot3(cr, cr).sqrt();
         if area2 < 1e-12 { continue; }
-        let fnrm = [cr[0] / area2, cr[1] / area2, cr[2] / area2];
-        let area_w = (0.5 * area2).powf(pw);
+        let inv_a2 = 1.0 / area2;
+        let fnrm = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
 
-        for k in 0..3 {
-            let p = pts[k];
-            let u = norm3(sub3(pts[(k + 1) % 3], p));
-            let v = norm3(sub3(pts[(k + 2) % 3], p));
-            let ang = dot3(u, v).clamp(-1.0, 1.0).acos().max(1e-4);
-            let w = match mode {
-                WeightedNormalMode::FaceArea => area_w,
-                WeightedNormalMode::CornerAngle => ang.powf(pw),
-                WeightedNormalMode::AreaAndAngle => area_w * ang,
-            };
-            let vi = ids[k];
-            ax[vi] += fnrm[0] * w;
-            ay[vi] += fnrm[1] * w;
-            az[vi] += fnrm[2] * w;
+        match mode {
+            WeightedNormalMode::FaceArea => {
+                let w = pow_w(0.5 * area2);
+                let wx = fnrm[0] * w;
+                let wy = fnrm[1] * w;
+                let wz = fnrm[2] * w;
+                for &vi in &ids {
+                    ax[vi] += wx;
+                    ay[vi] += wy;
+                    az[vi] += wz;
+                }
+            }
+            WeightedNormalMode::CornerAngle | WeightedNormalMode::AreaAndAngle => {
+                let u01 = norm3(e01);
+                let u02 = norm3(e02);
+                let u12 = norm3(sub3(pts[2], pts[1]));
+                let angs = [
+                    dot3(u01, u02).clamp(-1.0, 1.0).acos().max(1e-4),
+                    (-dot3(u01, u12)).clamp(-1.0, 1.0).acos().max(1e-4),
+                    dot3(u02, u12).clamp(-1.0, 1.0).acos().max(1e-4),
+                ];
+                let area_w = if mode == WeightedNormalMode::AreaAndAngle { pow_w(0.5 * area2) } else { 0.0 };
+                for k in 0..3 {
+                    let w = if mode == WeightedNormalMode::CornerAngle {
+                        pow_w(angs[k])
+                    } else {
+                        area_w * angs[k]
+                    };
+                    let vi = ids[k];
+                    ax[vi] += fnrm[0] * w;
+                    ay[vi] += fnrm[1] * w;
+                    az[vi] += fnrm[2] * w;
+                }
+            }
         }
     }
 
-    g.nx.resize(vc, 0.0);
-    g.ny.resize(vc, 1.0);
-    g.nz.resize(vc, 0.0);
-    let nxp = g.nx.as_mut_ptr() as usize;
-    let nyp = g.ny.as_mut_ptr() as usize;
-    let nzp = g.nz.as_mut_ptr() as usize;
+    let mut out_nx = vec![0.0f32; vc];
+    let mut out_ny = vec![1.0f32; vc];
+    let mut out_nz = vec![0.0f32; vc];
+    let nxp = out_nx.as_mut_ptr() as usize;
+    let nyp = out_ny.as_mut_ptr() as usize;
+    let nzp = out_nz.as_mut_ptr() as usize;
     parallel_for(vc, 4096, |s, e| unsafe {
         let dx = nxp as *mut f32;
         let dy = nyp as *mut f32;
@@ -242,11 +319,7 @@ pub fn compute_weighted_normals(mesh: &mut Mesh, mode: WeightedNormalMode, weigh
             }
         }
     });
-    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
-        col[0] = 1;
-    }
-    mesh.dirty.attribute_generation += 1;
-    mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
+    store_vertex_normals_as_own(mesh, &out_nx, &out_ny, &out_nz, false);
     vc as u32
 }
 
@@ -257,72 +330,117 @@ pub fn smooth_normals(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
     if vc == 0 { return 0; }
     let f = factor.clamp(0.0, 1.0);
     let any_sel = mesh.attrs.vert_select.count_ones() > 0;
-    let mut nx = mesh.geom.nx.clone();
-    let mut ny = mesh.geom.ny.clone();
-    let mut nz = mesh.geom.nz.clone();
+    let targets: Vec<usize> = if any_sel {
+        mesh.attrs.vert_select.iter_ones().map(|v| v as usize).filter(|&v| v < vc).collect()
+    } else {
+        (0..vc).collect()
+    };
+    if targets.is_empty() { return 0; }
+    let (mut cur_nx, mut cur_ny, mut cur_nz) = starting_vertex_normals(mesh);
+    let mut dst_nx = cur_nx.clone();
+    let mut dst_ny = cur_ny.clone();
+    let mut dst_nz = cur_nz.clone();
+    let adj = &mesh.geom.adjacency;
     let mut count = 0u32;
 
     for _ in 0..iterations.clamp(1, 32) {
-        count = 0;
-        for v in 0..vc {
-            if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
-            let nbs = mesh.geom.adjacency.neighbors_of(v as u32);
-            if nbs.is_empty() { continue; }
-            let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
-            for &nb in nbs {
-                let nu = nb as usize;
-                sx += mesh.geom.nx[nu];
-                sy += mesh.geom.ny[nu];
-                sz += mesh.geom.nz[nu];
+        let src_nx: &[f32] = &cur_nx;
+        let src_ny: &[f32] = &cur_ny;
+        let src_nz: &[f32] = &cur_nz;
+        let dnx_p = dst_nx.as_mut_ptr() as usize;
+        let dny_p = dst_ny.as_mut_ptr() as usize;
+        let dnz_p = dst_nz.as_mut_ptr() as usize;
+        let moved = std::sync::atomic::AtomicU32::new(0);
+        let t_ref: &[usize] = &targets;
+        parallel_for(t_ref.len(), 2048, |beg, end| unsafe {
+            let dnx = dnx_p as *mut f32;
+            let dny = dny_p as *mut f32;
+            let dnz = dnz_p as *mut f32;
+            let mut local = 0u32;
+            for i in beg..end {
+                let v = t_ref[i];
+                let nbs = adj.neighbors_of(v as u32);
+                if nbs.is_empty() { continue; }
+                let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+                for &nb in nbs {
+                    let nu = nb as usize;
+                    sx += src_nx[nu];
+                    sy += src_ny[nu];
+                    sz += src_nz[nu];
+                }
+                let avg = norm3([sx, sy, sz]);
+                let blended = norm3([
+                    src_nx[v] + (avg[0] - src_nx[v]) * f,
+                    src_ny[v] + (avg[1] - src_ny[v]) * f,
+                    src_nz[v] + (avg[2] - src_nz[v]) * f,
+                ]);
+                *dnx.add(v) = blended[0];
+                *dny.add(v) = blended[1];
+                *dnz.add(v) = blended[2];
+                local += 1;
             }
-            let avg = norm3([sx, sy, sz]);
-            let blended = norm3([
-                mesh.geom.nx[v] + (avg[0] - mesh.geom.nx[v]) * f,
-                mesh.geom.ny[v] + (avg[1] - mesh.geom.ny[v]) * f,
-                mesh.geom.nz[v] + (avg[2] - mesh.geom.nz[v]) * f,
-            ]);
-            nx[v] = blended[0];
-            ny[v] = blended[1];
-            nz[v] = blended[2];
-            count += 1;
+            if local > 0 {
+                moved.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        count = moved.load(std::sync::atomic::Ordering::Relaxed);
+        std::mem::swap(&mut cur_nx, &mut dst_nx);
+        std::mem::swap(&mut cur_ny, &mut dst_ny);
+        std::mem::swap(&mut cur_nz, &mut dst_nz);
+        if any_sel {
+            for &v in &targets {
+                dst_nx[v] = cur_nx[v];
+                dst_ny[v] = cur_ny[v];
+                dst_nz[v] = cur_nz[v];
+            }
         }
-        mesh.geom.nx.copy_from_slice(&nx);
-        mesh.geom.ny.copy_from_slice(&ny);
-        mesh.geom.nz.copy_from_slice(&nz);
     }
-    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
-        col[0] = 1;
-    }
-    mesh.dirty.attribute_generation += 1;
-    mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
+    store_vertex_normals_as_own(mesh, &cur_nx, &cur_ny, &cur_nz, any_sel);
     count
 }
 
 /// **Mesh → Normals → Spherize Normals**: blends vertex normals radially outward from `center` (foliage/stylized shading!).
 pub fn spherize_normals(mesh: &mut Mesh, center: [f32; 3], factor: f32) -> u32 {
     let vc = mesh.geom.vertex_count();
+    if vc == 0 { return 0; }
     let f = factor.clamp(0.0, 1.0);
     let any_sel = mesh.attrs.vert_select.count_ones() > 0;
-    let mut cnt = 0u32;
-    for v in 0..vc {
-        if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
-        let radial = norm3([mesh.geom.px[v] - center[0], mesh.geom.py[v] - center[1], mesh.geom.pz[v] - center[2]]);
-        let n = norm3([
-            mesh.geom.nx[v] + (radial[0] - mesh.geom.nx[v]) * f,
-            mesh.geom.ny[v] + (radial[1] - mesh.geom.ny[v]) * f,
-            mesh.geom.nz[v] + (radial[2] - mesh.geom.nz[v]) * f,
-        ]);
-        mesh.geom.nx[v] = n[0];
-        mesh.geom.ny[v] = n[1];
-        mesh.geom.nz[v] = n[2];
-        cnt += 1;
-    }
-    if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
-        col[0] = 1;
-    }
-    mesh.dirty.attribute_generation += 1;
-    mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED));
-    cnt
+    let targets: Vec<usize> = if any_sel {
+        mesh.attrs.vert_select.iter_ones().map(|v| v as usize).filter(|&v| v < vc).collect()
+    } else {
+        (0..vc).collect()
+    };
+    if targets.is_empty() { return 0; }
+    let (mut out_nx, mut out_ny, mut out_nz) = starting_vertex_normals(mesh);
+    let px: &[f32] = &mesh.geom.px;
+    let py: &[f32] = &mesh.geom.py;
+    let pz: &[f32] = &mesh.geom.pz;
+    let nxp = out_nx.as_mut_ptr() as usize;
+    let nyp = out_ny.as_mut_ptr() as usize;
+    let nzp = out_nz.as_mut_ptr() as usize;
+    let t_ref: &[usize] = &targets;
+    parallel_for(t_ref.len(), 4096, |beg, end| unsafe {
+        let nx = nxp as *mut f32;
+        let ny = nyp as *mut f32;
+        let nz = nzp as *mut f32;
+        for i in beg..end {
+            let v = t_ref[i];
+            let radial = norm3([px[v] - center[0], py[v] - center[1], pz[v] - center[2]]);
+            let ox = *nx.add(v);
+            let oy = *ny.add(v);
+            let oz = *nz.add(v);
+            let n = norm3([
+                ox + (radial[0] - ox) * f,
+                oy + (radial[1] - oy) * f,
+                oz + (radial[2] - oz) * f,
+            ]);
+            *nx.add(v) = n[0];
+            *ny.add(v) = n[1];
+            *nz.add(v) = n[2];
+        }
+    });
+    store_vertex_normals_as_own(mesh, &out_nx, &out_ny, &out_nz, any_sel);
+    targets.len() as u32
 }
 
 /// **Face → Shade Smooth / Shade Flat**: sets per-face smooth shading flag (`FACE_SMOOTH`) on selected (or all) faces.
@@ -341,6 +459,9 @@ pub fn shade_faces(mesh: &mut Mesh, smooth: bool) -> u32 {
             }
         }
     }
+    // What the model came with gives way to what was asked for.
+    let faces = &mesh.geom.tri_to_face;
+    own_normals::forget_triangles(&mut mesh.attrs, |t| !any_sel || faces.get(t).is_some_and(|&f| face_sel.get(f as usize)));
     if let AttrColumn::U32(col) = mesh.attrs.ensure_column(AttrDomain::Mesh, "use_custom_normals", AttrType::U32, 1) {
         col[0] = 0;
     }
@@ -369,6 +490,7 @@ pub fn shade_auto_smooth(mesh: &mut Mesh, angle_rad: f32) -> u32 {
 /// **Mesh → Clean Up → Delete Loose**: removes all vertices not referenced by any live face!
 pub fn delete_loose(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
+    let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let mut used = vec![false; mesh.geom.vertex_count()];
     for (_, p) in &polys {
@@ -377,38 +499,80 @@ pub fn delete_loose(mesh: &mut Mesh) -> EditResult {
         }
     }
     let mut remap = vec![u32::MAX; mesh.geom.vertex_count()];
+    let mut kept = Vec::with_capacity(mesh.geom.vertex_count());
     let mut new_verts = Vec::with_capacity(mesh.geom.vertex_count());
     for (v, &u) in used.iter().enumerate() {
         if u {
             remap[v] = new_verts.len() as u32;
+            kept.push(v as u32);
             new_verts.push([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]);
         }
     }
+    carry.keep_verts(&kept);
+    carry.faces_from(polys.iter().map(|&(f, _)| f).collect());
     let new_polys: Vec<Vec<u32>> = polys
         .into_iter()
         .map(|(_, p)| p.into_iter().map(|v| remap[v as usize]).collect())
         .collect();
-    rebuild_mesh_from_polys(mesh, &new_verts, &new_polys)
+    rebuild_mesh_from_polys(mesh, new_verts, new_polys, carry)
 }
 
 /// **Mesh → Clean Up → Make Planar Faces**: iteratively projects non-planar quad/n-gon vertices
 /// onto their best-fit Newell face planes!
 pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
     mesh.ensure_topology();
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let any_sel = mesh.attrs.face_select.count_ones() > 0;
+    let mut target_polys: Vec<Vec<u32>> = Vec::new();
+    let mut ring = Vec::with_capacity(8);
+    {
+        let topo = mesh.topo.as_ref().unwrap();
+        if any_sel {
+            for f in mesh.attrs.face_select.iter_ones() {
+                let fi = f as usize;
+                if fi < topo.face_alive.len() && topo.face_alive.get(fi) && topo.face_vert_count[fi] >= 4 {
+                    topo.face_vertices(f, &mut ring);
+                    if ring.len() >= 4 {
+                        target_polys.push(ring.clone());
+                    }
+                }
+            }
+        } else {
+            for f in topo.face_alive.iter_ones() {
+                if topo.face_vert_count[f as usize] >= 4 {
+                    topo.face_vertices(f, &mut ring);
+                    if ring.len() >= 4 {
+                        target_polys.push(ring.clone());
+                    }
+                }
+            }
+        }
+    }
+    if target_polys.is_empty() {
+        return 0;
+    }
     let f = factor.clamp(0.0, 1.0);
     let vc = mesh.geom.vertex_count();
+    let mut touched_verts: Vec<usize> = Vec::with_capacity(target_polys.len() * 4);
+    for verts in &target_polys {
+        for &v in verts {
+            let vu = v as usize;
+            if vu < vc {
+                touched_verts.push(vu);
+            }
+        }
+    }
+    touched_verts.sort_unstable();
+    touched_verts.dedup();
     let mut acc = vec![[0.0f32; 3]; vc];
     let mut cnt = vec![0u32; vc];
     let mut moved = 0u32;
 
     for _ in 0..iterations.clamp(1, 64) {
-        acc.fill([0.0; 3]);
-        cnt.fill(0);
-        for (fid, verts) in &polys {
-            if verts.len() < 4 { continue; }
-            if any_sel && !mesh.attrs.face_select.get(*fid as usize) { continue; }
+        for &v in &touched_verts {
+            acc[v] = [0.0; 3];
+            cnt[v] = 0;
+        }
+        for verts in &target_polys {
             let n = verts.len();
             let mut c = [0.0f32; 3];
             let mut nrm = [0.0f32; 3];
@@ -437,7 +601,7 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
             }
         }
         moved = 0;
-        for v in 0..vc {
+        for &v in &touched_verts {
             if cnt[v] > 0 {
                 let s = f / cnt[v] as f32;
                 mesh.geom.px[v] += acc[v][0] * s;
@@ -455,101 +619,251 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
 }
 
 /// **Mesh → Snap to Symmetry**: finds mirrored pairs within `threshold` across X (`0`), Y (`1`), or Z (`2`)
-/// and snaps them into exact mirror symmetry (`factor` in `[0, 1]`, `center_bias` averages or favors +side -> -side)!
+/// and snaps them into exact mirror symmetry (`factor` in `[0, 1]`, `positive_to_negative` favors +side -> -side or averages)!
 pub fn snap_to_symmetry(mesh: &mut Mesh, axis: u32, threshold: f32, factor: f32, positive_to_negative: bool) -> u32 {
-    let ax = (axis as usize).min(2);
-    let vc = mesh.geom.vertex_count();
-    let th2 = threshold.max(1e-5).powi(2);
-    let cell = threshold.max(1e-4);
-    let inv_c = 1.0 / cell;
-    let f = factor.clamp(0.0, 1.0);
+    snap_to_symmetry_with_symmetry(
+        mesh,
+        1u32 << axis.min(2),
+        1,
+        1,
+        [0.0, 0.0, 0.0],
+        threshold,
+        factor,
+        positive_to_negative,
+    )
+}
 
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vc);
-    for v in 0..vc {
-        let k = (
-            (mesh.geom.px[v] * inv_c).floor() as i32,
-            (mesh.geom.py[v] * inv_c).floor() as i32,
-            (mesh.geom.pz[v] * inv_c).floor() as i32,
-        );
-        grid.entry(k).or_default().push(v);
+#[inline]
+fn to_radial_frame(radial_axis: u32, p: [f32; 3]) -> (f32, f32, f32) {
+    match radial_axis {
+        0 => (p[1], p[2], p[0]),
+        1 => (p[0], -p[2], p[1]),
+        _ => (p[0], p[1], p[2]),
+    }
+}
+
+#[inline]
+fn from_radial_frame(radial_axis: u32, u: f32, v: f32, w: f32) -> [f32; 3] {
+    match radial_axis {
+        0 => [w, u, v],
+        1 => [u, w, -v],
+        _ => [u, v, w],
+    }
+}
+
+#[inline]
+fn rotate_radial(radial_axis: u32, p: [f32; 3], angle_rad: f32) -> [f32; 3] {
+    let (u, v, w) = to_radial_frame(radial_axis, p);
+    let (s, c) = angle_rad.sin_cos();
+    from_radial_frame(radial_axis, c * u - s * v, s * u + c * v, w)
+}
+
+/// Generalized **Snap to Symmetry**: snaps vertex pairs/orbits into exact symmetry for any active
+/// combination of planar mirror planes (`axis_mask`), N-fold rotational symmetry (`radial_axis`,
+/// `radial_count` in `2..=16`), and mesh-local `origin` in a single undo step.
+#[allow(clippy::too_many_arguments)]
+pub fn snap_to_symmetry_with_symmetry(
+    mesh: &mut Mesh,
+    axis_mask: u32,
+    radial_axis: u32,
+    radial_count: u32,
+    origin: [f32; 3],
+    threshold: f32,
+    factor: f32,
+    positive_to_negative: bool,
+) -> u32 {
+    let vc = mesh.geom.vertex_count();
+    let planar_mask = axis_mask & 0b111;
+    let radial_n = if radial_count >= 2 { radial_count.clamp(2, 16) } else { 1 };
+    if vc == 0 || (planar_mask == 0 && radial_n <= 1) {
+        return 0;
     }
 
+    let o = [
+        if origin[0].is_finite() { origin[0] } else { 0.0 },
+        if origin[1].is_finite() { origin[1] } else { 0.0 },
+        if origin[2].is_finite() { origin[2] } else { 0.0 },
+    ];
+    let f = factor.clamp(0.0, 1.0);
+    let th = threshold.max(1e-5);
+    let th2 = th * th;
+
+    mesh.push_undo_snapshot("Snap to Symmetry");
+
     let mut snapped = 0u32;
-    let mut visited = vec![false; vc];
-    for v in 0..vc {
-        if visited[v] { continue; }
-        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        if p[ax].abs() <= threshold * 0.5 {
-            // Snap centerline vertex cleanly onto symmetry plane `coord[ax] = 0`!
-            let mut np = p;
-            np[ax] *= 1.0 - f;
-            mesh.geom.px[v] = np[0]; mesh.geom.py[v] = np[1]; mesh.geom.pz[v] = np[2];
-            visited[v] = true;
-            snapped += 1;
-            continue;
-        }
-        let mut mp = p;
-        mp[ax] = -mp[ax];
-        let cx = (mp[0] * inv_c).floor() as i32;
-        let cy = (mp[1] * inv_c).floor() as i32;
-        let cz = (mp[2] * inv_c).floor() as i32;
-        let mut best_u = usize::MAX;
-        let mut best_d2 = th2;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(list) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &u in list {
-                            if u == v || visited[u] { continue; }
-                            let d2 = (mesh.geom.px[u] - mp[0]).powi(2)
-                                + (mesh.geom.py[u] - mp[1]).powi(2)
-                                + (mesh.geom.pz[u] - mp[2]).powi(2);
-                            if d2 < best_d2 {
-                                best_d2 = d2;
-                                best_u = u;
-                            }
+
+    let active_axes: Vec<usize> = (0..3).filter(|&ax| (planar_mask & (1 << ax)) != 0).collect();
+    if !active_axes.is_empty() {
+        let passes = if active_axes.len() > 1 { 2 } else { 1 };
+        for _ in 0..passes {
+            for &ax in &active_axes {
+                let kd = VertexKdTree::from_points(
+                    (0..vc)
+                        .map(|v| ([mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]], v as u32))
+                        .collect(),
+                );
+
+                let mut visited = vec![false; vc];
+                for v in 0..vc {
+                    if visited[v] {
+                        continue;
+                    }
+                    let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+                    if p[ax].abs() <= th * 0.5 {
+                        let mut np = p;
+                        np[ax] *= 1.0 - f;
+                        mesh.geom.px[v] = np[0] + o[0];
+                        mesh.geom.py[v] = np[1] + o[1];
+                        mesh.geom.pz[v] = np[2] + o[2];
+                        visited[v] = true;
+                        snapped += 1;
+                        continue;
+                    }
+                    let mut mp = p;
+                    mp[ax] = -mp[ax];
+                    let best_u = kd
+                        .nearest_filtered(mp, th2, |u| {
+                            let ui = u as usize;
+                            ui != v && !visited[ui]
+                        })
+                        .map_or(usize::MAX, |(u, _)| u as usize);
+                    if best_u != usize::MAX {
+                        let pu = [
+                            mesh.geom.px[best_u] - o[0],
+                            mesh.geom.py[best_u] - o[1],
+                            mesh.geom.pz[best_u] - o[2],
+                        ];
+                        if positive_to_negative {
+                            let (src, dst, target_idx) = if p[ax] >= 0.0 {
+                                (p, pu, best_u)
+                            } else {
+                                (pu, p, v)
+                            };
+                            let mut target = src;
+                            target[ax] = -target[ax];
+                            mesh.geom.px[target_idx] = dst[0] + (target[0] - dst[0]) * f + o[0];
+                            mesh.geom.py[target_idx] = dst[1] + (target[1] - dst[1]) * f + o[1];
+                            mesh.geom.pz[target_idx] = dst[2] + (target[2] - dst[2]) * f + o[2];
+                            visited[v] = true;
+                            visited[best_u] = true;
+                            snapped += 1;
+                        } else {
+                            let mut avg = [
+                                0.5 * (p[0] + pu[0]),
+                                0.5 * (p[1] + pu[1]),
+                                0.5 * (p[2] + pu[2]),
+                            ];
+                            avg[ax] = 0.5 * (p[ax].abs() + pu[ax].abs()) * p[ax].signum();
+                            let mut mavg = avg;
+                            mavg[ax] = -mavg[ax];
+                            mesh.geom.px[v] = p[0] + (avg[0] - p[0]) * f + o[0];
+                            mesh.geom.py[v] = p[1] + (avg[1] - p[1]) * f + o[1];
+                            mesh.geom.pz[v] = p[2] + (avg[2] - p[2]) * f + o[2];
+                            mesh.geom.px[best_u] = pu[0] + (mavg[0] - pu[0]) * f + o[0];
+                            mesh.geom.py[best_u] = pu[1] + (mavg[1] - pu[1]) * f + o[1];
+                            mesh.geom.pz[best_u] = pu[2] + (mavg[2] - pu[2]) * f + o[2];
+                            visited[v] = true;
+                            visited[best_u] = true;
+                            snapped += 2;
                         }
                     }
                 }
             }
         }
-        if best_u != usize::MAX {
-            let pu = [mesh.geom.px[best_u], mesh.geom.py[best_u], mesh.geom.pz[best_u]];
-            let (src, dst, is_v_src) = if positive_to_negative {
-                if p[ax] >= 0.0 { (p, pu, true) } else { (pu, p, false) }
-            } else {
-                // Symmetric midpoint blend
-                let mut avg = [0.5 * (p[0] + pu[0]), 0.5 * (p[1] + pu[1]), 0.5 * (p[2] + pu[2])];
-                avg[ax] = 0.5 * (p[ax].abs() + pu[ax].abs()) * p[ax].signum();
-                let mut mavg = avg;
-                mavg[ax] = -mavg[ax];
-                mesh.geom.px[v] += (avg[0] - p[0]) * f;
-                mesh.geom.py[v] += (avg[1] - p[1]) * f;
-                mesh.geom.pz[v] += (avg[2] - p[2]) * f;
-                mesh.geom.px[best_u] += (mavg[0] - pu[0]) * f;
-                mesh.geom.py[best_u] += (mavg[1] - pu[1]) * f;
-                mesh.geom.pz[best_u] += (mavg[2] - pu[2]) * f;
-                visited[v] = true;
-                visited[best_u] = true;
-                snapped += 2;
+    }
+
+    if radial_n >= 2 {
+        let r_ax = radial_axis.min(2);
+        let alpha = std::f32::consts::TAU / radial_n as f32;
+
+        let kd = VertexKdTree::from_points(
+            (0..vc)
+                .map(|v| ([mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]], v as u32))
+                .collect(),
+        );
+
+        // Prioritize vertices in the canonical sector [0, 2pi/N) as orbit sources.
+        let mut order: Vec<usize> = (0..vc).collect();
+        order.sort_by_key(|&v| {
+            let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+            let (u, vc_coord, _) = to_radial_frame(r_ax, p);
+            let ang = vc_coord.atan2(u).rem_euclid(std::f32::consts::TAU);
+            if ang <= alpha + 1e-5 { 0u8 } else { 1u8 }
+        });
+
+        let mut visited = vec![false; vc];
+        let mut orbit: Vec<(u32, usize)> = Vec::with_capacity(radial_n as usize);
+        for v in order {
+            if visited[v] {
                 continue;
+            }
+            let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
+            let (u, vc_coord, w) = to_radial_frame(r_ax, p);
+            let radial_dist = (u * u + vc_coord * vc_coord).sqrt();
+            if radial_dist <= th * 0.5 {
+                let np = from_radial_frame(r_ax, u * (1.0 - f), vc_coord * (1.0 - f), w);
+                mesh.geom.px[v] = np[0] + o[0];
+                mesh.geom.py[v] = np[1] + o[1];
+                mesh.geom.pz[v] = np[2] + o[2];
+                visited[v] = true;
+                snapped += 1;
+                continue;
+            }
+
+            orbit.clear();
+            orbit.push((0, v));
+            for k in 1..radial_n {
+                let expected = rotate_radial(r_ax, p, k as f32 * alpha);
+                if let Some((cand, _)) = kd.nearest_filtered(expected, th2, |c| {
+                    let ci = c as usize;
+                    ci != v && !visited[ci] && !orbit.iter().any(|&(_, idx)| idx == ci)
+                }) {
+                    orbit.push((k, cand as usize));
+                }
+            }
+
+            for &(_, idx) in &orbit {
+                visited[idx] = true;
+            }
+            if orbit.len() <= 1 {
+                continue;
+            }
+
+            let canon = if positive_to_negative {
+                p
+            } else {
+                let mut sum = [0.0f32; 3];
+                for &(k, idx) in &orbit {
+                    let pi = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
+                    let unrot = rotate_radial(r_ax, pi, -(k as f32 * alpha));
+                    sum[0] += unrot[0];
+                    sum[1] += unrot[1];
+                    sum[2] += unrot[2];
+                }
+                let inv = 1.0 / orbit.len() as f32;
+                [sum[0] * inv, sum[1] * inv, sum[2] * inv]
             };
-            let mut target = src;
-            target[ax] = -target[ax];
-            let target_idx = if is_v_src { best_u } else { v };
-            mesh.geom.px[target_idx] += (target[0] - dst[0]) * f;
-            mesh.geom.py[target_idx] += (target[1] - dst[1]) * f;
-            mesh.geom.pz[target_idx] += (target[2] - dst[2]) * f;
-            visited[v] = true;
-            visited[best_u] = true;
-            snapped += 1;
+
+            for &(k, idx) in &orbit {
+                if positive_to_negative && k == 0 {
+                    continue;
+                }
+                let target = rotate_radial(r_ax, canon, k as f32 * alpha);
+                let cur = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
+                mesh.geom.px[idx] = cur[0] + (target[0] - cur[0]) * f + o[0];
+                mesh.geom.py[idx] = cur[1] + (target[1] - cur[1]) * f + o[1];
+                mesh.geom.pz[idx] = cur[2] + (target[2] - cur[2]) * f + o[2];
+                snapped += 1;
+            }
         }
     }
+
     if snapped > 0 {
         mesh.geom.recompute_normals_full();
         mesh.geom.recompute_aabb();
+        mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();
-        mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS).union(DirtyFlags::RENDER_PACKED));
+        mesh.dirty.mark_all_dirty(vc as u32);
     }
     snapped
 }
@@ -558,6 +872,7 @@ pub fn snap_to_symmetry(mesh: &mut Mesh, axis: u32, threshold: f32, factor: f32,
 /// inside the same mesh (duplicating shared boundary vertices)!
 pub fn split_selection(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
+    let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let mut verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
@@ -568,8 +883,9 @@ pub fn split_selection(mesh: &mut Mesh) -> EditResult {
             for &v in p { used_unsel[v as usize] = true; }
         }
     }
-    let mut dup_map: HashMap<u32, u32> = HashMap::new();
+    let mut dup_map: DetHashMap<u32, u32> = DetHashMap::default();
     let mut new_polys = Vec::with_capacity(polys.len());
+    carry.faces_from(polys.iter().map(|&(f, _)| f).collect());
     for (fid, p) in polys {
         if mesh.attrs.face_select.get(fid as usize) {
             let np = p
@@ -579,6 +895,7 @@ pub fn split_selection(mesh: &mut Mesh) -> EditResult {
                         *dup_map.entry(v).or_insert_with(|| {
                             let id = verts.len() as u32;
                             verts.push(verts[v as usize]);
+                            carry.vert(id, &[(v, 1.0)]);
                             id
                         })
                     } else {
@@ -591,7 +908,7 @@ pub fn split_selection(mesh: &mut Mesh) -> EditResult {
             new_polys.push(p);
         }
     }
-    rebuild_mesh_from_polys(mesh, &verts, &new_polys)
+    rebuild_mesh_from_polys(mesh, verts, new_polys, carry)
 }
 
 /// **Mesh → Separate → By Loose Parts**: splits disconnected topological shells into individual `Mesh` objects!
@@ -613,7 +930,7 @@ pub fn separate_by_loose_parts(mesh: &Mesh) -> Vec<Mesh> {
         let r = find(&mut parent, a);
         if r != c { parent[c as usize] = r; }
     }
-    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut groups: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
     for t in 0..tc {
         let r = find(&mut parent, mesh.geom.tri_indices[t * 3]);
         groups.entry(r).or_default().push(t);
@@ -633,7 +950,7 @@ pub fn separate_by_material(mesh: &Mesh) -> Vec<Mesh> {
         Some(AttrColumn::U32(v)) => Some(v.as_slice()),
         _ => None,
     };
-    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut groups: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
     for t in 0..tc {
         let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
         let mat = mat_col.and_then(|m| m.get(fid).copied()).unwrap_or(0);
@@ -647,7 +964,7 @@ pub fn separate_by_material(mesh: &Mesh) -> Vec<Mesh> {
 }
 
 fn extract_submesh(src: &Mesh, name: &str, tris: &[usize]) -> Mesh {
-    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut map: DetHashMap<u32, u32> = det_map_with_capacity(tris.len());
     let mut pos = Vec::with_capacity(tris.len() * 3);
     let mut idx = Vec::with_capacity(tris.len() * 3);
     for &t in tris {
@@ -680,8 +997,9 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
             tri_count: mesh.geom.tri_count() as u32,
         };
     }
+    let mut carry = Carry::welding(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     let keep = sel[0] as usize;
-    let is_sel: HashSet<u32> = sel.iter().copied().collect();
+    let is_sel: DetHashSet<u32> = sel.iter().copied().collect();
     let mut verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
         .collect();
@@ -689,7 +1007,8 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
 
     let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let mut new_polys = Vec::with_capacity(polys.len());
-    for (_, p) in polys {
+    let mut from = Vec::with_capacity(polys.len());
+    for (f, p) in polys {
         let mut cleaned = Vec::with_capacity(p.len());
         for v in p {
             let rv = if is_sel.contains(&v) { keep as u32 } else { v };
@@ -707,22 +1026,28 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
         }
         if uniq.len() >= 3 {
             new_polys.push(uniq);
+            from.push(f);
         }
     }
     // Compact unused merged vertices
     let mut remap = vec![u32::MAX; verts.len()];
+    let mut kept = Vec::with_capacity(verts.len());
     let mut compact_v = Vec::with_capacity(verts.len());
     for (v, &pt) in verts.iter().enumerate() {
         if v == keep || !is_sel.contains(&(v as u32)) {
             remap[v] = compact_v.len() as u32;
             compact_v.push(pt);
+            kept.push(v as u32);
         }
     }
+    carry.keep_verts(&kept);
+    carry.weld((0..verts.len() as u32).map(|v| remap[if is_sel.contains(&v) { keep } else { v as usize }]).collect());
+    carry.faces_from(from);
     let remapped_polys: Vec<Vec<u32>> = new_polys
         .into_iter()
         .map(|p| p.into_iter().map(|v| remap[v as usize]).collect())
         .collect();
-    rebuild_mesh_from_polys(mesh, &compact_v, &remapped_polys)
+    rebuild_mesh_from_polys(mesh, compact_v, remapped_polys, carry)
 }
 
 /// **Mesh → Merge (`M`) → At Center**: collapses all selected vertices to their average centroid!
@@ -902,6 +1227,7 @@ pub fn sort_elements(mesh: &mut Mesh, domain: SelectionDomain, mode: SortElement
             }
             mesh.geom.tri_indices = new_idx;
             mesh.geom.tri_to_face = new_t2f;
+            mesh.geom.invalidate_adjacency();
             mesh.topo = None;
             mesh.ray_bvh.invalidate();
             mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
@@ -979,11 +1305,13 @@ pub fn extrude_selected_vertices(mesh: &mut Mesh, offset: [f32; 3]) -> EditResul
         };
     }
     mesh.attrs.vert_select.clear_all();
+    let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     let mut new_verts = Vec::with_capacity(sel.len());
     for &v in &sel {
         let vu = v as usize;
         let np = [mesh.geom.px[vu] + offset[0], mesh.geom.py[vu] + offset[1], mesh.geom.pz[vu] + offset[2]];
         let nv = mesh.geom.push_vertex(np);
+        carry.vert(nv, &[(v, 1.0)]);
         new_verts.push((v, nv));
     }
     let topo = mesh.topo.as_mut().unwrap();
@@ -998,7 +1326,7 @@ pub fn extrude_selected_vertices(mesh: &mut Mesh, offset: [f32; 3]) -> EditResul
         topo.edge_alive.push(true);
         let _ = eid;
     }
-    mesh.attrs.resize_domains(topo.vert_count, topo.total_edge_slots(), topo.total_face_slots(), topo.total_corner_slots());
+    carry.finish(&mesh.geom, Some(topo), &mut mesh.attrs);
     for &(_, nv) in &new_verts {
         mesh.attrs.vert_select.set(nv as usize, true);
     }
@@ -1016,12 +1344,14 @@ pub fn extrude_selected_vertices(mesh: &mut Mesh, offset: [f32; 3]) -> EditResul
 /// **Vertex → Connect Vertex Pairs**: splits any polygon containing two non-adjacent selected vertices with a new chord edge!
 pub fn connect_vertex_pairs(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
+    let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
         .collect();
     let mut new_polys = Vec::with_capacity(polys.len() + 8);
-    for (_, p) in polys {
+    let mut from = Vec::with_capacity(polys.len() + 8);
+    for (f, p) in polys {
         let sel_pos: Vec<usize> = p
             .iter()
             .enumerate()
@@ -1040,12 +1370,15 @@ pub fn connect_vertex_pairs(mesh: &mut Mesh) -> EditResult {
                 for k in 0..=i0 { f2.push(p[k]); }
                 new_polys.push(f1);
                 new_polys.push(f2);
+                from.extend([f, f]);
                 continue;
             }
         }
         new_polys.push(p);
+        from.push(f);
     }
-    rebuild_mesh_from_polys(mesh, &verts, &new_polys)
+    carry.faces_from(from);
+    rebuild_mesh_from_polys(mesh, verts, new_polys, carry)
 }
 
 /// **Vertex → Blend From Shape**: blends selected (or all) vertex positions toward Shape Key `key_index` by `factor`!
@@ -1088,6 +1421,7 @@ pub fn propagate_to_shapes(mesh: &mut Mesh) -> u32 {
     if mesh.shape_keys.basis_px.len() != vc { return 0; }
     let any_sel = mesh.attrs.vert_select.count_ones() > 0;
     let mut cnt = 0u32;
+    mesh.shape_keys.take_in_edits(&mesh.geom);
     for v in 0..vc {
         if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
         mesh.shape_keys.basis_px[v] = mesh.geom.px[v];
@@ -1103,6 +1437,25 @@ pub fn propagate_to_shapes(mesh: &mut Mesh) -> u32 {
         cnt += 1;
     }
     cnt
+}
+
+/// Makes every triangle a face of its own after the edge between the triangles of each pair in `flips` was turned.
+fn finish_flips(mesh: &mut Mesh, mut carry: Carry, flips: &[(usize, usize)]) {
+    let own = (0..mesh.geom.tri_count() as u32).collect();
+    let from = std::mem::replace(&mut mesh.geom.tri_to_face, own);
+    for &(t0, t1) in flips {
+        carry.face_joining(t0 as u32, &[from[t0], from[t1]]);
+        carry.face_joining(t1 as u32, &[from[t1], from[t0]]);
+    }
+    carry.faces_from(from);
+    let topo = HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices);
+    mesh.geom.invalidate_adjacency();
+    mesh.geom.recompute_normals_full();
+    carry.finish(&mesh.geom, Some(&topo), &mut mesh.attrs);
+    mesh.topo = Some(topo);
+    mesh.pbvh.invalidate();
+    mesh.ray_bvh.invalidate();
+    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
 }
 
 /// **Edge → Rotate Edge CW / CCW**: flips the shared diagonal between two adjacent triangles!
@@ -1142,12 +1495,10 @@ pub fn rotate_edge(mesh: &mut Mesh, edge_id: u32, cw: bool) -> bool {
     if c0 == NONE || c1 == NONE || c0 == c1 { return false; }
     // Quad around the diagonal in CCW order is `[u, c1, v, c0]`. Flip diagonal `(u, v)` -> `(c0, c1)`!
     let (nt0, nt1) = if cw { ([c0, u, c1], [c1, v, c0]) } else { ([c1, v, c0], [c0, u, c1]) };
+    let carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
     mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&nt0);
     mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&nt1);
-    mesh.topo = Some(HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices));
-    mesh.geom.recompute_normals_full();
-    mesh.ray_bvh.invalidate();
-    mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+    finish_flips(mesh, carry, &[(t0, t1)]);
     true
 }
 
@@ -1159,6 +1510,8 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
     let cos_lim = max_angle_rad.cos();
     let any_sel = mesh.attrs.face_select.count_ones() > 0;
     let mut total_flips = 0u32;
+    let mut flipped = Vec::new();
+    let carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
 
     let min_angle_score = |g: &GeometryStore, a: u32, b: u32, c: u32| -> f32 {
         let pa = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
@@ -1170,10 +1523,9 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
         let ba = [-ab[0], -ab[1], -ab[2]];
         let ca = [-ac[0], -ac[1], -ac[2]];
         let cb = [-bc[0], -bc[1], -bc[2]];
-        let a0 = dot3(ab, ac).clamp(-1.0, 1.0).acos();
-        let a1 = dot3(ba, bc).clamp(-1.0, 1.0).acos();
-        let a2 = dot3(ca, cb).clamp(-1.0, 1.0).acos();
-        a0.min(a1).min(a2)
+        // Minimum interior angle corresponds to maximum cosine among the three corners (1 acos instead of 3).
+        let max_cos = dot3(ab, ac).max(dot3(ba, bc)).max(dot3(ca, cb)).clamp(-1.0, 1.0);
+        max_cos.acos()
     };
     let tri_nrm = |g: &GeometryStore, a: u32, b: u32, c: u32| -> [f32; 3] {
         let pa = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
@@ -1182,8 +1534,12 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
         norm3(cross3(sub3(pb, pa), sub3(pc, pa)))
     };
 
+    // Inline edge incidence slots `(t0, t1, count)` reused across passes (zero per-edge Vec allocs).
+    let mut edge_tris: DetHashMap<u64, (u32, u32, u8)> = det_map_with_capacity(tc * 3 / 2 + 16);
+    let mut flipped_tri = vec![false; tc];
+
     for _ in 0..max_passes.clamp(1, 16) {
-        let mut edge_tris: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tc * 2);
+        edge_tris.clear();
         for t in 0..tc {
             let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if any_sel && !mesh.attrs.face_select.get(fid) { continue; }
@@ -1192,14 +1548,24 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             for k in 0..3 {
                 let u = vs[k];
                 let v = vs[(k + 1) % 3];
-                edge_tris.entry(if u < v { (u, v) } else { (v, u) }).or_default().push(t);
+                let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
+                edge_tris
+                    .entry(key)
+                    .and_modify(|e| {
+                        if e.2 == 1 {
+                            e.1 = t as u32;
+                        }
+                        e.2 = e.2.saturating_add(1);
+                    })
+                    .or_insert((t as u32, NONE, 1));
             }
         }
-        let mut flipped_tri = vec![false; tc];
+        flipped_tri.fill(false);
         let mut flips = 0u32;
-        for (&(va, vb), ts) in &edge_tris {
-            if ts.len() != 2 { continue; }
-            let (t0, t1) = (ts[0], ts[1]);
+        for (&key, &(t0u, t1u, cnt)) in &edge_tris {
+            let (va, vb) = ((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32);
+            if cnt != 2 { continue; }
+            let (t0, t1) = (t0u as usize, t1u as usize);
             if flipped_tri[t0] || flipped_tri[t1] { continue; }
             let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
             let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
@@ -1220,7 +1586,7 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             let c1 = vs1.iter().copied().find(|&x| x != u && x != v).unwrap_or(NONE);
             if c0 == NONE || c1 == NONE || c0 == c1 { continue; }
             // Check proposed flip doesn't create an existing edge or invert normal!
-            let new_key = if c0 < c1 { (c0, c1) } else { (c1, c0) };
+            let new_key = if c0 < c1 { ((c0 as u64) << 32) | c1 as u64 } else { ((c1 as u64) << 32) | c0 as u64 };
             if edge_tris.contains_key(&new_key) { continue; }
             let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
             let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
@@ -1233,16 +1599,14 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
                 flipped_tri[t0] = true;
                 flipped_tri[t1] = true;
                 flips += 1;
+                flipped.push((t0, t1));
             }
         }
         total_flips += flips;
         if flips == 0 { break; }
     }
     if total_flips > 0 {
-        mesh.topo = Some(HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices));
-        mesh.geom.recompute_normals_full();
-        mesh.ray_bvh.invalidate();
-        mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+        finish_flips(mesh, carry, &flipped);
     }
     total_flips
 }
@@ -1253,6 +1617,7 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
     mesh.ensure_topology();
     for _ in 0..iterations.clamp(1, 6) {
         let topo = mesh.topo.as_ref().unwrap();
+        let mut carry = Carry::new(&mesh.geom, Some(topo), &mesh.attrs);
         let vc = topo.vert_count;
         let polys = extract_live_polygons(topo);
         // Build vertex->quad incident lists & vertex adjacency for 2-coloring checkerboard!
@@ -1290,6 +1655,7 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             }
         }
         let mut consumed = vec![false; polys.len()];
+        let mut from = Vec::with_capacity(polys.len() / 2);
         let mut new_polys: Vec<Vec<u32>> = Vec::with_capacity(polys.len() / 2);
         for v in 0..vc {
             if color[v] != 1 || v_quads[v].len() != 4 { continue; }
@@ -1323,22 +1689,28 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             }
             if !valid || ordered.len() != 4 { continue; }
             for &pi in &v_quads[v] { consumed[pi] = true; }
+            let joined: Vec<u32> = v_quads[v].iter().map(|&pi| polys[pi].0).collect();
+            carry.face_joining(new_polys.len() as u32, &joined);
+            from.push(joined[0]);
             new_polys.push(ordered);
         }
         // Keep any unconsumed faces (boundaries/non-quads).
-        for (pi, (_, p)) in polys.iter().enumerate() {
+        for (pi, (f, p)) in polys.iter().enumerate() {
             if !consumed[pi] {
                 new_polys.push(p.clone());
+                from.push(*f);
             }
         }
         // Compact remaining vertices
         let mut used_v = vec![false; vc];
         for p in &new_polys { for &v in p { used_v[v as usize] = true; } }
         let mut remap = vec![u32::MAX; vc];
+        let mut kept = Vec::with_capacity(vc);
         let mut verts = Vec::with_capacity(vc);
         for (v, &u) in used_v.iter().enumerate() {
             if u {
                 remap[v] = verts.len() as u32;
+                kept.push(v as u32);
                 verts.push([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]);
             }
         }
@@ -1346,7 +1718,9 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             .into_iter()
             .map(|p| p.into_iter().map(|v| remap[v as usize]).collect())
             .collect();
-        rebuild_mesh_from_polys(mesh, &verts, &remapped);
+        carry.keep_verts(&kept);
+        carry.faces_from(from);
+        rebuild_mesh_from_polys(mesh, verts, remapped, carry);
     }
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,
@@ -1541,4 +1915,355 @@ pub fn uv_randomize_islands(
     }
     crate::uv_ext::store_corner_uvs(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, uvs);
     islands.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_cube, make_uv_sphere};
+
+    fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    fn assert_planar_snapped(mesh: &Mesh, axis_mask: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        for ax in 0..3usize {
+            if (axis_mask & (1 << ax)) == 0 {
+                continue;
+            }
+            for v in 0..vc {
+                let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+                let mut mp = p;
+                mp[ax] = 2.0 * origin[ax] - p[ax];
+                let min_d = (0..vc)
+                    .map(|u| dist([mesh.geom.px[u], mesh.geom.py[u], mesh.geom.pz[u]], mp))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(min_d <= tol, "{label}: vertex {v} missing mirror on axis {ax} (min_d={min_d})");
+            }
+        }
+    }
+
+    fn assert_radial_snapped(mesh: &Mesh, radial_axis: u32, radial_count: u32, origin: [f32; 3], tol: f32, label: &str) {
+        let vc = mesh.geom.vertex_count();
+        let alpha = std::f32::consts::TAU / radial_count as f32;
+        for v in 0..vc {
+            let rel = [
+                mesh.geom.px[v] - origin[0],
+                mesh.geom.py[v] - origin[1],
+                mesh.geom.pz[v] - origin[2],
+            ];
+            for k in 1..radial_count {
+                let r_rel = rotate_radial(radial_axis, rel, k as f32 * alpha);
+                let target = [r_rel[0] + origin[0], r_rel[1] + origin[1], r_rel[2] + origin[2]];
+                let min_d = (0..vc)
+                    .map(|u| dist([mesh.geom.px[u], mesh.geom.py[u], mesh.geom.pz[u]], target))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_d <= tol,
+                    "{label}: vertex {v} missing radial counterpart k={k}/{radial_count} (min_d={min_d})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_single_plane_x_y_z_and_undo() {
+        for ax in 0..3u32 {
+            let mut mesh = make_cube(2.0);
+            for v in 0..mesh.geom.vertex_count() {
+                let c = match ax { 0 => mesh.geom.px[v], 1 => mesh.geom.py[v], _ => mesh.geom.pz[v] };
+                if c < 0.0 {
+                    mesh.geom.px[v] += 0.012;
+                    mesh.geom.py[v] -= 0.008;
+                    mesh.geom.pz[v] += 0.006;
+                }
+            }
+            let before_px = mesh.geom.px.clone();
+            let snapped = mesh.snap_to_symmetry_with_symmetry(1u32 << ax, 1, 1, [0.0; 3], 0.05, 1.0, true);
+            assert!(snapped > 0, "axis {ax}: expected snapped vertices");
+            assert_planar_snapped(&mesh, 1u32 << ax, [0.0; 3], 1e-5, &format!("snap axis {ax}"));
+            assert!(mesh.undo(), "axis {ax}: expected single undo");
+            assert_eq!(mesh.geom.px, before_px, "axis {ax}: undo must restore positions");
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_multi_plane_xy_and_xyz_with_nonzero_origin() {
+        let origin = [2.0, -1.0, 0.5];
+        for (mask, pos_to_neg, name) in [
+            (0b011u32, true, "XY pos->neg"),
+            (0b011u32, false, "XY avg"),
+            (0b111u32, true, "XYZ pos->neg"),
+            (0b111u32, false, "XYZ avg"),
+        ] {
+            let mut mesh = make_cube(2.0);
+            for v in 0..mesh.geom.vertex_count() {
+                mesh.geom.px[v] += origin[0] + (v as f32 * 0.003 - 0.01);
+                mesh.geom.py[v] += origin[1] + ((v % 3) as f32 * 0.004 - 0.005);
+                mesh.geom.pz[v] += origin[2] + ((v % 2) as f32 * 0.005 - 0.002);
+            }
+            let snapped = mesh.snap_to_symmetry_with_symmetry(mask, 1, 1, origin, 0.08, 1.0, pos_to_neg);
+            assert!(snapped > 0, "{name}: expected snapped vertices");
+            assert_planar_snapped(&mesh, mask, origin, 1e-4, name);
+        }
+    }
+
+    #[test]
+    fn snap_to_symmetry_rotational_3_fold_and_6_fold_around_y_and_z() {
+        let origin = [-0.5, 1.25, 0.75];
+        for &n_fold in &[3u32, 6u32] {
+            for &pos_to_neg in &[true, false] {
+                // Around Y (axis 1) with non-zero origin
+                let mut mesh_y = make_uv_sphere(1.0, 36, 12);
+                let alpha = std::f32::consts::TAU / n_fold as f32;
+                for v in 0..mesh_y.geom.vertex_count() {
+                    let p = [mesh_y.geom.px[v], mesh_y.geom.py[v], mesh_y.geom.pz[v]];
+                    let (u, vc_c, _) = to_radial_frame(1, p);
+                    let r = (u * u + vc_c * vc_c).sqrt();
+                    let ang = vc_c.atan2(u).rem_euclid(std::f32::consts::TAU);
+                    if r < 1e-4 {
+                        // Slightly nudge pole off-axis so axis-snap is exercised!
+                        mesh_y.geom.px[v] += 0.01;
+                        mesh_y.geom.pz[v] -= 0.008;
+                    } else if ang > alpha + 0.05 {
+                        mesh_y.geom.px[v] += 0.012;
+                        mesh_y.geom.py[v] -= 0.007;
+                        mesh_y.geom.pz[v] += 0.009;
+                    }
+                    mesh_y.geom.px[v] += origin[0];
+                    mesh_y.geom.py[v] += origin[1];
+                    mesh_y.geom.pz[v] += origin[2];
+                }
+                let snapped = mesh_y.snap_to_symmetry_with_symmetry(0, 1, n_fold, origin, 0.06, 1.0, pos_to_neg);
+                assert!(snapped > 0, "{n_fold}x Y (pos_to_neg={pos_to_neg}): expected snapped vertices");
+                assert_radial_snapped(
+                    &mesh_y,
+                    1,
+                    n_fold,
+                    origin,
+                    1e-4,
+                    &format!("snap {n_fold}x Y (pos_to_neg={pos_to_neg})"),
+                );
+            }
+
+            // Around Z (axis 2): perturb both primary and non-primary sectors within Voronoi half-spacing
+            let mut mesh_z = make_uv_sphere(1.0, 36, 12);
+            for v in 0..mesh_z.geom.vertex_count() {
+                let x = mesh_z.geom.px[v];
+                let y = mesh_z.geom.py[v];
+                let z = mesh_z.geom.pz[v];
+                mesh_z.geom.px[v] = x;
+                mesh_z.geom.py[v] = -z;
+                mesh_z.geom.pz[v] = y;
+                if mesh_z.geom.px[v] < 0.0 {
+                    mesh_z.geom.px[v] += 0.005;
+                    mesh_z.geom.py[v] -= 0.005;
+                }
+            }
+            let snapped = mesh_z.snap_to_symmetry_with_symmetry(0, 2, n_fold, [0.0; 3], 0.04, 1.0, true);
+            assert!(snapped > 0, "{n_fold}x Z: expected snapped vertices");
+            assert_radial_snapped(&mesh_z, 2, n_fold, [0.0; 3], 1e-4, &format!("snap {n_fold}x Z"));
+        }
+    }
+
+    #[test]
+    fn spherize_then_dragged_scale_undo_restores_exact_normals() {
+        let mut mesh = make_cube(2.0);
+        mesh.subdivide_catmull_clark(2);
+        mesh.begin_edit();
+        assert!(mesh.spherize_normals([0.0; 3], 1.0) > 0);
+        mesh.end_edit();
+        assert!(own_normals::codes(&mesh.geom, &mesh.attrs).is_some());
+        let expected = mesh.shown_corner_normals();
+
+        // Simulate "values dragged in a field": VertexPositionsDelta scale along Y.
+        let mat = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.5, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        assert!(mesh.transform_selected_mat4(&mat) > 0);
+        let scaled = mesh.shown_corner_normals();
+        assert!(
+            expected.iter().zip(&scaled).any(|(a, b)| dot3(*a, *b) < 0.999),
+            "custom normals must bend with scale"
+        );
+
+        assert!(mesh.undo(), "undo scale");
+        let after_undo = mesh.shown_corner_normals();
+        for (a, b) in expected.iter().zip(&after_undo) {
+            assert!(dot3(*a, *b) > 0.9999, "normal mismatch after undo: wanted {a:?}, got {b:?}");
+        }
+
+        assert!(mesh.redo(), "redo scale");
+        let after_redo = mesh.shown_corner_normals();
+        for (a, b) in scaled.iter().zip(&after_redo) {
+            assert!(dot3(*a, *b) > 0.9999, "normal mismatch after redo: wanted {a:?}, got {b:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_weighted_and_reset_normals_preserve_undo_across_sculpt() {
+        let mut mesh = make_cube(2.0);
+        mesh.subdivide_catmull_clark(2);
+        let initial = mesh.shown_corner_normals();
+
+        mesh.begin_edit();
+        assert!(mesh.smooth_normals(0.5, 2) > 0);
+        mesh.end_edit();
+        let smoothed = mesh.shown_corner_normals();
+
+        // Sculpt stroke pushes a SculptPositions entry (overwriting geom.nx/ny/nz on do & undo).
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(false);
+        mesh.begin_sculpt_stroke(crate::BrushKind::Flatten, [0.0, 0.0, 1.0]);
+        let params = crate::BrushParams {
+            kind: crate::BrushKind::Flatten,
+            radius: 0.6,
+            strength: 0.5,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], params);
+        mesh.end_sculpt_stroke();
+        mesh.set_mode(crate::MeshMode::Edit);
+
+        assert!(mesh.undo(), "undo sculpt stroke");
+        let after_undo_sculpt = mesh.shown_corner_normals();
+        for (a, b) in smoothed.iter().zip(&after_undo_sculpt) {
+            assert!(dot3(*a, *b) > 0.9999, "smooth_normals lost after sculpt undo: wanted {a:?}, got {b:?}");
+        }
+
+        mesh.begin_edit();
+        assert!(mesh.compute_weighted_normals(WeightedNormalMode::FaceArea, 1.0) > 0);
+        mesh.end_edit();
+        let weighted = mesh.shown_corner_normals();
+
+        mesh.begin_edit();
+        reset_normals(&mut mesh);
+        mesh.end_edit();
+        assert!(own_normals::codes(&mesh.geom, &mesh.attrs).is_none());
+        let reset = mesh.shown_corner_normals();
+        for (a, b) in initial.iter().zip(&reset) {
+            assert!(dot3(*a, *b) > 0.9999, "reset_normals must match initial shading: wanted {a:?}, got {b:?}");
+        }
+
+        assert!(mesh.undo(), "undo reset normals");
+        let after_undo_reset = mesh.shown_corner_normals();
+        for (a, b) in weighted.iter().zip(&after_undo_reset) {
+            assert!(dot3(*a, *b) > 0.9999, "undo reset must restore weighted normals: wanted {a:?}, got {b:?}");
+        }
+    }
+
+    #[test]
+    fn sculpt_undo_restores_exact_aabb_and_smooth_normals_do_not_corrupt_sculpt_mode() {
+        let mut mesh = make_cube(2.0);
+        mesh.subdivide_catmull_clark(2);
+        mesh.geom.recompute_aabb();
+        let before_aabb = mesh.geom.aabb;
+
+        // smooth_normals stores custom normals in own_normals without mutating geom.nx/ny/nz.
+        let geom_n_before: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
+            .map(|i| [mesh.geom.nx[i], mesh.geom.ny[i], mesh.geom.nz[i]])
+            .collect();
+        mesh.begin_edit();
+        assert!(mesh.smooth_normals(0.5, 2) > 0);
+        mesh.end_edit();
+        for (i, n) in geom_n_before.iter().enumerate() {
+            assert_eq!(
+                [mesh.geom.nx[i], mesh.geom.ny[i], mesh.geom.nz[i]],
+                *n,
+                "smooth_normals must not mutate geometric vertex normal {i}"
+            );
+        }
+
+        // Sculpt Draw pushes vertices outward; undo must restore exact geom.aabb and SurfaceRenderCache bounds.
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(false);
+        let mut cache = crate::viewport::SurfaceRenderCache::default();
+        cache.sync_changes(&mut mesh);
+        mesh.begin_sculpt_stroke(crate::BrushKind::Draw, [0.0, 0.0, 1.0]);
+        let params = crate::BrushParams {
+            kind: crate::BrushKind::Draw,
+            radius: 0.8,
+            strength: 0.6,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, before_aabb.max[2]], [0.0, 0.0, 1.0], params);
+        mesh.end_sculpt_stroke();
+        cache.sync_changes(&mut mesh);
+        assert!(cache.bounds_max[2] > before_aabb.max[2] + 0.01, "sculpt must expand +Z");
+
+        // Also test patched topology-change undo path (Mix 40): bump topology_generation across undo.
+        mesh.dirty.topology_generation = mesh.dirty.topology_generation.wrapping_add(1);
+        assert!(mesh.undo(), "undo sculpt Draw");
+        cache.sync_changes(&mut mesh);
+        for axis in 0..3 {
+            assert!(
+                (mesh.geom.aabb.min[axis] - before_aabb.min[axis]).abs() < 1e-5
+                    && (mesh.geom.aabb.max[axis] - before_aabb.max[axis]).abs() < 1e-5,
+                "sculpt undo must restore exact geom.aabb on axis {axis}: wanted {:?}..{:?}, got {:?}..{:?}",
+                before_aabb.min,
+                before_aabb.max,
+                mesh.geom.aabb.min,
+                mesh.geom.aabb.max
+            );
+            assert!(
+                (cache.bounds_min[axis] - before_aabb.min[axis]).abs() < 1e-5
+                    && (cache.bounds_max[axis] - before_aabb.max[axis]).abs() < 1e-5,
+                "patched sculpt undo must shrink SurfaceRenderCache bounds on axis {axis}: wanted {:?}..{:?}, got {:?}..{:?}",
+                before_aabb.min,
+                before_aabb.max,
+                cache.bounds_min,
+                cache.bounds_max
+            );
+        }
+    }
+
+    #[test]
+    fn beautify_fill_invalidates_adjacency_before_subsequent_sculpt_normals() {
+        let mut mesh = make_cube(2.0);
+        mesh.subdivide_catmull_clark(2);
+        // Slightly deform so beautify_fill flips diagonals.
+        for v in 0..mesh.geom.vertex_count() {
+            if mesh.geom.pz[v] > 0.3 {
+                mesh.geom.px[v] += mesh.geom.py[v] * 0.35;
+                mesh.geom.pz[v] += 0.15 * (mesh.geom.px[v] * mesh.geom.px[v]);
+            }
+        }
+        mesh.geom.recompute_normals_full();
+        mesh.geom.ensure_vert_tris();
+        assert!(mesh.geom.adjacency.vert_tris_valid);
+
+        mesh.begin_edit();
+        let flips = beautify_fill(&mut mesh, 1.2, 4);
+        mesh.end_edit();
+        assert!(flips > 0, "expected beautify_fill to flip at least one diagonal");
+        assert!(!mesh.geom.adjacency.vert_tris_valid, "finish_flips must invalidate vert_tris");
+
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(false);
+        mesh.begin_sculpt_stroke(crate::BrushKind::ClayStrips, [0.0, 0.0, 1.0]);
+        let params = crate::BrushParams {
+            kind: crate::BrushKind::ClayStrips,
+            radius: 0.7,
+            strength: 0.4,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], params);
+        mesh.end_sculpt_stroke();
+
+        let sculpt_n: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
+            .map(|i| [mesh.geom.nx[i], mesh.geom.ny[i], mesh.geom.nz[i]])
+            .collect();
+        mesh.geom.recompute_normals_full();
+        for (i, a) in sculpt_n.iter().enumerate() {
+            let b = [mesh.geom.nx[i], mesh.geom.ny[i], mesh.geom.nz[i]];
+            assert!(
+                dot3(*a, b) > 0.9999,
+                "post-beautify sculpt normal diverged at vertex {i}: sculpt={a:?} vs full={b:?}"
+            );
+        }
+    }
 }

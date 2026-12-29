@@ -11,6 +11,7 @@
 
 use crate::curves::MetaballField;
 use crate::geometry::GeometryStore;
+use crate::pool::parallel_for;
 use crate::scene::Mesh;
 
 // ============================================================================
@@ -103,18 +104,37 @@ impl SmokeGrid3D {
         temp_amt: f32,
         vel_add: [f32; 3],
     ) {
-        let r2 = radius_norm.max(1e-3).powi(2);
-        for z in 1..(self.nz - 1) {
-            let fz = (z as f32 + 0.5) / self.nz as f32;
-            for y in 1..(self.ny - 1) {
-                let fy = (y as f32 + 0.5) / self.ny as f32;
-                for x in 1..(self.nx - 1) {
-                    let fx = (x as f32 + 0.5) / self.nx as f32;
-                    let d2 = (fx - center_norm[0]).powi(2) + (fy - center_norm[1]).powi(2) + (fz - center_norm[2]).powi(2);
+        let r = radius_norm.max(1e-3);
+        let r2 = r * r;
+        let inv_r2 = 1.0 / r2;
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let inv_nx = 1.0 / nx as f32;
+        let inv_ny = 1.0 / ny as f32;
+        let inv_nz = 1.0 / nz as f32;
+        let x0 = (((center_norm[0] - r) * nx as f32).floor() as isize - 1).clamp(1, (nx - 2) as isize) as usize;
+        let x1 = (((center_norm[0] + r) * nx as f32).ceil() as isize + 1).clamp(1, (nx - 2) as isize) as usize;
+        let y0 = (((center_norm[1] - r) * ny as f32).floor() as isize - 1).clamp(1, (ny - 2) as isize) as usize;
+        let y1 = (((center_norm[1] + r) * ny as f32).ceil() as isize + 1).clamp(1, (ny - 2) as isize) as usize;
+        let z0 = (((center_norm[2] - r) * nz as f32).floor() as isize - 1).clamp(1, (nz - 2) as isize) as usize;
+        let z1 = (((center_norm[2] + r) * nz as f32).ceil() as isize + 1).clamp(1, (nz - 2) as isize) as usize;
+        let slice_len = nx * ny;
+        for z in z0..=z1 {
+            let dz = (z as f32 + 0.5) * inv_nz - center_norm[2];
+            let dz2 = dz * dz;
+            if dz2 > r2 { continue; }
+            let z_base = z * slice_len;
+            for y in y0..=y1 {
+                let dy = (y as f32 + 0.5) * inv_ny - center_norm[1];
+                let dyz2 = dy * dy + dz2;
+                if dyz2 > r2 { continue; }
+                let row = z_base + y * nx;
+                for x in x0..=x1 {
+                    let dx = (x as f32 + 0.5) * inv_nx - center_norm[0];
+                    let d2 = dx * dx + dyz2;
                     if d2 <= r2 {
-                        let i = self.idx(x, y, z);
+                        let i = row + x;
                         if self.solid[i] != 0 { continue; }
-                        let fall = 1.0 - (d2 / r2).sqrt();
+                        let fall = 1.0 - (d2 * inv_r2).sqrt();
                         self.density[i] = (self.density[i] + density_amt * fall).min(10.0);
                         self.temperature[i] = (self.temperature[i] + temp_amt * fall).min(10.0);
                         self.vx[i] += vel_add[0] * fall;
@@ -128,16 +148,33 @@ impl SmokeGrid3D {
 
     /// Marks an interior solid sphere obstacle in normalized `[0..1]^3` coordinates.
     pub fn add_solid_sphere(&mut self, center_norm: [f32; 3], radius_norm: f32) {
-        let r2 = radius_norm.max(1e-3).powi(2);
-        for z in 1..(self.nz - 1) {
-            let fz = (z as f32 + 0.5) / self.nz as f32;
-            for y in 1..(self.ny - 1) {
-                let fy = (y as f32 + 0.5) / self.ny as f32;
-                for x in 1..(self.nx - 1) {
-                    let fx = (x as f32 + 0.5) / self.nx as f32;
-                    let d2 = (fx - center_norm[0]).powi(2) + (fy - center_norm[1]).powi(2) + (fz - center_norm[2]).powi(2);
-                    if d2 <= r2 {
-                        let i = self.idx(x, y, z);
+        let r = radius_norm.max(1e-3);
+        let r2 = r * r;
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let inv_nx = 1.0 / nx as f32;
+        let inv_ny = 1.0 / ny as f32;
+        let inv_nz = 1.0 / nz as f32;
+        let x0 = (((center_norm[0] - r) * nx as f32).floor() as isize - 1).clamp(1, (nx - 2) as isize) as usize;
+        let x1 = (((center_norm[0] + r) * nx as f32).ceil() as isize + 1).clamp(1, (nx - 2) as isize) as usize;
+        let y0 = (((center_norm[1] - r) * ny as f32).floor() as isize - 1).clamp(1, (ny - 2) as isize) as usize;
+        let y1 = (((center_norm[1] + r) * ny as f32).ceil() as isize + 1).clamp(1, (ny - 2) as isize) as usize;
+        let z0 = (((center_norm[2] - r) * nz as f32).floor() as isize - 1).clamp(1, (nz - 2) as isize) as usize;
+        let z1 = (((center_norm[2] + r) * nz as f32).ceil() as isize + 1).clamp(1, (nz - 2) as isize) as usize;
+        let slice_len = nx * ny;
+        for z in z0..=z1 {
+            let dz = (z as f32 + 0.5) * inv_nz - center_norm[2];
+            let dz2 = dz * dz;
+            if dz2 > r2 { continue; }
+            let z_base = z * slice_len;
+            for y in y0..=y1 {
+                let dy = (y as f32 + 0.5) * inv_ny - center_norm[1];
+                let dyz2 = dy * dy + dz2;
+                if dyz2 > r2 { continue; }
+                let row = z_base + y * nx;
+                for x in x0..=x1 {
+                    let dx = (x as f32 + 0.5) * inv_nx - center_norm[0];
+                    if dx * dx + dyz2 <= r2 {
+                        let i = row + x;
                         self.solid[i] = 1;
                         self.vx[i] = 0.0;
                         self.vy[i] = 0.0;
@@ -155,18 +192,36 @@ impl SmokeGrid3D {
             return;
         }
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let n = nx * ny * nz;
+        let slice_len = nx * ny;
 
-        // 1. Thermal buoyancy force (+Y for hot smoke, -Y for heavy soot).
-        for i in 0..n {
-            if self.solid[i] != 0 {
-                self.vx[i] = 0.0;
-                self.vy[i] = 0.0;
-                self.vz[i] = 0.0;
-                continue;
-            }
-            let f_buoy = -self.buoyancy_alpha * self.density[i] + self.buoyancy_beta * self.temperature[i];
-            self.vy[i] += f_buoy * dt;
+        // 1. Thermal buoyancy force (+Y for hot smoke, -Y for heavy soot), parallel over Z slabs.
+        {
+            let alpha = self.buoyancy_alpha;
+            let beta = self.buoyancy_beta;
+            let solid = &self.solid;
+            let density = &self.density;
+            let temperature = &self.temperature;
+            let vx_addr = self.vx.as_mut_ptr() as usize;
+            let vy_addr = self.vy.as_mut_ptr() as usize;
+            let vz_addr = self.vz.as_mut_ptr() as usize;
+            parallel_for(nz, 2, |zs, ze| {
+                let start = zs * slice_len;
+                let len = (ze - zs) * slice_len;
+                let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(start), len) };
+                let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(start), len) };
+                let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(start), len) };
+                for local in 0..len {
+                    let i = start + local;
+                    if solid[i] != 0 {
+                        vx[local] = 0.0;
+                        vy[local] = 0.0;
+                        vz[local] = 0.0;
+                    } else {
+                        let f_buoy = -alpha * density[i] + beta * temperature[i];
+                        vy[local] += f_buoy * dt;
+                    }
+                }
+            });
         }
 
         // 2. Vorticity Confinement for sharp swirling turbulence (zero per-frame heap allocations!)
@@ -175,70 +230,132 @@ impl SmokeGrid3D {
             self.wy.fill(0.0);
             self.wz.fill(0.0);
             self.wmag.fill(0.0);
-            for z in 1..(nz - 1) {
-                for y in 1..(ny - 1) {
-                    for x in 1..(nx - 1) {
-                        let i = self.idx(x, y, z);
-                        if self.solid[i] != 0 { continue; }
-                        let dw_x = 0.5 * ((self.vz[self.idx(x, y + 1, z)] - self.vz[self.idx(x, y - 1, z)])
-                            - (self.vy[self.idx(x, y, z + 1)] - self.vy[self.idx(x, y, z - 1)]));
-                        let dw_y = 0.5 * ((self.vx[self.idx(x, y, z + 1)] - self.vx[self.idx(x, y, z - 1)])
-                            - (self.vz[self.idx(x + 1, y, z)] - self.vz[self.idx(x - 1, y, z)]));
-                        let dw_z = 0.5 * ((self.vy[self.idx(x + 1, y, z)] - self.vy[self.idx(x - 1, y, z)])
-                            - (self.vx[self.idx(x, y + 1, z)] - self.vx[self.idx(x, y - 1, z)]));
-                        self.wx[i] = dw_x;
-                        self.wy[i] = dw_y;
-                        self.wz[i] = dw_z;
-                        self.wmag[i] = (dw_x * dw_x + dw_y * dw_y + dw_z * dw_z).sqrt();
-                    }
-                }
-            }
-            let eps = self.vorticity;
-            for z in 1..(nz - 1) {
-                for y in 1..(ny - 1) {
-                    for x in 1..(nx - 1) {
-                        let i = self.idx(x, y, z);
-                        if self.solid[i] != 0 { continue; }
-                        let gx = 0.5 * (self.wmag[self.idx(x + 1, y, z)] - self.wmag[self.idx(x - 1, y, z)]);
-                        let gy = 0.5 * (self.wmag[self.idx(x, y + 1, z)] - self.wmag[self.idx(x, y - 1, z)]);
-                        let gz = 0.5 * (self.wmag[self.idx(x, y, z + 1)] - self.wmag[self.idx(x, y, z - 1)]);
-                        let gl = (gx * gx + gy * gy + gz * gz).sqrt();
-                        if gl > 1e-5 {
-                            let (nx_v, ny_v, nz_v) = (gx / gl, gy / gl, gz / gl);
-                            self.vx[i] += eps * (ny_v * self.wz[i] - nz_v * self.wy[i]) * dt;
-                            self.vy[i] += eps * (nz_v * self.wx[i] - nx_v * self.wz[i]) * dt;
-                            self.vz[i] += eps * (nx_v * self.wy[i] - ny_v * self.wx[i]) * dt;
+            let inner_z = nz - 2;
+            {
+                let solid = &self.solid;
+                let vx = &self.vx;
+                let vy = &self.vy;
+                let vz = &self.vz;
+                let wx_addr = self.wx.as_mut_ptr() as usize;
+                let wy_addr = self.wy.as_mut_ptr() as usize;
+                let wz_addr = self.wz.as_mut_ptr() as usize;
+                let wmag_addr = self.wmag.as_mut_ptr() as usize;
+                parallel_for(inner_z, 2, |zs, ze| {
+                    for z in (zs + 1)..(ze + 1) {
+                        let base = z * slice_len;
+                        let wx = unsafe { std::slice::from_raw_parts_mut((wx_addr as *mut f32).add(base), slice_len) };
+                        let wy = unsafe { std::slice::from_raw_parts_mut((wy_addr as *mut f32).add(base), slice_len) };
+                        let wz = unsafe { std::slice::from_raw_parts_mut((wz_addr as *mut f32).add(base), slice_len) };
+                        let wmag = unsafe { std::slice::from_raw_parts_mut((wmag_addr as *mut f32).add(base), slice_len) };
+                        for y in 1..(ny - 1) {
+                            let row = y * nx;
+                            for x in 1..(nx - 1) {
+                                let i = base + row + x;
+                                if solid[i] != 0 { continue; }
+                                let dw_x = 0.5 * ((vz[i + nx] - vz[i - nx])
+                                    - (vy[i + slice_len] - vy[i - slice_len]));
+                                let dw_y = 0.5 * ((vx[i + slice_len] - vx[i - slice_len])
+                                    - (vz[i + 1] - vz[i - 1]));
+                                let dw_z = 0.5 * ((vy[i + 1] - vy[i - 1])
+                                    - (vx[i + nx] - vx[i - nx]));
+                                let local = row + x;
+                                wx[local] = dw_x;
+                                wy[local] = dw_y;
+                                wz[local] = dw_z;
+                                wmag[local] = (dw_x * dw_x + dw_y * dw_y + dw_z * dw_z).sqrt();
+                            }
                         }
                     }
-                }
+                });
+            }
+            let eps = self.vorticity;
+            {
+                let solid = &self.solid;
+                let wx = &self.wx;
+                let wy = &self.wy;
+                let wz = &self.wz;
+                let wmag = &self.wmag;
+                let vx_addr = self.vx.as_mut_ptr() as usize;
+                let vy_addr = self.vy.as_mut_ptr() as usize;
+                let vz_addr = self.vz.as_mut_ptr() as usize;
+                let eps_dt = eps * dt;
+                parallel_for(inner_z, 2, |zs, ze| {
+                    for z in (zs + 1)..(ze + 1) {
+                        let base = z * slice_len;
+                        let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(base), slice_len) };
+                        let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(base), slice_len) };
+                        let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(base), slice_len) };
+                        for y in 1..(ny - 1) {
+                            let row = y * nx;
+                            for x in 1..(nx - 1) {
+                                let i = base + row + x;
+                                if solid[i] != 0 { continue; }
+                                let gx = 0.5 * (wmag[i + 1] - wmag[i - 1]);
+                                let gy = 0.5 * (wmag[i + nx] - wmag[i - nx]);
+                                let gz = 0.5 * (wmag[i + slice_len] - wmag[i - slice_len]);
+                                let gl = (gx * gx + gy * gy + gz * gz).sqrt();
+                                if gl > 1e-5 {
+                                    let inv_gl = 1.0 / gl;
+                                    let (nx_v, ny_v, nz_v) = (gx * inv_gl, gy * inv_gl, gz * inv_gl);
+                                    let local = row + x;
+                                    vx[local] += eps_dt * (ny_v * wz[i] - nz_v * wy[i]);
+                                    vy[local] += eps_dt * (nz_v * wx[i] - nx_v * wz[i]);
+                                    vz[local] += eps_dt * (nx_v * wy[i] - ny_v * wx[i]);
+                                }
+                            }
+                        }
+                    }
+                });
             }
         }
 
         // 3. First incompressible projection.
         self.project(pressure_iters);
 
-        // 4. Semi-Lagrangian velocity self-advection.
-        let scale_x = nx as f32;
-        let scale_y = ny as f32;
-        let scale_z = nz as f32;
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.solid[i] != 0 {
-                        self.tmp_vx[i] = 0.0;
-                        self.tmp_vy[i] = 0.0;
-                        self.tmp_vz[i] = 0.0;
-                        continue;
+        // 4. Semi-Lagrangian velocity self-advection (parallel over Z slabs).
+        let dt_sx = dt * nx as f32;
+        let dt_sy = dt * ny as f32;
+        let dt_sz = dt * nz as f32;
+        let max_bx = (nx - 2) as f32 + 0.5;
+        let max_by = (ny - 2) as f32 + 0.5;
+        let max_bz = (nz - 2) as f32 + 0.5;
+        let inner_z = nz - 2;
+        {
+            let solid = &self.solid;
+            let vx = &self.vx;
+            let vy = &self.vy;
+            let vz = &self.vz;
+            let tmp_vx_addr = self.tmp_vx.as_mut_ptr() as usize;
+            let tmp_vy_addr = self.tmp_vy.as_mut_ptr() as usize;
+            let tmp_vz_addr = self.tmp_vz.as_mut_ptr() as usize;
+            parallel_for(inner_z, 2, |zs, ze| {
+                for z in (zs + 1)..(ze + 1) {
+                    let base = z * slice_len;
+                    let tvx = unsafe { std::slice::from_raw_parts_mut((tmp_vx_addr as *mut f32).add(base), slice_len) };
+                    let tvy = unsafe { std::slice::from_raw_parts_mut((tmp_vy_addr as *mut f32).add(base), slice_len) };
+                    let tvz = unsafe { std::slice::from_raw_parts_mut((tmp_vz_addr as *mut f32).add(base), slice_len) };
+                    for y in 1..(ny - 1) {
+                        let row = y * nx;
+                        for x in 1..(nx - 1) {
+                            let local = row + x;
+                            let i = base + local;
+                            if solid[i] != 0 {
+                                tvx[local] = 0.0;
+                                tvy[local] = 0.0;
+                                tvz[local] = 0.0;
+                                continue;
+                            }
+                            let bx = (x as f32 - vx[i] * dt_sx).clamp(0.5, max_bx);
+                            let by = (y as f32 - vy[i] * dt_sy).clamp(0.5, max_by);
+                            let bz = (z as f32 - vz[i] * dt_sz).clamp(0.5, max_bz);
+                            let smp = TrilinearSample::new(nx, ny, nz, slice_len, bx, by, bz);
+                            tvx[local] = smp.sample(vx);
+                            tvy[local] = smp.sample(vy);
+                            tvz[local] = smp.sample(vz);
+                        }
                     }
-                    let bx = (x as f32 - self.vx[i] * dt * scale_x).clamp(0.5, (nx - 2) as f32 + 0.5);
-                    let by = (y as f32 - self.vy[i] * dt * scale_y).clamp(0.5, (ny - 2) as f32 + 0.5);
-                    let bz = (z as f32 - self.vz[i] * dt * scale_z).clamp(0.5, (nz - 2) as f32 + 0.5);
-                    self.tmp_vx[i] = sample_trilinear(&self.vx, nx, ny, nz, bx, by, bz);
-                    self.tmp_vy[i] = sample_trilinear(&self.vy, nx, ny, nz, bx, by, bz);
-                    self.tmp_vz[i] = sample_trilinear(&self.vz, nx, ny, nz, bx, by, bz);
                 }
-            }
+            });
         }
         std::mem::swap(&mut self.vx, &mut self.tmp_vx);
         std::mem::swap(&mut self.vy, &mut self.tmp_vy);
@@ -247,123 +364,177 @@ impl SmokeGrid3D {
         // 5. Second incompressible projection so final velocity is divergence-free!
         self.project(pressure_iters);
 
-        // 6. Semi-Lagrangian scalar advection (density & temperature) + dissipation.
+        // 6. Fused Semi-Lagrangian scalar advection (density & temperature) + dissipation (1 pass, shared trilinear).
         let decay = (1.0 - self.dissipation.clamp(0.0, 0.99) * dt).max(0.0);
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.solid[i] != 0 {
-                        self.tmp_scalar[i] = 0.0;
-                        continue;
+        let temp_decay = (1.0 - (self.dissipation * 2.0 + 0.1).clamp(0.0, 0.99) * dt).max(0.0);
+        {
+            let solid = &self.solid;
+            let vx = &self.vx;
+            let vy = &self.vy;
+            let vz = &self.vz;
+            let density = &self.density;
+            let temperature = &self.temperature;
+            let dst_d_addr = self.tmp_scalar.as_mut_ptr() as usize;
+            let dst_t_addr = self.tmp_vx.as_mut_ptr() as usize;
+            parallel_for(inner_z, 2, |zs, ze| {
+                for z in (zs + 1)..(ze + 1) {
+                    let base = z * slice_len;
+                    let dst_d = unsafe { std::slice::from_raw_parts_mut((dst_d_addr as *mut f32).add(base), slice_len) };
+                    let dst_t = unsafe { std::slice::from_raw_parts_mut((dst_t_addr as *mut f32).add(base), slice_len) };
+                    for y in 1..(ny - 1) {
+                        let row = y * nx;
+                        for x in 1..(nx - 1) {
+                            let local = row + x;
+                            let i = base + local;
+                            if solid[i] != 0 {
+                                dst_d[local] = 0.0;
+                                dst_t[local] = 0.0;
+                                continue;
+                            }
+                            let bx = (x as f32 - vx[i] * dt_sx).clamp(0.5, max_bx);
+                            let by = (y as f32 - vy[i] * dt_sy).clamp(0.5, max_by);
+                            let bz = (z as f32 - vz[i] * dt_sz).clamp(0.5, max_bz);
+                            let smp = TrilinearSample::new(nx, ny, nz, slice_len, bx, by, bz);
+                            dst_d[local] = smp.sample(density) * decay;
+                            dst_t[local] = smp.sample(temperature) * temp_decay;
+                        }
                     }
-                    let bx = (x as f32 - self.vx[i] * dt * scale_x).clamp(0.5, (nx - 2) as f32 + 0.5);
-                    let by = (y as f32 - self.vy[i] * dt * scale_y).clamp(0.5, (ny - 2) as f32 + 0.5);
-                    let bz = (z as f32 - self.vz[i] * dt * scale_z).clamp(0.5, (nz - 2) as f32 + 0.5);
-                    self.tmp_scalar[i] = sample_trilinear(&self.density, nx, ny, nz, bx, by, bz) * decay;
                 }
-            }
+            });
         }
         std::mem::swap(&mut self.density, &mut self.tmp_scalar);
-
-        let temp_decay = (1.0 - (self.dissipation * 2.0 + 0.1).clamp(0.0, 0.99) * dt).max(0.0);
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.solid[i] != 0 {
-                        self.tmp_scalar[i] = 0.0;
-                        continue;
-                    }
-                    let bx = (x as f32 - self.vx[i] * dt * scale_x).clamp(0.5, (nx - 2) as f32 + 0.5);
-                    let by = (y as f32 - self.vy[i] * dt * scale_y).clamp(0.5, (ny - 2) as f32 + 0.5);
-                    let bz = (z as f32 - self.vz[i] * dt * scale_z).clamp(0.5, (nz - 2) as f32 + 0.5);
-                    self.tmp_scalar[i] = sample_trilinear(&self.temperature, nx, ny, nz, bx, by, bz) * temp_decay;
-                }
-            }
-        }
-        std::mem::swap(&mut self.temperature, &mut self.tmp_scalar);
+        std::mem::swap(&mut self.temperature, &mut self.tmp_vx);
     }
 
     fn project(&mut self, iters: u32) {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        for i in 0..(nx * ny * nz) {
-            self.div[i] = 0.0;
-            self.pressure[i] = 0.0;
-        }
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.solid[i] != 0 { continue; }
-                    let dx = self.vx[self.idx(x + 1, y, z)] - self.vx[self.idx(x - 1, y, z)];
-                    let dy = self.vy[self.idx(x, y + 1, z)] - self.vy[self.idx(x, y - 1, z)];
-                    let dz = self.vz[self.idx(x, y, z + 1)] - self.vz[self.idx(x, y, z - 1)];
-                    self.div[i] = -0.5 * (dx + dy + dz);
-                }
-            }
-        }
-        let n_it = iters.clamp(4, 128);
-        for _ in 0..n_it {
-            for z in 1..(nz - 1) {
-                for y in 1..(ny - 1) {
-                    for x in 1..(nx - 1) {
-                        let i = self.idx(x, y, z);
-                        if self.solid[i] != 0 { continue; }
-                        let mut sum = self.div[i];
-                        let mut cnt = 0.0f32;
-                        for (ox, oy, oz) in [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)] {
-                            let ni = self.idx(ox, oy, oz);
-                            if self.solid[ni] == 0 {
-                                sum += self.pressure[ni];
-                                cnt += 1.0;
-                            }
-                        }
-                        if cnt > 0.0 {
-                            self.pressure[i] = sum / cnt;
+        let slice_len = nx * ny;
+        let inner_z = nz - 2;
+        self.div.fill(0.0);
+        self.pressure.fill(0.0);
+        {
+            let solid = &self.solid;
+            let vx = &self.vx;
+            let vy = &self.vy;
+            let vz = &self.vz;
+            let div_addr = self.div.as_mut_ptr() as usize;
+            parallel_for(inner_z, 2, |zs, ze| {
+                for z in (zs + 1)..(ze + 1) {
+                    let base = z * slice_len;
+                    let div_slab = unsafe { std::slice::from_raw_parts_mut((div_addr as *mut f32).add(base), slice_len) };
+                    for y in 1..(ny - 1) {
+                        let row = y * nx;
+                        for x in 1..(nx - 1) {
+                            let i = base + row + x;
+                            if solid[i] != 0 { continue; }
+                            let dx = vx[i + 1] - vx[i - 1];
+                            let dy = vy[i + nx] - vy[i - nx];
+                            let dz = vz[i + slice_len] - vz[i - slice_len];
+                            div_slab[row + x] = -0.5 * (dx + dy + dz);
                         }
                     }
                 }
+            });
+        }
+
+        // Parallel Red-Black Gauss-Seidel: cells of one parity depend strictly on opposite-parity neighbors.
+        let n_it = iters.clamp(4, 128);
+        let solid = &self.solid;
+        let div = &self.div;
+        let p_addr = self.pressure.as_mut_ptr() as usize;
+        for _ in 0..n_it {
+            for parity in 0..2usize {
+                parallel_for(inner_z, 2, |zs, ze| {
+                    let p_ptr = p_addr as *mut f32;
+                    for z in (zs + 1)..(ze + 1) {
+                        let base = z * slice_len;
+                        for y in 1..(ny - 1) {
+                            let row = base + y * nx;
+                            let mut x = 1 + (((1 + y + z) ^ parity) & 1);
+                            while x < nx - 1 {
+                                let i = row + x;
+                                if solid[i] == 0 {
+                                    let mut sum = div[i];
+                                    let mut cnt = 0.0f32;
+                                    let neighbors = [i + 1, i - 1, i + nx, i - nx, i + slice_len, i - slice_len];
+                                    for ni in neighbors {
+                                        if solid[ni] == 0 {
+                                            sum += unsafe { *p_ptr.add(ni) };
+                                            cnt += 1.0;
+                                        }
+                                    }
+                                    if cnt > 0.0 {
+                                        unsafe { *p_ptr.add(i) = sum / cnt; }
+                                    }
+                                }
+                                x += 2;
+                            }
+                        }
+                    }
+                });
             }
         }
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.solid[i] != 0 { continue; }
-                    let px_r = if self.solid[self.idx(x + 1, y, z)] == 0 { self.pressure[self.idx(x + 1, y, z)] } else { self.pressure[i] };
-                    let px_l = if self.solid[self.idx(x - 1, y, z)] == 0 { self.pressure[self.idx(x - 1, y, z)] } else { self.pressure[i] };
-                    let py_u = if self.solid[self.idx(x, y + 1, z)] == 0 { self.pressure[self.idx(x, y + 1, z)] } else { self.pressure[i] };
-                    let py_d = if self.solid[self.idx(x, y - 1, z)] == 0 { self.pressure[self.idx(x, y - 1, z)] } else { self.pressure[i] };
-                    let pz_f = if self.solid[self.idx(x, y, z + 1)] == 0 { self.pressure[self.idx(x, y, z + 1)] } else { self.pressure[i] };
-                    let pz_b = if self.solid[self.idx(x, y, z - 1)] == 0 { self.pressure[self.idx(x, y, z - 1)] } else { self.pressure[i] };
-                    self.vx[i] -= 0.5 * (px_r - px_l);
-                    self.vy[i] -= 0.5 * (py_u - py_d);
-                    self.vz[i] -= 0.5 * (pz_f - pz_b);
+
+        let pressure = &self.pressure;
+        let vx_addr = self.vx.as_mut_ptr() as usize;
+        let vy_addr = self.vy.as_mut_ptr() as usize;
+        let vz_addr = self.vz.as_mut_ptr() as usize;
+        parallel_for(inner_z, 2, |zs, ze| {
+            for z in (zs + 1)..(ze + 1) {
+                let base = z * slice_len;
+                let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(base), slice_len) };
+                let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(base), slice_len) };
+                let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(base), slice_len) };
+                for y in 1..(ny - 1) {
+                    let row = y * nx;
+                    for x in 1..(nx - 1) {
+                        let local = row + x;
+                        let i = base + local;
+                        if solid[i] != 0 { continue; }
+                        let pi = pressure[i];
+                        let px_r = if solid[i + 1] == 0 { pressure[i + 1] } else { pi };
+                        let px_l = if solid[i - 1] == 0 { pressure[i - 1] } else { pi };
+                        let py_u = if solid[i + nx] == 0 { pressure[i + nx] } else { pi };
+                        let py_d = if solid[i - nx] == 0 { pressure[i - nx] } else { pi };
+                        let pz_f = if solid[i + slice_len] == 0 { pressure[i + slice_len] } else { pi };
+                        let pz_b = if solid[i - slice_len] == 0 { pressure[i - slice_len] } else { pi };
+                        vx[local] -= 0.5 * (px_r - px_l);
+                        vy[local] -= 0.5 * (py_u - py_d);
+                        vz[local] -= 0.5 * (pz_f - pz_b);
+                    }
                 }
             }
-        }
+        });
     }
 
     /// Computes total smoke mass and density-weighted center of mass in normalized `[0..1]^3`.
     pub fn density_center_of_mass(&self) -> (f32, [f32; 3]) {
         let mut mass = 0.0f64;
         let mut c = [0.0f64; 3];
+        let inv_nx = 1.0 / self.nx as f64;
+        let inv_ny = 1.0 / self.ny as f64;
+        let inv_nz = 1.0 / self.nz as f64;
+        let slice_len = self.nx * self.ny;
         for z in 0..self.nz {
+            let z_base = z * slice_len;
+            let fz = (z as f64 + 0.5) * inv_nz;
             for y in 0..self.ny {
+                let row = z_base + y * self.nx;
+                let fy = (y as f64 + 0.5) * inv_ny;
                 for x in 0..self.nx {
-                    let d = self.density[self.idx(x, y, z)] as f64;
+                    let d = self.density[row + x] as f64;
                     if d > 1e-6 {
                         mass += d;
-                        c[0] += d * (x as f64 + 0.5) / self.nx as f64;
-                        c[1] += d * (y as f64 + 0.5) / self.ny as f64;
-                        c[2] += d * (z as f64 + 0.5) / self.nz as f64;
+                        c[0] += d * (x as f64 + 0.5) * inv_nx;
+                        c[1] += d * fy;
+                        c[2] += d * fz;
                     }
                 }
             }
         }
         if mass > 1e-9 {
-            (mass as f32, [(c[0] / mass) as f32, (c[1] / mass) as f32, (c[2] / mass) as f32])
+            let inv_m = 1.0 / mass;
+            (mass as f32, [(c[0] * inv_m) as f32, (c[1] * inv_m) as f32, (c[2] * inv_m) as f32])
         } else {
             (0.0, [0.5; 3])
         }
@@ -372,6 +543,7 @@ impl SmokeGrid3D {
     /// Extracts a watertight Surface Nets quad mesh at `density >= iso_threshold`!
     pub fn extract_isosurface_mesh(&self, iso_threshold: f32, bmin: [f32; 3], bmax: [f32; 3]) -> Mesh {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let slice_len = nx * ny;
         let dx = (bmax[0] - bmin[0]) / nx as f32;
         let dy = (bmax[1] - bmin[1]) / ny as f32;
         let dz = (bmax[2] - bmin[2]) / nz as f32;
@@ -387,13 +559,26 @@ impl SmokeGrid3D {
         let mut cell_v = vec![u32::MAX; nx * ny * nz];
         let mut verts = Vec::new();
         for z in 0..(nz - 1) {
+            let z_base = z * slice_len;
             for y in 0..(ny - 1) {
+                let row = z_base + y * nx;
                 for x in 0..(nx - 1) {
-                    let mut cv = [0.0f32; 8];
+                    let base = row + x;
+                    let base_y = base + nx;
+                    let base_z = base + slice_len;
+                    let base_yz = base_z + nx;
+                    let cv = [
+                        self.density[base] - iso_threshold,
+                        self.density[base + 1] - iso_threshold,
+                        self.density[base_y] - iso_threshold,
+                        self.density[base_y + 1] - iso_threshold,
+                        self.density[base_z] - iso_threshold,
+                        self.density[base_z + 1] - iso_threshold,
+                        self.density[base_yz] - iso_threshold,
+                        self.density[base_yz + 1] - iso_threshold,
+                    ];
                     let mut mask = 0u8;
-                    for c in 0..8 {
-                        let v = self.density[self.idx(x + CORNERS[c][0], y + CORNERS[c][1], z + CORNERS[c][2])] - iso_threshold;
-                        cv[c] = v;
+                    for (c, &v) in cv.iter().enumerate() {
                         if v > 0.0 { mask |= 1 << c; }
                     }
                     if mask == 0 || mask == 255 { continue; }
@@ -412,7 +597,7 @@ impl SmokeGrid3D {
                         }
                     }
                     let inv = 1.0 / cnt.max(1) as f32;
-                    cell_v[self.idx(x, y, z)] = verts.len() as u32;
+                    cell_v[base] = verts.len() as u32;
                     verts.push([
                         bmin[0] + (x as f32 + sum[0] * inv) * dx,
                         bmin[1] + (y as f32 + sum[1] * inv) * dy,
@@ -432,17 +617,20 @@ impl SmokeGrid3D {
             offsets.push(flat.len() as u32);
         };
         for z in 1..(nz - 1) {
+            let z_base = z * slice_len;
             for y in 1..(ny - 1) {
+                let row = z_base + y * nx;
                 for x in 1..(nx - 1) {
-                    let v0 = self.density[self.idx(x, y, z)] > iso_threshold;
-                    if x + 1 < nx && v0 != (self.density[self.idx(x + 1, y, z)] > iso_threshold) {
-                        push_q(cell_v[self.idx(x, y - 1, z - 1)], cell_v[self.idx(x, y, z - 1)], cell_v[self.idx(x, y, z)], cell_v[self.idx(x, y - 1, z)], !v0);
+                    let i = row + x;
+                    let v0 = self.density[i] > iso_threshold;
+                    if v0 != (self.density[i + 1] > iso_threshold) {
+                        push_q(cell_v[i - nx - slice_len], cell_v[i - slice_len], cell_v[i], cell_v[i - nx], !v0);
                     }
-                    if y + 1 < ny && v0 != (self.density[self.idx(x, y + 1, z)] > iso_threshold) {
-                        push_q(cell_v[self.idx(x - 1, y, z - 1)], cell_v[self.idx(x - 1, y, z)], cell_v[self.idx(x, y, z)], cell_v[self.idx(x, y, z - 1)], !v0);
+                    if v0 != (self.density[i + nx] > iso_threshold) {
+                        push_q(cell_v[i - 1 - slice_len], cell_v[i - 1], cell_v[i], cell_v[i - slice_len], !v0);
                     }
-                    if z + 1 < nz && v0 != (self.density[self.idx(x, y, z + 1)] > iso_threshold) {
-                        push_q(cell_v[self.idx(x - 1, y - 1, z)], cell_v[self.idx(x, y - 1, z)], cell_v[self.idx(x, y, z)], cell_v[self.idx(x - 1, y, z)], !v0);
+                    if v0 != (self.density[i + slice_len] > iso_threshold) {
+                        push_q(cell_v[i - 1 - nx], cell_v[i - nx], cell_v[i], cell_v[i - 1], !v0);
                     }
                 }
             }
@@ -453,21 +641,44 @@ impl SmokeGrid3D {
     }
 }
 
-fn sample_trilinear(grid: &[f32], nx: usize, ny: usize, nz: usize, x: f32, y: f32, z: f32) -> f32 {
-    let x0 = (x.floor() as usize).min(nx - 2);
-    let y0 = (y.floor() as usize).min(ny - 2);
-    let z0 = (z.floor() as usize).min(nz - 2);
-    let fx = (x - x0 as f32).clamp(0.0, 1.0);
-    let fy = (y - y0 as f32).clamp(0.0, 1.0);
-    let fz = (z - z0 as f32).clamp(0.0, 1.0);
-    let g = |ix: usize, iy: usize, iz: usize| grid[(iz * ny + iy) * nx + ix];
-    let c00 = g(x0, y0, z0) * (1.0 - fx) + g(x0 + 1, y0, z0) * fx;
-    let c10 = g(x0, y0 + 1, z0) * (1.0 - fx) + g(x0 + 1, y0 + 1, z0) * fx;
-    let c01 = g(x0, y0, z0 + 1) * (1.0 - fx) + g(x0 + 1, y0, z0 + 1) * fx;
-    let c11 = g(x0, y0 + 1, z0 + 1) * (1.0 - fx) + g(x0 + 1, y0 + 1, z0 + 1) * fx;
-    let c0 = c00 * (1.0 - fy) + c10 * fy;
-    let c1 = c01 * (1.0 - fy) + c11 * fy;
-    c0 * (1.0 - fz) + c1 * fz
+struct TrilinearSample {
+    base: usize,
+    base_y: usize,
+    base_z: usize,
+    base_yz: usize,
+    fx: f32,
+    fy: f32,
+    fz: f32,
+    omx: f32,
+    omy: f32,
+    omz: f32,
+}
+
+impl TrilinearSample {
+    #[inline]
+    fn new(nx: usize, ny: usize, nz: usize, slice_len: usize, x: f32, y: f32, z: f32) -> Self {
+        let x0 = (x.floor() as usize).min(nx - 2);
+        let y0 = (y.floor() as usize).min(ny - 2);
+        let z0 = (z.floor() as usize).min(nz - 2);
+        let fx = (x - x0 as f32).clamp(0.0, 1.0);
+        let fy = (y - y0 as f32).clamp(0.0, 1.0);
+        let fz = (z - z0 as f32).clamp(0.0, 1.0);
+        let base = z0 * slice_len + y0 * nx + x0;
+        let base_y = base + nx;
+        let base_z = base + slice_len;
+        Self { base, base_y, base_z, base_yz: base_z + nx, fx, fy, fz, omx: 1.0 - fx, omy: 1.0 - fy, omz: 1.0 - fz }
+    }
+
+    #[inline]
+    fn sample(&self, grid: &[f32]) -> f32 {
+        let c00 = grid[self.base] * self.omx + grid[self.base + 1] * self.fx;
+        let c10 = grid[self.base_y] * self.omx + grid[self.base_y + 1] * self.fx;
+        let c01 = grid[self.base_z] * self.omx + grid[self.base_z + 1] * self.fx;
+        let c11 = grid[self.base_yz] * self.omx + grid[self.base_yz + 1] * self.fx;
+        let c0 = c00 * self.omy + c10 * self.fy;
+        let c1 = c01 * self.omy + c11 * self.fy;
+        c0 * self.omz + c1 * self.fz
+    }
 }
 
 // ============================================================================
@@ -493,6 +704,7 @@ pub struct FlipLiquidSim {
     prev_vz: Vec<f32>,
     weight: Vec<f32>,
     cell_type: Vec<u8>, // 0=air, 1=fluid, 2=solid
+    div: Vec<f32>,
     pressure: Vec<f32>,
 }
 
@@ -519,13 +731,9 @@ impl FlipLiquidSim {
             prev_vz: vec![0.0; n],
             weight: vec![0.0; n],
             cell_type: vec![0; n],
+            div: vec![0.0; n],
             pressure: vec![0.0; n],
         }
-    }
-
-    #[inline]
-    fn idx(&self, x: usize, y: usize, z: usize) -> usize {
-        (z * self.ny + y) * self.nx + x
     }
 
     pub fn emit_block(&mut self, bmin: [f32; 3], bmax: [f32; 3], spacing: f32) {
@@ -560,43 +768,66 @@ impl FlipLiquidSim {
         ];
 
         // 1. Reset grid & mark outer walls SOLID.
+        let slice_len = nx * ny;
+        let inner_z = nz - 2;
         self.vx.fill(0.0);
         self.vy.fill(0.0);
         self.vz.fill(0.0);
         self.weight.fill(0.0);
-        for z in 0..nz {
-            for y in 0..ny {
-                for x in 0..nx {
-                    let i = self.idx(x, y, z);
-                    self.cell_type[i] = if x == 0 || x + 1 == nx || y == 0 || y + 1 == ny || z == 0 || z + 1 == nz { 2 } else { 0 };
-                }
+        self.cell_type.fill(0);
+        self.cell_type[..slice_len].fill(2);
+        self.cell_type[(nz - 1) * slice_len..].fill(2);
+        for z in 1..(nz - 1) {
+            let z_base = z * slice_len;
+            self.cell_type[z_base..z_base + nx].fill(2);
+            let top = z_base + (ny - 1) * nx;
+            self.cell_type[top..top + nx].fill(2);
+            for y in 1..(ny - 1) {
+                let row = z_base + y * nx;
+                self.cell_type[row] = 2;
+                self.cell_type[row + nx - 1] = 2;
             }
         }
 
         // 2. P2G: Trilinear splat particle velocities onto grid!
+        let dmin = self.domain_min;
+        let inv_ext = [
+            (nx - 1) as f32 / ext[0],
+            (ny - 1) as f32 / ext[1],
+            (nz - 1) as f32 / ext[2],
+        ];
+        let max_gx = (nx - 2) as f32;
+        let max_gy = (ny - 2) as f32;
+        let max_gz = (nz - 2) as f32;
         for pi in 0..self.positions.len() {
             let p = self.positions[pi];
             let v = self.velocities[pi];
-            let gx = ((p[0] - self.domain_min[0]) / ext[0] * (nx - 1) as f32).clamp(1.0, (nx - 2) as f32);
-            let gy = ((p[1] - self.domain_min[1]) / ext[1] * (ny - 1) as f32).clamp(1.0, (ny - 2) as f32);
-            let gz = ((p[2] - self.domain_min[2]) / ext[2] * (nz - 1) as f32).clamp(1.0, (nz - 2) as f32);
+            let gx = ((p[0] - dmin[0]) * inv_ext[0]).clamp(1.0, max_gx);
+            let gy = ((p[1] - dmin[1]) * inv_ext[1]).clamp(1.0, max_gy);
+            let gz = ((p[2] - dmin[2]) * inv_ext[2]).clamp(1.0, max_gz);
             let x0 = (gx.floor() as usize).min(nx - 2);
             let y0 = (gy.floor() as usize).min(ny - 2);
             let z0 = (gz.floor() as usize).min(nz - 2);
             let fx = gx - x0 as f32;
             let fy = gy - y0 as f32;
             let fz = gz - z0 as f32;
-            let ci = self.idx(x0, y0, z0);
+            let ci = z0 * slice_len + y0 * nx + x0;
             if self.cell_type[ci] == 0 { self.cell_type[ci] = 1; }
+            let wx = [1.0 - fx, fx];
+            let wy = [1.0 - fy, fy];
+            let wz = [1.0 - fz, fz];
+            let z_offs = [ci, ci + slice_len];
             for dz in 0..2 {
-                let wz = if dz == 0 { 1.0 - fz } else { fz };
+                let wz_v = wz[dz];
+                let zb = z_offs[dz];
+                let y_offs = [zb, zb + nx];
                 for dy in 0..2 {
-                    let wy = if dy == 0 { 1.0 - fy } else { fy };
+                    let wyz = wy[dy] * wz_v;
+                    let yb = y_offs[dy];
                     for dx in 0..2 {
-                        let wx = if dx == 0 { 1.0 - fx } else { fx };
-                        let w = wx * wy * wz;
-                        let ni = self.idx(x0 + dx, y0 + dy, z0 + dz);
+                        let ni = yb + dx;
                         if self.cell_type[ni] == 2 { continue; }
+                        let w = wx[dx] * wyz;
                         self.vx[ni] += v[0] * w;
                         self.vy[ni] += v[1] * w;
                         self.vz[ni] += v[2] * w;
@@ -605,118 +836,208 @@ impl FlipLiquidSim {
                 }
             }
         }
-        for i in 0..n {
-            if self.weight[i] > 1e-6 {
-                let inv = 1.0 / self.weight[i];
-                self.vx[i] *= inv;
-                self.vy[i] *= inv;
-                self.vz[i] *= inv;
-                if self.cell_type[i] == 0 { self.cell_type[i] = 1; }
-            }
+        {
+            let weight = &self.weight;
+            let vx_addr = self.vx.as_mut_ptr() as usize;
+            let vy_addr = self.vy.as_mut_ptr() as usize;
+            let vz_addr = self.vz.as_mut_ptr() as usize;
+            let ct_addr = self.cell_type.as_mut_ptr() as usize;
+            parallel_for(n, 1024, |s, e| {
+                let len = e - s;
+                let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(s), len) };
+                let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(s), len) };
+                let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(s), len) };
+                let ct = unsafe { std::slice::from_raw_parts_mut((ct_addr as *mut u8).add(s), len) };
+                for k in 0..len {
+                    let w = weight[s + k];
+                    if w > 1e-6 {
+                        let inv = 1.0 / w;
+                        vx[k] *= inv;
+                        vy[k] *= inv;
+                        vz[k] *= inv;
+                        if ct[k] == 0 { ct[k] = 1; }
+                    }
+                }
+            });
         }
         self.prev_vx.copy_from_slice(&self.vx);
         self.prev_vy.copy_from_slice(&self.vy);
         self.prev_vz.copy_from_slice(&self.vz);
 
-        // 3. Apply gravity to fluid cells.
-        for i in 0..n {
-            if self.cell_type[i] == 1 {
-                self.vx[i] += self.gravity[0] * dt;
-                self.vy[i] += self.gravity[1] * dt;
-                self.vz[i] += self.gravity[2] * dt;
-            }
+        // 3. Apply gravity to fluid cells (parallel).
+        {
+            let gx_dt = self.gravity[0] * dt;
+            let gy_dt = self.gravity[1] * dt;
+            let gz_dt = self.gravity[2] * dt;
+            let ct = &self.cell_type;
+            let vx_addr = self.vx.as_mut_ptr() as usize;
+            let vy_addr = self.vy.as_mut_ptr() as usize;
+            let vz_addr = self.vz.as_mut_ptr() as usize;
+            parallel_for(n, 1024, |s, e| {
+                let len = e - s;
+                let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(s), len) };
+                let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(s), len) };
+                let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(s), len) };
+                for k in 0..len {
+                    if ct[s + k] == 1 {
+                        vx[k] += gx_dt;
+                        vy[k] += gy_dt;
+                        vz[k] += gz_dt;
+                    }
+                }
+            });
         }
 
         // 4. Free-surface incompressible pressure projection (`p = 0` in AIR, zero normal vel on SOLID)!
+        // Precompute divergence once outside the pressure iteration loop and solve via parallel Red-Black GS.
+        self.div.fill(0.0);
         self.pressure.fill(0.0);
-        let n_it = pressure_iters.clamp(4, 64);
-        for _ in 0..n_it {
-            for z in 1..(nz - 1) {
-                for y in 1..(ny - 1) {
-                    for x in 1..(nx - 1) {
-                        let i = self.idx(x, y, z);
-                        if self.cell_type[i] != 1 { continue; }
-                        let div = -0.5 * (
-                            (self.vx[self.idx(x + 1, y, z)] - self.vx[self.idx(x - 1, y, z)])
-                                + (self.vy[self.idx(x, y + 1, z)] - self.vy[self.idx(x, y - 1, z)])
-                                + (self.vz[self.idx(x, y, z + 1)] - self.vz[self.idx(x, y, z - 1)])
-                        );
-                        let mut sum = div;
-                        let mut cnt = 0.0f32;
-                        for (ox, oy, oz) in [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)] {
-                            let ni = self.idx(ox, oy, oz);
-                            if self.cell_type[ni] != 2 {
-                                sum += self.pressure[ni]; // AIR has pressure 0
-                                cnt += 1.0;
-                            }
-                        }
-                        if cnt > 0.0 {
-                            self.pressure[i] = sum / cnt;
+        {
+            let ct = &self.cell_type;
+            let vx = &self.vx;
+            let vy = &self.vy;
+            let vz = &self.vz;
+            let div_addr = self.div.as_mut_ptr() as usize;
+            parallel_for(inner_z, 2, |zs, ze| {
+                for z in (zs + 1)..(ze + 1) {
+                    let base = z * slice_len;
+                    let div_slab = unsafe { std::slice::from_raw_parts_mut((div_addr as *mut f32).add(base), slice_len) };
+                    for y in 1..(ny - 1) {
+                        let row = y * nx;
+                        for x in 1..(nx - 1) {
+                            let local = row + x;
+                            let i = base + local;
+                            if ct[i] != 1 { continue; }
+                            div_slab[local] = -0.5 * (
+                                (vx[i + 1] - vx[i - 1])
+                                    + (vy[i + nx] - vy[i - nx])
+                                    + (vz[i + slice_len] - vz[i - slice_len])
+                            );
                         }
                     }
                 }
-            }
+            });
         }
-        for z in 1..(nz - 1) {
-            for y in 1..(ny - 1) {
-                for x in 1..(nx - 1) {
-                    let i = self.idx(x, y, z);
-                    if self.cell_type[i] != 1 { continue; }
-                    let p_or = |ox: usize, oy: usize, oz: usize| -> f32 {
-                        let ni = self.idx(ox, oy, oz);
-                        if self.cell_type[ni] == 2 { self.pressure[i] } else { self.pressure[ni] }
-                    };
-                    let gpx = 0.5 * (p_or(x + 1, y, z) - p_or(x - 1, y, z));
-                    let gpy = 0.5 * (p_or(x, y + 1, z) - p_or(x, y - 1, z));
-                    let gpz = 0.5 * (p_or(x, y, z + 1) - p_or(x, y, z - 1));
-                    self.vx[i] -= gpx;
-                    self.vy[i] -= gpy;
-                    self.vz[i] -= gpz;
+        let n_it = pressure_iters.clamp(4, 64);
+        {
+            let ct = &self.cell_type;
+            let div = &self.div;
+            let p_addr = self.pressure.as_mut_ptr() as usize;
+            for _ in 0..n_it {
+                for parity in 0..2usize {
+                    parallel_for(inner_z, 2, |zs, ze| {
+                        let p_ptr = p_addr as *mut f32;
+                        for z in (zs + 1)..(ze + 1) {
+                            let base = z * slice_len;
+                            for y in 1..(ny - 1) {
+                                let row = base + y * nx;
+                                let mut x = 1 + (((1 + y + z) ^ parity) & 1);
+                                while x < nx - 1 {
+                                    let i = row + x;
+                                    if ct[i] == 1 {
+                                        let mut sum = div[i];
+                                        let mut cnt = 0.0f32;
+                                        let neighbors = [i + 1, i - 1, i + nx, i - nx, i + slice_len, i - slice_len];
+                                        for ni in neighbors {
+                                            if ct[ni] != 2 {
+                                                sum += unsafe { *p_ptr.add(ni) }; // AIR has pressure 0
+                                                cnt += 1.0;
+                                            }
+                                        }
+                                        if cnt > 0.0 {
+                                            unsafe { *p_ptr.add(i) = sum / cnt; }
+                                        }
+                                    }
+                                    x += 2;
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
+        {
+            let ct = &self.cell_type;
+            let pressure = &self.pressure;
+            let vx_addr = self.vx.as_mut_ptr() as usize;
+            let vy_addr = self.vy.as_mut_ptr() as usize;
+            let vz_addr = self.vz.as_mut_ptr() as usize;
+            parallel_for(inner_z, 2, |zs, ze| {
+                for z in (zs + 1)..(ze + 1) {
+                    let base = z * slice_len;
+                    let vx = unsafe { std::slice::from_raw_parts_mut((vx_addr as *mut f32).add(base), slice_len) };
+                    let vy = unsafe { std::slice::from_raw_parts_mut((vy_addr as *mut f32).add(base), slice_len) };
+                    let vz = unsafe { std::slice::from_raw_parts_mut((vz_addr as *mut f32).add(base), slice_len) };
+                    for y in 1..(ny - 1) {
+                        let row = y * nx;
+                        for x in 1..(nx - 1) {
+                            let local = row + x;
+                            let i = base + local;
+                            if ct[i] != 1 { continue; }
+                            let pi = pressure[i];
+                            let p_r = if ct[i + 1] == 2 { pi } else { pressure[i + 1] };
+                            let p_l = if ct[i - 1] == 2 { pi } else { pressure[i - 1] };
+                            let p_u = if ct[i + nx] == 2 { pi } else { pressure[i + nx] };
+                            let p_d = if ct[i - nx] == 2 { pi } else { pressure[i - nx] };
+                            let p_f = if ct[i + slice_len] == 2 { pi } else { pressure[i + slice_len] };
+                            let p_b = if ct[i - slice_len] == 2 { pi } else { pressure[i - slice_len] };
+                            vx[local] -= 0.5 * (p_r - p_l);
+                            vy[local] -= 0.5 * (p_u - p_d);
+                            vz[local] -= 0.5 * (p_f - p_b);
+                        }
+                    }
+                }
+            });
+        }
 
-        // 5. G2P: Hybrid FLIP/PIC velocity transfer + particle advection + solid wall clamping!
+        // 5. G2P: Hybrid FLIP/PIC velocity transfer + particle advection + solid wall clamping (parallel).
         let fr = flip_ratio.clamp(0.0, 0.98);
         let margin_x = ext[0] / nx as f32;
         let margin_y = ext[1] / ny as f32;
         let margin_z = ext[2] / nz as f32;
         let lo = [self.domain_min[0] + margin_x, self.domain_min[1] + margin_y, self.domain_min[2] + margin_z];
         let hi = [self.domain_max[0] - margin_x, self.domain_max[1] - margin_y, self.domain_max[2] - margin_z];
+        let vx = &self.vx;
+        let vy = &self.vy;
+        let vz = &self.vz;
+        let prev_vx = &self.prev_vx;
+        let prev_vy = &self.prev_vy;
+        let prev_vz = &self.prev_vz;
+        let n_particles = self.positions.len();
+        let pos_addr = self.positions.as_mut_ptr() as usize;
+        let vel_addr = self.velocities.as_mut_ptr() as usize;
 
-        for pi in 0..self.positions.len() {
-            let p = self.positions[pi];
-            let gx = ((p[0] - self.domain_min[0]) / ext[0] * (nx - 1) as f32).clamp(1.0, (nx - 2) as f32);
-            let gy = ((p[1] - self.domain_min[1]) / ext[1] * (ny - 1) as f32).clamp(1.0, (ny - 2) as f32);
-            let gz = ((p[2] - self.domain_min[2]) / ext[2] * (nz - 1) as f32).clamp(1.0, (nz - 2) as f32);
-            let pic = [
-                sample_trilinear(&self.vx, nx, ny, nz, gx, gy, gz),
-                sample_trilinear(&self.vy, nx, ny, nz, gx, gy, gz),
-                sample_trilinear(&self.vz, nx, ny, nz, gx, gy, gz),
-            ];
-            let old_g = [
-                sample_trilinear(&self.prev_vx, nx, ny, nz, gx, gy, gz),
-                sample_trilinear(&self.prev_vy, nx, ny, nz, gx, gy, gz),
-                sample_trilinear(&self.prev_vz, nx, ny, nz, gx, gy, gz),
-            ];
-            let mut v = self.velocities[pi];
-            for k in 0..3 {
-                let flip = v[k] + (pic[k] - old_g[k]);
-                v[k] = pic[k] * (1.0 - fr) + flip * fr;
-            }
-            let mut np = [p[0] + v[0] * dt, p[1] + v[1] * dt, p[2] + v[2] * dt];
-            for k in 0..3 {
-                if np[k] < lo[k] {
-                    np[k] = lo[k];
-                    if v[k] < 0.0 { v[k] = 0.0; }
-                } else if np[k] > hi[k] {
-                    np[k] = hi[k];
-                    if v[k] > 0.0 { v[k] = 0.0; }
+        parallel_for(n_particles, 256, |s, e| {
+            let len = e - s;
+            let pos = unsafe { std::slice::from_raw_parts_mut((pos_addr as *mut [f32; 3]).add(s), len) };
+            let vel = unsafe { std::slice::from_raw_parts_mut((vel_addr as *mut [f32; 3]).add(s), len) };
+            for k in 0..len {
+                let p = pos[k];
+                let gx = ((p[0] - dmin[0]) * inv_ext[0]).clamp(1.0, max_gx);
+                let gy = ((p[1] - dmin[1]) * inv_ext[1]).clamp(1.0, max_gy);
+                let gz = ((p[2] - dmin[2]) * inv_ext[2]).clamp(1.0, max_gz);
+                let smp = TrilinearSample::new(nx, ny, nz, slice_len, gx, gy, gz);
+                let pic = [smp.sample(vx), smp.sample(vy), smp.sample(vz)];
+                let old_g = [smp.sample(prev_vx), smp.sample(prev_vy), smp.sample(prev_vz)];
+                let mut v = vel[k];
+                for c in 0..3 {
+                    let flip = v[c] + (pic[c] - old_g[c]);
+                    v[c] = pic[c] * (1.0 - fr) + flip * fr;
                 }
+                let mut np = [p[0] + v[0] * dt, p[1] + v[1] * dt, p[2] + v[2] * dt];
+                for c in 0..3 {
+                    if np[c] < lo[c] {
+                        np[c] = lo[c];
+                        if v[c] < 0.0 { v[c] = 0.0; }
+                    } else if np[c] > hi[c] {
+                        np[c] = hi[c];
+                        if v[c] > 0.0 { v[c] = 0.0; }
+                    }
+                }
+                pos[k] = np;
+                vel[k] = v;
             }
-            self.positions[pi] = np;
-            self.velocities[pi] = v;
-        }
+        });
     }
 
     /// Meshes the FLIP liquid particle cloud into a smooth watertight Surface Nets liquid `Mesh`!

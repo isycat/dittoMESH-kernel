@@ -100,14 +100,81 @@ fn eval_tri_hit(target: &GeometryStore, tri: usize, bary: [f32; 3], offset: f32)
     )
 }
 
+/// Single-point nearest triangle scan without allocating an index.
+fn nearest_tri_single_pass(geom: &GeometryStore, p: [f32; 3], max_d2: f32) -> Option<(usize, [f32; 3])> {
+    let tc = geom.tri_count();
+    let mut best_d2 = max_d2;
+    let mut best_tri = usize::MAX;
+    let mut best_bary = [1.0f32, 0.0, 0.0];
+    for t in 0..tc {
+        let a = geom.vertex_pos(geom.tri_indices[t * 3]);
+        let b = geom.vertex_pos(geom.tri_indices[t * 3 + 1]);
+        let c = geom.vertex_pos(geom.tri_indices[t * 3 + 2]);
+        let (d2, bary) = crate::data_transfer::closest_point_on_triangle(p, a, b, c);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_tri = t;
+            best_bary = bary;
+        }
+    }
+    (best_tri != usize::MAX).then_some((best_tri, best_bary))
+}
+
+/// Batch nearest-triangle scan for a small fixed set of points without allocating a spatial index.
+fn nearest_tris_batch<const N: usize>(geom: &GeometryStore, pts: &[[f32; 3]; N]) -> [Option<(usize, [f32; 3])>; N] {
+    let tc = geom.tri_count();
+    let mut best_d2 = [f32::INFINITY; N];
+    let mut best_tri = [usize::MAX; N];
+    let mut best_bary = [[1.0f32, 0.0, 0.0]; N];
+    for t in 0..tc {
+        let a = geom.vertex_pos(geom.tri_indices[t * 3]);
+        let b = geom.vertex_pos(geom.tri_indices[t * 3 + 1]);
+        let c = geom.vertex_pos(geom.tri_indices[t * 3 + 2]);
+        for i in 0..N {
+            let (d2, bary) = crate::data_transfer::closest_point_on_triangle(pts[i], a, b, c);
+            if d2 < best_d2[i] {
+                best_d2[i] = d2;
+                best_tri[i] = t;
+                best_bary[i] = bary;
+            }
+        }
+    }
+    std::array::from_fn(|i| (best_tri[i] != usize::MAX).then_some((best_tri[i], best_bary[i])))
+}
+
 /// Snaps a single 3D point onto the nearest point of `target` offset by `offset` along its surface normal.
 pub fn snap_point_to_surface(target: &GeometryStore, p: [f32; 3], offset: f32) -> Option<([f32; 3], [f32; 3])> {
     if target.tri_count() == 0 {
         return None;
     }
-    let idx = TriSpatialIndex::build(target);
-    let hit = idx.nearest(p, None)?;
-    Some(eval_tri_hit(target, hit.tri, hit.bary, offset))
+    let (tri, bary) = nearest_tri_single_pass(target, p, f32::INFINITY)?;
+    Some(eval_tri_hit(target, tri, bary, offset))
+}
+
+/// Snaps a single 3D point onto `target`, using its cached `ray_bvh` in O(log T) when up to date.
+pub fn snap_point_on_mesh(target: &Mesh, p: [f32; 3], offset: f32) -> Option<([f32; 3], [f32; 3])> {
+    if target.geom.tri_count() == 0 {
+        return None;
+    }
+    if target
+        .ray_bvh
+        .is_valid_for(target.dirty.geometry_generation, target.dirty.topology_generation)
+    {
+        let (tri, _, bary) = target.ray_bvh.nearest_triangle(p, None)?;
+        Some(eval_tri_hit(&target.geom, tri, bary, offset))
+    } else {
+        snap_point_to_surface(&target.geom, p, offset)
+    }
+}
+
+/// Snaps a single 3D point onto `target` in O(log T), building its cached `ray_bvh` once if needed.
+pub fn snap_point_to_mesh(target: &mut Mesh, p: [f32; 3], offset: f32) -> Option<([f32; 3], [f32; 3])> {
+    if target.geom.tri_count() == 0 {
+        return None;
+    }
+    target.ensure_ray_bvh();
+    let (tri, _, bary) = target.ray_bvh.nearest_triangle(p, None)?;
+    Some(eval_tri_hit(&target.geom, tri, bary, offset))
 }
 
 /// 16-core Shrinkwrap projection of all vertices in `mesh` onto `target`.
@@ -263,10 +330,10 @@ pub fn retopo_add_quad(
     if let Some(tg) = target
         && tg.tri_count() > 0
     {
-        let idx = TriSpatialIndex::build(tg);
+        let hits = nearest_tris_batch(tg, &corners);
         for i in 0..4 {
-            if let Some(hit) = idx.nearest(corners[i], None) {
-                let (sp, sn) = eval_tri_hit(tg, hit.tri, hit.bary, offset);
+            if let Some((tri, bary)) = hits[i] {
+                let (sp, sn) = eval_tri_hit(tg, tri, bary, offset);
                 snapped[i] = sp;
                 avg_n[0] += sn[0];
                 avg_n[1] += sn[1];
@@ -312,14 +379,10 @@ pub fn retopo_extrude_boundary_edge(
         return sync_retopo_mesh(mesh);
     };
 
-    let target_index = target.filter(|tg| tg.tri_count() > 0).map(TriSpatialIndex::build);
-    let (snapped_click, click_n) = match (target, target_index.as_ref()) {
-        (Some(tg), Some(idx)) => idx
-            .nearest(click_pos, None)
-            .map(|h| eval_tri_hit(tg, h.tri, h.bary, offset))
-            .unwrap_or((click_pos, [0.0, 1.0, 0.0])),
-        _ => (click_pos, [0.0, 1.0, 0.0]),
-    };
+    let active_target = target.filter(|tg| tg.tri_count() > 0);
+    let (snapped_click, click_n) = active_target
+        .and_then(|tg| nearest_tri_single_pass(tg, click_pos, f32::INFINITY).map(|(tri, bary)| eval_tri_hit(tg, tri, bary, offset)))
+        .unwrap_or((click_pos, [0.0, 1.0, 0.0]));
 
     // Find closest open boundary edge (radial_count == 1).
     let mut best_edge: Option<(u32, u32, f32)> = None;
@@ -348,13 +411,14 @@ pub fn retopo_extrude_boundary_edge(
         let delta = sub3(snapped_click, mid);
         let raw_p2 = [p1[0] + delta[0], p1[1] + delta[1], p1[2] + delta[2]];
         let raw_p3 = [p0[0] + delta[0], p0[1] + delta[1], p0[2] + delta[2]];
-        let p2 = match (target, target_index.as_ref()) {
-            (Some(tg), Some(idx)) => idx.nearest(raw_p2, None).map_or(raw_p2, |h| eval_tri_hit(tg, h.tri, h.bary, offset).0),
-            _ => raw_p2,
-        };
-        let p3 = match (target, target_index.as_ref()) {
-            (Some(tg), Some(idx)) => idx.nearest(raw_p3, None).map_or(raw_p3, |h| eval_tri_hit(tg, h.tri, h.bary, offset).0),
-            _ => raw_p3,
+        let (p2, p3) = if let Some(tg) = active_target {
+            let hits = nearest_tris_batch(tg, &[raw_p2, raw_p3]);
+            (
+                hits[0].map_or(raw_p2, |(tri, bary)| eval_tri_hit(tg, tri, bary, offset).0),
+                hits[1].map_or(raw_p3, |(tri, bary)| eval_tri_hit(tg, tri, bary, offset).0),
+            )
+        } else {
+            (raw_p2, raw_p3)
         };
 
         let weld_r2 = weld_radius.max(0.0) * weld_radius.max(0.0);
@@ -389,59 +453,89 @@ pub fn retopo_snap_and_relax(
     let vc = mesh.geom.vertex_count();
     let use_sel = selected_only && mesh.attrs.vert_select.count_ones() > 0;
     let index = TriSpatialIndex::build(target);
-    let mut touched = 0u32;
+    let mut next_pos = vec![[0.0f32; 3]; vc];
+    let touched = std::sync::atomic::AtomicU32::new(0);
 
-    // 1. Initial snap of target vertices onto the surface.
-    for v in 0..vc {
-        if use_sel && !mesh.attrs.vert_select.get(v) {
-            continue;
-        }
-        let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        if let Some(hit) = index.nearest(p, None) {
-            let (sp, _) = eval_tri_hit(target, hit.tri, hit.bary, offset);
-            mesh.geom.px[v] = sp[0];
-            mesh.geom.py[v] = sp[1];
-            mesh.geom.pz[v] = sp[2];
-            touched += 1;
-        }
+    // 1. Initial snap of target vertices onto the surface (parallelized across cores).
+    {
+        let px = &mesh.geom.px;
+        let py = &mesh.geom.py;
+        let pz = &mesh.geom.pz;
+        let sel = &mesh.attrs.vert_select;
+        let out_ptr = next_pos.as_mut_ptr() as usize;
+        parallel_for(vc, 64, |v0, v1| unsafe {
+            let dst = out_ptr as *mut [f32; 3];
+            let mut local_touched = 0u32;
+            for v in v0..v1 {
+                let p = [px[v], py[v], pz[v]];
+                if use_sel && !sel.get(v) {
+                    *dst.add(v) = p;
+                    continue;
+                }
+                if let Some(hit) = index.nearest(p, None) {
+                    *dst.add(v) = eval_tri_hit(target, hit.tri, hit.bary, offset).0;
+                    local_touched += 1;
+                } else {
+                    *dst.add(v) = p;
+                }
+            }
+            if local_touched > 0 {
+                touched.fetch_add(local_touched, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
     }
+    for (v, p) in next_pos.iter().enumerate() {
+        mesh.geom.px[v] = p[0];
+        mesh.geom.py[v] = p[1];
+        mesh.geom.pz[v] = p[2];
+    }
+    let touched = touched.into_inner();
 
-    // 2. Optional tangential Laplacian relaxation + per-pass surface re-snap.
+    // 2. Optional tangential Laplacian relaxation + per-pass surface re-snap (parallelized, zero adjacency clone).
     let strength = relax_strength.clamp(0.0, 1.0);
     if strength > 1e-4 && iterations > 0 {
         mesh.geom.ensure_adjacency();
-        let offsets = mesh.geom.adjacency.offsets.clone();
-        let neighbors = mesh.geom.adjacency.neighbors.clone();
-        let mut next_pos = vec![[0.0f32; 3]; vc];
         for _ in 0..iterations.min(20) {
-            for v in 0..vc {
-                let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-                if use_sel && !mesh.attrs.vert_select.get(v) {
-                    next_pos[v] = p;
-                    continue;
-                }
-                let s = offsets[v] as usize;
-                let e = offsets[v + 1] as usize;
-                if e <= s {
-                    next_pos[v] = p;
-                    continue;
-                }
-                let mut avg = [0.0f32; 3];
-                for &nb in &neighbors[s..e] {
-                    let nbu = nb as usize;
-                    avg[0] += mesh.geom.px[nbu];
-                    avg[1] += mesh.geom.py[nbu];
-                    avg[2] += mesh.geom.pz[nbu];
-                }
-                let inv = 1.0 / (e - s) as f32;
-                let cand = [
-                    p[0] + (avg[0] * inv - p[0]) * strength,
-                    p[1] + (avg[1] * inv - p[1]) * strength,
-                    p[2] + (avg[2] * inv - p[2]) * strength,
-                ];
-                next_pos[v] = index
-                    .nearest(cand, None)
-                    .map_or(cand, |h| eval_tri_hit(target, h.tri, h.bary, offset).0);
+            {
+                let px = &mesh.geom.px;
+                let py = &mesh.geom.py;
+                let pz = &mesh.geom.pz;
+                let offsets = &mesh.geom.adjacency.offsets;
+                let neighbors = &mesh.geom.adjacency.neighbors;
+                let sel = &mesh.attrs.vert_select;
+                let out_ptr = next_pos.as_mut_ptr() as usize;
+                parallel_for(vc, 64, |v0, v1| unsafe {
+                    let dst = out_ptr as *mut [f32; 3];
+                    for v in v0..v1 {
+                        let p = [px[v], py[v], pz[v]];
+                        if use_sel && !sel.get(v) {
+                            *dst.add(v) = p;
+                            continue;
+                        }
+                        let s = offsets[v] as usize;
+                        let e = offsets[v + 1] as usize;
+                        if e <= s {
+                            *dst.add(v) = p;
+                            continue;
+                        }
+                        let mut avg = [0.0f32; 3];
+                        for &nb in &neighbors[s..e] {
+                            let nbu = nb as usize;
+                            avg[0] += px[nbu];
+                            avg[1] += py[nbu];
+                            avg[2] += pz[nbu];
+                        }
+                        let inv = 1.0 / (e - s) as f32;
+                        let cand = [
+                            p[0] + (avg[0] * inv - p[0]) * strength,
+                            p[1] + (avg[1] * inv - p[1]) * strength,
+                            p[2] + (avg[2] * inv - p[2]) * strength,
+                        ];
+                        *dst.add(v) = index
+                            .nearest(cand, None)
+                            .map_or(cand, |h| eval_tri_hit(target, h.tri, h.bary, offset).0);
+                    }
+                });
             }
             for (v, p) in next_pos.iter().enumerate() {
                 mesh.geom.px[v] = p[0];
@@ -524,9 +618,18 @@ pub fn snap_query_scene(
         if aabb_dist_sq(geom.aabb.min, geom.aabb.max, point) > best_d2 {
             continue;
         }
-        let index = TriSpatialIndex::build(geom);
-        let Some(hit) = index.nearest(point, None) else { continue };
-        let t = hit.tri;
+        let Some((t, bary)) = (if mesh
+            .ray_bvh
+            .is_valid_for(mesh.dirty.geometry_generation, mesh.dirty.topology_generation)
+        {
+            mesh.ray_bvh
+                .nearest_triangle(point, Some(best_d2.sqrt()))
+                .map(|(tri, _, w)| (tri, w))
+        } else {
+            nearest_tri_single_pass(geom, point, best_d2)
+        }) else {
+            continue;
+        };
         let a = geom.tri_indices[t * 3] as usize;
         let b = geom.tri_indices[t * 3 + 1] as usize;
         let c = geom.tri_indices[t * 3 + 2] as usize;
@@ -561,7 +664,7 @@ pub fn snap_query_scene(
             }
         }
         if (snap_mask & SNAP_MASK_FACE) != 0 {
-            let (fp, _) = eval_tri_hit(geom, t, hit.bary, 0.0);
+            let (fp, _) = eval_tri_hit(geom, t, bary, 0.0);
             let d2 = dist_sq3(point, fp);
             if d2 < best_d2 {
                 best_d2 = d2;

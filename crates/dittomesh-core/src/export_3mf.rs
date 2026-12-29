@@ -13,12 +13,12 @@
 //! - Adaptive watertight red-green edge-midpoint subdivision along painted UV color boundaries so
 //!   hand-painted brush strokes stay razor-sharp even on low-poly meshes without T-junctions.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
-use crate::material_graph::{ColorSpace, linear_to_srgb};
+use crate::det_hash::DetHashMap;
+use crate::material_graph::{ColorSpace, SRGB_LUT_STEPS, linear_to_srgb_sqrt_lut, linear_to_srgb_with_lut};
 use crate::material_layers::MaterialLayerStack;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
@@ -92,18 +92,24 @@ pub struct ThreeMfExportResult {
     pub triangle_count: usize,
 }
 
-/// Encodes a 1-based Bambu Studio / PrusaSlicer `TriangleSelector` unsplit leaf `paint_color` hex code.
-/// Returns `None` when the triangle uses the object's default extruder (omitted in XML).
-pub fn encode_bambu_paint_color(extruder_1based: u32, default_extruder: u32) -> Option<String> {
+const BAMBU_PAINT_CODES: [&str; 18] = [
+    "4", "8", "0C", "1C", "2C", "3C", "4C", "5C", "6C", "7C", "8C", "9C", "AC", "BC", "CC", "DC",
+    "EC", "FC",
+];
+
+/// Zero-allocation static lookup for Bambu Studio / PrusaSlicer `paint_color` hex codes.
+#[inline]
+fn encode_bambu_paint_color_str(extruder_1based: u32, default_extruder: u32) -> Option<&'static str> {
     if extruder_1based == 0 || extruder_1based == default_extruder {
         return None;
     }
-    match extruder_1based {
-        1 => Some("4".to_string()),
-        2 => Some("8".to_string()),
-        3..=18 => Some(format!("{:X}C", extruder_1based - 3)),
-        _ => None,
-    }
+    BAMBU_PAINT_CODES.get((extruder_1based - 1) as usize).copied()
+}
+
+/// Encodes a 1-based Bambu Studio / PrusaSlicer `TriangleSelector` unsplit leaf `paint_color` hex code.
+/// Returns `None` when the triangle uses the object's default extruder (omitted in XML).
+pub fn encode_bambu_paint_color(extruder_1based: u32, default_extruder: u32) -> Option<String> {
+    encode_bambu_paint_color_str(extruder_1based, default_extruder).map(str::to_owned)
 }
 
 /// Exports `mesh` (with optional live `MaterialLayerStack`) as a Bambu Studio-compatible `.3mf` ZIP archive.
@@ -119,6 +125,16 @@ pub fn export_painted_3mf(
 pub fn export_painted_3mf_detailed(
     mesh: &Mesh,
     stack: Option<&MaterialLayerStack>,
+    options: &ThreeMfExportOptions,
+) -> ThreeMfExportResult {
+    let whole = stack.map(|stack| (None, stack));
+    export_3mf_with_stacks(mesh, whole.as_slice(), options)
+}
+
+/// [`export_painted_3mf_detailed`] for a mesh with several sets of layers, each with the material that it belongs to.
+pub fn export_3mf_with_stacks(
+    mesh: &Mesh,
+    stacks: &[(Option<u32>, &MaterialLayerStack)],
     options: &ThreeMfExportOptions,
 ) -> ThreeMfExportResult {
     let max_colors = options.max_colors.clamp(1, MAX_AMS_SLOTS) as usize;
@@ -163,11 +179,9 @@ pub fn export_painted_3mf_detailed(
         };
     }
 
-    let texture_sampler = stack.and_then(|st| TextureColorSampler::from_mesh_and_stack(mesh, st));
-    let mut tri_uvs: Vec<[[f32; 2]; 3]> = if let Some(ref ts) = texture_sampler {
-        ts.initial_tri_uvs.clone()
-    } else {
-        Vec::new()
+    let (texture_sampler, mut tri_uvs) = match PaintedColors::of(mesh, stacks) {
+        Some((ts, uvs)) => (Some(ts), uvs),
+        None => (None, Vec::new()),
     };
 
     let corner_colors = extract_corner_colors_srgb(mesh, tc);
@@ -281,14 +295,14 @@ pub fn export_painted_3mf_detailed(
 fn assign_triangle_slot(
     t: usize,
     tri: [u32; 3],
-    tri_uvs: &[[[f32; 2]; 3]],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
+    tri_uvs: &[TriTexture],
+    texture_sampler: Option<&PaintedColors<'_>>,
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
     palette: &[[u8; 3]],
 ) -> usize {
     if let Some(ts) = texture_sampler {
-        vote_triangle_texture_slot(tri_uvs[t], ts, palette)
+        vote_triangle_texture_slot(tri_uvs[t].uv, ts.set(tri_uvs[t]), palette)
     } else if let Some(cc) = corner_colors {
         let c = average_rgb(&[cc[t * 3], cc[t * 3 + 1], cc[t * 3 + 2]]);
         nearest_palette_slot(c, palette)
@@ -307,17 +321,17 @@ fn assign_triangle_slot(
 fn build_quantized_palette(
     positions: &[[f32; 3]],
     tris: &[[u32; 3]],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
-    tri_uvs: &[[[f32; 2]; 3]],
+    texture_sampler: Option<&PaintedColors<'_>>,
+    tri_uvs: &[TriTexture],
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
     max_colors: usize,
 ) -> Vec<[u8; 3]> {
     let tc = tris.len();
     let hist = if tc >= 8_192 {
-        let global_hist = std::sync::Mutex::new(HashMap::<[u8; 3], f64>::new());
+        let global_hist = std::sync::Mutex::new(DetHashMap::<[u8; 3], f64>::default());
         parallel_for(tc, 4096, |start, end| {
-            let mut local: HashMap<[u8; 3], f64> = HashMap::with_capacity(256);
+            let mut local: DetHashMap<[u8; 3], f64> = DetHashMap::with_capacity_and_hasher(256, Default::default());
             for t in start..end {
                 accumulate_tri_color_hist(
                     t,
@@ -337,7 +351,7 @@ fn build_quantized_palette(
         });
         global_hist.into_inner().unwrap()
     } else {
-        let mut local: HashMap<[u8; 3], f64> = HashMap::with_capacity(256);
+        let mut local: DetHashMap<[u8; 3], f64> = DetHashMap::with_capacity_and_hasher(256, Default::default());
         for t in 0..tc {
             accumulate_tri_color_hist(
                 t,
@@ -361,30 +375,48 @@ fn accumulate_tri_color_hist(
     t: usize,
     positions: &[[f32; 3]],
     tri: [u32; 3],
-    texture_sampler: Option<&TextureColorSampler<'_>>,
-    tri_uvs: &[[[f32; 2]; 3]],
+    texture_sampler: Option<&PaintedColors<'_>>,
+    tri_uvs: &[TriTexture],
     corner_colors: Option<&[[u8; 3]]>,
     vertex_colors: Option<&[[u8; 3]]>,
-    hist: &mut HashMap<[u8; 3], f64>,
+    hist: &mut DetHashMap<[u8; 3], f64>,
 ) {
     let area = triangle_area(positions, tri).max(1e-9);
     if let Some(ts) = texture_sampler {
-        let uvs = tri_uvs[t];
-        let w = area * 0.25;
-        *hist.entry(ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))).or_insert(0.0) += w;
-        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.7, 0.15, 0.15))).or_insert(0.0) += w;
-        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.15, 0.7, 0.15))).or_insert(0.0) += w;
-        *hist.entry(ts.sample_uv(bary_uv(uvs, 0.15, 0.15, 0.7))).or_insert(0.0) += w;
+        let (uvs, ts) = (tri_uvs[t].uv, ts.set(tri_uvs[t]));
+        let c0 = ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0));
+        let c1 = ts.sample_uv(bary_uv(uvs, 0.7, 0.15, 0.15));
+        let c2 = ts.sample_uv(bary_uv(uvs, 0.15, 0.7, 0.15));
+        let c3 = ts.sample_uv(bary_uv(uvs, 0.15, 0.15, 0.7));
+        if c0 == c1 && c0 == c2 && c0 == c3 {
+            *hist.entry(c0).or_insert(0.0) += area;
+        } else {
+            let w = area * 0.25;
+            *hist.entry(c0).or_insert(0.0) += w;
+            *hist.entry(c1).or_insert(0.0) += w;
+            *hist.entry(c2).or_insert(0.0) += w;
+            *hist.entry(c3).or_insert(0.0) += w;
+        }
     } else if let Some(cc) = corner_colors {
-        let w = area / 3.0;
-        *hist.entry(cc[t * 3]).or_insert(0.0) += w;
-        *hist.entry(cc[t * 3 + 1]).or_insert(0.0) += w;
-        *hist.entry(cc[t * 3 + 2]).or_insert(0.0) += w;
+        let (c0, c1, c2) = (cc[t * 3], cc[t * 3 + 1], cc[t * 3 + 2]);
+        if c0 == c1 && c0 == c2 {
+            *hist.entry(c0).or_insert(0.0) += area;
+        } else {
+            let w = area / 3.0;
+            *hist.entry(c0).or_insert(0.0) += w;
+            *hist.entry(c1).or_insert(0.0) += w;
+            *hist.entry(c2).or_insert(0.0) += w;
+        }
     } else if let Some(vc_col) = vertex_colors {
-        let w = area / 3.0;
-        *hist.entry(vc_col[tri[0] as usize]).or_insert(0.0) += w;
-        *hist.entry(vc_col[tri[1] as usize]).or_insert(0.0) += w;
-        *hist.entry(vc_col[tri[2] as usize]).or_insert(0.0) += w;
+        let (c0, c1, c2) = (vc_col[tri[0] as usize], vc_col[tri[1] as usize], vc_col[tri[2] as usize]);
+        if c0 == c1 && c0 == c2 {
+            *hist.entry(c0).or_insert(0.0) += area;
+        } else {
+            let w = area / 3.0;
+            *hist.entry(c0).or_insert(0.0) += w;
+            *hist.entry(c1).or_insert(0.0) += w;
+            *hist.entry(c2).or_insert(0.0) += w;
+        }
     } else {
         *hist.entry(DEFAULT_FILAMENT_RGB).or_insert(0.0) += area;
     }
@@ -394,44 +426,93 @@ struct TextureColorSampler<'a> {
     data: &'a [[f32; 4]],
     width: u32,
     height: u32,
+    width_f: f32,
+    height_f: f32,
     udim_cols: u32,
     udim_rows: u32,
-    is_linear: bool,
-    initial_tri_uvs: Vec<[[f32; 2]; 3]>,
+    tile_w: u32,
+    tile_h: u32,
+    tile_w_f: f32,
+    tile_h_f: f32,
+    srgb_lut: Option<&'static [f32; SRGB_LUT_STEPS + 1]>,
+}
+
+/// Where a triangle finds its colours.
+#[derive(Clone, Copy)]
+struct TriTexture {
+    /// Which of [`PaintedColors::sets`].
+    set: u32,
+    uv: [[f32; 2]; 3],
+}
+
+/// The painted colours of a mesh.
+struct PaintedColors<'a> {
+    sets: Vec<TextureColorSampler<'a>>,
+}
+
+impl<'a> PaintedColors<'a> {
+    fn of(mesh: &Mesh, stacks: &[(Option<u32>, &'a MaterialLayerStack)]) -> Option<(Self, Vec<TriTexture>)> {
+        let mut sets: Vec<_> = stacks.iter().map(|(_, stack)| TextureColorSampler::of_stack(stack)).collect::<Option<_>>()?;
+        let uvs = Some(mesh.extract_triangle_uvs()).filter(|_| !sets.is_empty() && mesh.has_uvs())?;
+        let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+        let plain = sets.len() as u32;
+        let set_of = |t: usize| {
+            let slot = mesh.geom.tri_to_face.get(t).and_then(|&f| of_face.get(f as usize)).copied().unwrap_or(0);
+            crate::slot_part::set_for(stacks, slot).map_or(plain, |set| set as u32)
+        };
+        let triangles = uvs.chunks_exact(3).enumerate().map(|(t, uv)| TriTexture { set: set_of(t), uv: [uv[0], uv[1], uv[2]] }).collect();
+        sets.push(TextureColorSampler::PLAIN);
+        Some((Self { sets }, triangles))
+    }
+
+    fn set(&self, triangle: TriTexture) -> &TextureColorSampler<'a> {
+        &self.sets[triangle.set as usize]
+    }
 }
 
 impl<'a> TextureColorSampler<'a> {
-    fn from_mesh_and_stack(mesh: &Mesh, stack: &'a MaterialLayerStack) -> Option<Self> {
+    /// For materials without layers.
+    const PLAIN: TextureColorSampler<'static> = TextureColorSampler {
+        data: &[[DEFAULT_FILAMENT_RGB[0] as f32 / 255.0, DEFAULT_FILAMENT_RGB[1] as f32 / 255.0, DEFAULT_FILAMENT_RGB[2] as f32 / 255.0, 1.0]],
+        width: 1,
+        height: 1,
+        width_f: 1.0,
+        height_f: 1.0,
+        udim_cols: 1,
+        udim_rows: 1,
+        tile_w: 1,
+        tile_h: 1,
+        tile_w_f: 1.0,
+        tile_h_f: 1.0,
+        srgb_lut: None,
+    };
+
+    fn of_stack(stack: &'a MaterialLayerStack) -> Option<Self> {
         if stack.width == 0 || stack.height == 0 || stack.composite.base_color.data.is_empty() {
             return None;
         }
-        let tc = mesh.geom.tri_count();
-        let flat_uvs = mesh.extract_triangle_uvs();
-        let initial_tri_uvs = if flat_uvs.len() == tc * 3 {
-            (0..tc).map(|t| [flat_uvs[t * 3], flat_uvs[t * 3 + 1], flat_uvs[t * 3 + 2]]).collect()
-        } else if let Some(v_uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-            if v_uvs.len() < mesh.geom.vertex_count() {
-                return None;
-            }
-            (0..tc)
-                .map(|t| {
-                    let i0 = mesh.geom.tri_indices[t * 3] as usize;
-                    let i1 = mesh.geom.tri_indices[t * 3 + 1] as usize;
-                    let i2 = mesh.geom.tri_indices[t * 3 + 2] as usize;
-                    [v_uvs[i0], v_uvs[i1], v_uvs[i2]]
-                })
-                .collect()
+        let udim_cols = stack.udim_cols.max(1);
+        let udim_rows = stack.udim_rows.max(1);
+        let tile_w = (stack.width / udim_cols).max(1);
+        let tile_h = (stack.height / udim_rows).max(1);
+        let srgb_lut = if matches!(stack.color_space, ColorSpace::Srgb) {
+            None
         } else {
-            return None;
+            Some(linear_to_srgb_sqrt_lut())
         };
         Some(Self {
             data: &stack.composite.base_color.data,
             width: stack.width,
             height: stack.height,
-            udim_cols: stack.udim_cols.max(1),
-            udim_rows: stack.udim_rows.max(1),
-            is_linear: !matches!(stack.color_space, ColorSpace::Srgb),
-            initial_tri_uvs,
+            width_f: stack.width as f32,
+            height_f: stack.height as f32,
+            udim_cols,
+            udim_rows,
+            tile_w,
+            tile_h,
+            tile_w_f: tile_w as f32,
+            tile_h_f: tile_h as f32,
+            srgb_lut,
         })
     }
 
@@ -442,31 +523,29 @@ impl<'a> TextureColorSampler<'a> {
         let cols = self.udim_cols;
         let rows = self.udim_rows;
         let (px, py) = if cols == 1 && rows == 1 {
-            let lu = if (0.0..=1.0).contains(&u_raw) { u_raw } else { u_raw.rem_euclid(1.0) };
-            let lv = if (0.0..=1.0).contains(&v_raw) { v_raw } else { v_raw.rem_euclid(1.0) };
-            let lx = ((lu * self.width as f32).floor() as u32).min(self.width - 1);
-            let ly = ((lv * self.height as f32).floor() as u32).min(self.height - 1);
+            let lu = if (0.0..=1.0).contains(&u_raw) { u_raw } else { u_raw - u_raw.floor() };
+            let lv = if (0.0..=1.0).contains(&v_raw) { v_raw } else { v_raw - v_raw.floor() };
+            let lx = ((lu * self.width_f) as u32).min(self.width - 1);
+            let ly = ((lv * self.height_f) as u32).min(self.height - 1);
             (lx as usize, ly as usize)
         } else {
             let tile_u = (u_raw.floor() as i32).clamp(0, (cols - 1) as i32) as u32;
             let tile_v = (v_raw.floor() as i32).clamp(0, (rows - 1) as i32) as u32;
             let local_u = (u_raw - tile_u as f32).clamp(0.0, 1.0);
             let local_v = (v_raw - tile_v as f32).clamp(0.0, 1.0);
-            let tile_w = (self.width / cols).max(1);
-            let tile_h = (self.height / rows).max(1);
-            let lx = ((local_u * tile_w as f32).floor() as u32).min(tile_w - 1);
-            let ly = ((local_v * tile_h as f32).floor() as u32).min(tile_h - 1);
+            let lx = ((local_u * self.tile_w_f) as u32).min(self.tile_w - 1);
+            let ly = ((local_v * self.tile_h_f) as u32).min(self.tile_h - 1);
             (
-                (tile_u * tile_w + lx).min(self.width - 1) as usize,
-                (tile_v * tile_h + ly).min(self.height - 1) as usize,
+                (tile_u * self.tile_w + lx).min(self.width - 1) as usize,
+                (tile_v * self.tile_h + ly).min(self.height - 1) as usize,
             )
         };
         let c = self.data[py * self.width as usize + px];
-        if self.is_linear {
+        if let Some(lut) = self.srgb_lut {
             [
-                f32_to_u8(linear_to_srgb(c[0].clamp(0.0, 1.0))),
-                f32_to_u8(linear_to_srgb(c[1].clamp(0.0, 1.0))),
-                f32_to_u8(linear_to_srgb(c[2].clamp(0.0, 1.0))),
+                f32_to_u8(linear_to_srgb_with_lut(c[0], lut)),
+                f32_to_u8(linear_to_srgb_with_lut(c[1], lut)),
+                f32_to_u8(linear_to_srgb_with_lut(c[2], lut)),
             ]
         } else {
             [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]
@@ -475,7 +554,7 @@ impl<'a> TextureColorSampler<'a> {
 }
 
 fn extract_corner_colors_srgb(mesh: &Mesh, tc: usize) -> Option<Vec<[u8; 3]>> {
-    if let Some(AttrColumn::Vec4(cols)) = mesh.attrs.get(AttrDomain::Corner, semantic::COLOR0) {
+    if let Some(cols) = mesh.corner_colors() {
         if cols.len() == tc * 3 {
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
         }
@@ -544,13 +623,22 @@ fn perceptual_dist_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
     (2.0 + rmean / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rmean) / 256.0) * db * db
 }
 
+/// Exact `512 * perceptual_dist_sq` for `u8` RGB triples (zero float casts or divisions).
+#[inline]
+fn perceptual_dist_sq_u8_x512(a: [u8; 3], b: [u8; 3]) -> u32 {
+    let rsum = a[0] as u32 + b[0] as u32;
+    let dr = a[0] as i32 - b[0] as i32;
+    let dg = a[1] as i32 - b[1] as i32;
+    let db = a[2] as i32 - b[2] as i32;
+    (1024 + rsum) * (dr * dr) as u32 + 2048 * (dg * dg) as u32 + (1534 - rsum) * (db * db) as u32
+}
+
 #[inline]
 fn nearest_palette_slot(rgb: [u8; 3], palette: &[[u8; 3]]) -> usize {
-    let p = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
     let mut best = 0usize;
-    let mut best_d = f64::INFINITY;
-    for (i, c) in palette.iter().enumerate() {
-        let d = perceptual_dist_sq(p, [c[0] as f64, c[1] as f64, c[2] as f64]);
+    let mut best_d = u32::MAX;
+    for (i, &c) in palette.iter().enumerate() {
+        let d = perceptual_dist_sq_u8_x512(rgb, c);
         if d < best_d {
             best_d = d;
             best = i;
@@ -559,7 +647,7 @@ fn nearest_palette_slot(rgb: [u8; 3], palette: &[[u8; 3]]) -> usize {
     best
 }
 
-fn quantize_filament_histogram(hist: HashMap<[u8; 3], f64>, max_colors: usize) -> Vec<[u8; 3]> {
+fn quantize_filament_histogram(hist: DetHashMap<[u8; 3], f64>, max_colors: usize) -> Vec<[u8; 3]> {
     let mut buckets: Vec<([u8; 3], f64)> = hist.into_iter().collect();
     buckets.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
@@ -587,7 +675,7 @@ fn quantize_filament_histogram(hist: HashMap<[u8; 3], f64>, max_colors: usize) -
     // Aggregate fine 24-bit gradient shades into 5-bit RGB cells (preserving exact area-weighted mean
     // per cell) so soft-falloff painted strokes accumulate their true combined area instead of being
     // fragmented below `min_significant`, while flat filament colors stay bit-exact.
-    let mut cells: HashMap<u16, ([f64; 3], f64)> = HashMap::with_capacity(buckets.len().min(2048));
+    let mut cells: DetHashMap<u16, ([f64; 3], f64)> = DetHashMap::with_capacity_and_hasher(buckets.len().min(2048), Default::default());
     for &(rgb, w) in &buckets {
         let key = (((rgb[0] as u16) >> 3) << 10) | (((rgb[1] as u16) >> 3) << 5) | ((rgb[2] as u16) >> 3);
         let entry = cells.entry(key).or_insert(([0.0; 3], 0.0));
@@ -691,9 +779,12 @@ fn max_tri_edge_len_sq(positions: &[[f32; 3]], tri: [u32; 3]) -> f32 {
     let a = positions[tri[0] as usize];
     let b = positions[tri[1] as usize];
     let c = positions[tri[2] as usize];
-    let d0 = (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2);
-    let d1 = (c[0] - b[0]).powi(2) + (c[1] - b[1]).powi(2) + (c[2] - b[2]).powi(2);
-    let d2 = (a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2) + (a[2] - c[2]).powi(2);
+    let (dx0, dy0, dz0) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    let (dx1, dy1, dz1) = (c[0] - b[0], c[1] - b[1], c[2] - b[2]);
+    let (dx2, dy2, dz2) = (a[0] - c[0], a[1] - c[1], a[2] - c[2]);
+    let d0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+    let d1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+    let d2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
     d0.max(d1).max(d2)
 }
 
@@ -704,34 +795,75 @@ fn max_tri_edge_len_sq(positions: &[[f32; 3]], tri: [u32; 3]) -> f32 {
 fn refine_boundary_triangles(
     positions: &mut Vec<[f32; 3]>,
     tris: &mut Vec<[u32; 3]>,
-    tri_uvs: &mut Vec<[[f32; 2]; 3]>,
-    ts: &TextureColorSampler<'_>,
+    tri_uvs: &mut Vec<TriTexture>,
+    painted: &PaintedColors<'_>,
     palette: &[[u8; 3]],
     min_edge_sq: f32,
 ) -> usize {
-    let mut edge_midpoints: HashMap<(u32, u32), u32> = HashMap::new();
-
-    // Mark edges that cross a quantized filament boundary (or belong to a multi-color triangle).
-    for (t, tri) in tris.iter().enumerate() {
-        if max_tri_edge_len_sq(positions, *tri) <= min_edge_sq {
-            continue;
+    let is_boundary_tri = |t: usize| -> bool {
+        let tri = tris[t];
+        if max_tri_edge_len_sq(positions, tri) <= min_edge_sq {
+            return false;
         }
-        let uvs = tri_uvs[t];
-        let s0 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.85, 0.075, 0.075)), palette);
-        let s1 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.075, 0.85, 0.075)), palette);
-        let s2 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.075, 0.075, 0.85)), palette);
-        let sm01 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.45, 0.45, 0.10)), palette);
-        let sm12 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.10, 0.45, 0.45)), palette);
-        let sm20 = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 0.45, 0.10, 0.45)), palette);
-        let sc = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)), palette);
+        let (uvs, ts) = (tri_uvs[t].uv, painted.set(tri_uvs[t]));
+        let rgb0 = ts.sample_uv(bary_uv(uvs, 0.85, 0.075, 0.075));
+        let s0 = nearest_palette_slot(rgb0, palette);
+        const REST_BARYS: [(f32, f32, f32); 6] = [
+            (0.075, 0.85, 0.075),
+            (0.075, 0.075, 0.85),
+            (0.45, 0.45, 0.10),
+            (0.10, 0.45, 0.45),
+            (0.45, 0.10, 0.45),
+            (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+        ];
+        for &(a, b, c) in &REST_BARYS {
+            let rgb = ts.sample_uv(bary_uv(uvs, a, b, c));
+            if rgb != rgb0 && nearest_palette_slot(rgb, palette) != s0 {
+                return true;
+            }
+        }
+        false
+    };
 
-        let all_same = s0 == s1 && s1 == s2 && s2 == sm01 && sm01 == sm12 && sm12 == sm20 && sm20 == sc;
-        if all_same {
+    // Mark edges that cross a quantized filament boundary (parallelized across cores on dense meshes).
+    let tc = tris.len();
+    let mut boundary_flags = vec![0u8; tc];
+    if tc >= 8_192 {
+        let flags_ptr = boundary_flags.as_mut_ptr() as usize;
+        parallel_for(tc, 2048, |t0, t1| unsafe {
+            let dst = flags_ptr as *mut u8;
+            for t in t0..t1 {
+                if is_boundary_tri(t) {
+                    *dst.add(t) = 1;
+                }
+            }
+        });
+    } else {
+        for t in 0..tc {
+            if is_boundary_tri(t) {
+                boundary_flags[t] = 1;
+            }
+        }
+    }
+
+    let boundary_count: usize = boundary_flags.iter().map(|&f| f as usize).sum();
+    if boundary_count == 0 {
+        return 0;
+    }
+    let mut edge_midpoints: DetHashMap<u64, u32> =
+        DetHashMap::with_capacity_and_hasher(boundary_count * 2, Default::default());
+    let orig_vc = positions.len();
+    let mut vert_has_split = vec![0u8; orig_vc];
+
+    for (t, tri) in tris.iter().enumerate() {
+        if boundary_flags[t] == 0 {
             continue;
         }
         let edges = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
         for (a, b) in edges {
-            let key = if a < b { (a, b) } else { (b, a) };
+            vert_has_split[a as usize] = 1;
+            vert_has_split[b as usize] = 1;
+            let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
             edge_midpoints.entry(key).or_insert_with(|| {
                 let pa = positions[a as usize];
                 let pb = positions[b as usize];
@@ -747,59 +879,71 @@ fn refine_boundary_triangles(
     }
 
     let orig_count = tris.len();
-    let mut new_tris = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
-    let mut new_uvs = Vec::with_capacity(orig_count + edge_midpoints.len() * 2);
+    let est = orig_count + edge_midpoints.len() * 2;
+    let mut new_tris = Vec::with_capacity(est);
+    let mut new_tri_uvs: Vec<TriTexture> = Vec::with_capacity(est);
 
     let lookup_mid = |a: u32, b: u32| -> Option<u32> {
-        let key = if a < b { (a, b) } else { (b, a) };
+        let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
         edge_midpoints.get(&key).copied()
     };
 
     for (t, &tri) in tris.iter().enumerate() {
-        let uv = tri_uvs[t];
-        let m01 = lookup_mid(tri[0], tri[1]);
-        let m12 = lookup_mid(tri[1], tri[2]);
-        let m20 = lookup_mid(tri[2], tri[0]);
+        let TriTexture { set, uv } = tri_uvs[t];
+        let v0s = vert_has_split[tri[0] as usize];
+        let v1s = vert_has_split[tri[1] as usize];
+        let v2s = vert_has_split[tri[2] as usize];
+        if (v0s | v1s | v2s) == 0 {
+            new_tris.push(tri);
+            new_tri_uvs.push(TriTexture { set, uv });
+            continue;
+        }
+        let m01 = if (v0s & v1s) != 0 { lookup_mid(tri[0], tri[1]) } else { None };
+        let m12 = if (v1s & v2s) != 0 { lookup_mid(tri[1], tri[2]) } else { None };
+        let m20 = if (v2s & v0s) != 0 { lookup_mid(tri[2], tri[0]) } else { None };
 
         match (m01, m12, m20) {
             (None, None, None) => {
                 new_tris.push(tri);
-                new_uvs.push(uv);
+                new_tri_uvs.push(TriTexture { set, uv });
             }
             (Some(a), Some(b), Some(c)) => {
                 let u01 = mid_uv(uv[0], uv[1]);
                 let u12 = mid_uv(uv[1], uv[2]);
                 let u20 = mid_uv(uv[2], uv[0]);
                 new_tris.push([tri[0], a, c]);
-                new_uvs.push([uv[0], u01, u20]);
+                new_tri_uvs.push(TriTexture { set, uv: [uv[0], u01, u20] });
                 new_tris.push([a, tri[1], b]);
-                new_uvs.push([u01, uv[1], u12]);
+                new_tri_uvs.push(TriTexture { set, uv: [u01, uv[1], u12] });
                 new_tris.push([c, b, tri[2]]);
-                new_uvs.push([u20, u12, uv[2]]);
+                new_tri_uvs.push(TriTexture { set, uv: [u20, u12, uv[2]] });
                 new_tris.push([a, b, c]);
-                new_uvs.push([u01, u12, u20]);
+                new_tri_uvs.push(TriTexture { set, uv: [u01, u12, u20] });
             }
             // Rotate triangle so single split edge is (v0, v1)
-            (Some(m), None, None) => push_split_1(&mut new_tris, &mut new_uvs, tri, uv, m),
+            (Some(m), None, None) => push_split_1(&mut new_tris, &mut new_tri_uvs, set, tri, uv, m),
             (None, Some(m), None) => push_split_1(
                 &mut new_tris,
-                &mut new_uvs,
+                &mut new_tri_uvs,
+                set,
                 [tri[1], tri[2], tri[0]],
                 [uv[1], uv[2], uv[0]],
                 m,
             ),
             (None, None, Some(m)) => push_split_1(
                 &mut new_tris,
-                &mut new_uvs,
+                &mut new_tri_uvs,
+                set,
                 [tri[2], tri[0], tri[1]],
                 [uv[2], uv[0], uv[1]],
                 m,
             ),
             // Rotate triangle so the two split edges are (v0, v1) and (v2, v0)
-            (Some(a), None, Some(c)) => push_split_2(&mut new_tris, &mut new_uvs, tri, uv, a, c),
+            (Some(a), None, Some(c)) => push_split_2(&mut new_tris, &mut new_tri_uvs, set, tri, uv, a, c),
             (Some(a), Some(b), None) => push_split_2(
                 &mut new_tris,
-                &mut new_uvs,
+                &mut new_tri_uvs,
+                set,
                 [tri[1], tri[2], tri[0]],
                 [uv[1], uv[2], uv[0]],
                 b,
@@ -807,7 +951,8 @@ fn refine_boundary_triangles(
             ),
             (None, Some(b), Some(c)) => push_split_2(
                 &mut new_tris,
-                &mut new_uvs,
+                &mut new_tri_uvs,
+                set,
                 [tri[2], tri[0], tri[1]],
                 [uv[2], uv[0], uv[1]],
                 c,
@@ -818,27 +963,29 @@ fn refine_boundary_triangles(
 
     let added = new_tris.len().saturating_sub(orig_count);
     *tris = new_tris;
-    *tri_uvs = new_uvs;
+    *tri_uvs = new_tri_uvs;
     added
 }
 
 fn push_split_1(
     out_tris: &mut Vec<[u32; 3]>,
-    out_uvs: &mut Vec<[[f32; 2]; 3]>,
+    out_uvs: &mut Vec<TriTexture>,
+    set: u32,
     tri: [u32; 3],
     uv: [[f32; 2]; 3],
     m01: u32,
 ) {
     let u01 = mid_uv(uv[0], uv[1]);
     out_tris.push([tri[0], m01, tri[2]]);
-    out_uvs.push([uv[0], u01, uv[2]]);
+    out_uvs.push(TriTexture { set, uv: [uv[0], u01, uv[2]] });
     out_tris.push([m01, tri[1], tri[2]]);
-    out_uvs.push([u01, uv[1], uv[2]]);
+    out_uvs.push(TriTexture { set, uv: [u01, uv[1], uv[2]] });
 }
 
 fn push_split_2(
     out_tris: &mut Vec<[u32; 3]>,
-    out_uvs: &mut Vec<[[f32; 2]; 3]>,
+    out_uvs: &mut Vec<TriTexture>,
+    set: u32,
     tri: [u32; 3],
     uv: [[f32; 2]; 3],
     m01: u32,
@@ -847,27 +994,34 @@ fn push_split_2(
     let u01 = mid_uv(uv[0], uv[1]);
     let u20 = mid_uv(uv[2], uv[0]);
     out_tris.push([tri[0], m01, m20]);
-    out_uvs.push([uv[0], u01, u20]);
+    out_uvs.push(TriTexture { set, uv: [uv[0], u01, u20] });
     out_tris.push([m01, tri[1], tri[2]]);
-    out_uvs.push([u01, uv[1], uv[2]]);
+    out_uvs.push(TriTexture { set, uv: [u01, uv[1], uv[2]] });
     out_tris.push([m01, tri[2], m20]);
-    out_uvs.push([u01, uv[2], u20]);
+    out_uvs.push(TriTexture { set, uv: [u01, uv[2], u20] });
 }
 
 fn vote_triangle_texture_slot(uvs: [[f32; 2]; 3], ts: &TextureColorSampler<'_>, palette: &[[u8; 3]]) -> usize {
-    let barys: [(f32, f32, f32, u32); 7] = [
-        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 3),
-        (0.7, 0.15, 0.15, 1),
-        (0.15, 0.7, 0.15, 1),
-        (0.15, 0.15, 0.7, 1),
-        (0.45, 0.45, 0.10, 1),
-        (0.10, 0.45, 0.45, 1),
-        (0.45, 0.10, 0.45, 1),
+    const REST_BARYS: [(f32, f32, f32); 6] = [
+        (0.7, 0.15, 0.15),
+        (0.15, 0.7, 0.15),
+        (0.15, 0.15, 0.7),
+        (0.45, 0.45, 0.10),
+        (0.10, 0.45, 0.45),
+        (0.45, 0.10, 0.45),
     ];
     let mut votes = [0u32; MAX_AMS_SLOTS as usize];
-    for &(a, b, c, weight) in &barys {
-        let slot = nearest_palette_slot(ts.sample_uv(bary_uv(uvs, a, b, c)), palette);
-        votes[slot] += weight;
+    let rgb0 = ts.sample_uv(bary_uv(uvs, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0));
+    let slot0 = nearest_palette_slot(rgb0, palette);
+    votes[slot0] = 3;
+    for &(a, b, c) in &REST_BARYS {
+        let rgb = ts.sample_uv(bary_uv(uvs, a, b, c));
+        let slot = if rgb == rgb0 { slot0 } else { nearest_palette_slot(rgb, palette) };
+        votes[slot] += 1;
+        // Total weight is 9, so 5 votes guarantees an unbeatable strict majority.
+        if votes[slot] >= 5 {
+            return slot;
+        }
     }
     let mut best = 0usize;
     let mut best_v = 0u32;
@@ -894,43 +1048,87 @@ fn package_3mf_zip(
     let content_types = build_content_types_xml(paint_method);
     let root_rels = build_root_rels_xml();
 
-    let mut zip = ZipWriter::new();
-    zip.add_stored("[Content_Types].xml", content_types.as_bytes());
-    zip.add_stored("_rels/.rels", root_rels.as_bytes());
-
     match paint_method {
         ThreeMfPaintMethod::GeometryOnly | ThreeMfPaintMethod::StandardMaterials => {
-            let single_model = build_standard_model_xml(
+            let include_materials = paint_method == ThreeMfPaintMethod::StandardMaterials;
+            let (head, mid, tail) = build_standard_model_shell(
                 &escaped_name,
-                positions,
-                tris,
-                tri_slots,
                 palette,
-                scale_to_mm,
-                paint_method == ThreeMfPaintMethod::StandardMaterials,
+                include_materials,
                 item_tx,
                 item_ty,
                 item_tz,
             );
-            zip.add_stored("3D/3dmodel.model", single_model.as_bytes());
+            let vert_chunks = format_vertices_chunks_parallel(positions, scale_to_mm);
+            let tri_chunks = format_triangles_chunks_parallel(tris, tri_slots, include_materials, false);
+            let model_len: usize = head.len()
+                + vert_chunks.iter().map(String::len).sum::<usize>()
+                + mid.len()
+                + tri_chunks.iter().map(String::len).sum::<usize>()
+                + tail.len();
+            let mut zip = ZipWriter::with_capacity(content_types.len() + root_rels.len() + model_len + 2048);
+            zip.add_stored("[Content_Types].xml", content_types.as_bytes());
+            zip.add_stored("_rels/.rels", root_rels.as_bytes());
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(3 + vert_chunks.len() + tri_chunks.len());
+            parts.push(head.as_bytes());
+            for c in &vert_chunks {
+                parts.push(c.as_bytes());
+            }
+            parts.push(mid.as_bytes());
+            for c in &tri_chunks {
+                parts.push(c.as_bytes());
+            }
+            parts.push(tail.as_bytes());
+            zip.add_stored_parts("3D/3dmodel.model", &parts);
+            zip.finish()
         }
         ThreeMfPaintMethod::BambuPaint => {
             let model_rels = build_model_rels_xml();
-            let object_model = build_object_model_xml(positions, tris, tri_slots, palette, scale_to_mm);
+            let (obj_head, obj_mid, obj_tail) = build_object_model_shell(palette);
+            let vert_chunks = format_vertices_chunks_parallel(positions, scale_to_mm);
+            let tri_chunks = format_triangles_chunks_parallel(tris, tri_slots, true, true);
+            let object_len: usize = obj_head.len()
+                + vert_chunks.iter().map(String::len).sum::<usize>()
+                + obj_mid.len()
+                + tri_chunks.iter().map(String::len).sum::<usize>()
+                + obj_tail.len();
             let root_model = build_root_model_xml(&escaped_name, item_tx, item_ty, item_tz);
             let model_settings = build_model_settings_xml(&escaped_name, tris.len());
             let project_settings = build_project_settings_json(palette);
             let slice_info = build_slice_info_xml();
 
+            let mut zip = ZipWriter::with_capacity(
+                content_types.len()
+                    + root_rels.len()
+                    + model_rels.len()
+                    + object_len
+                    + root_model.len()
+                    + model_settings.len()
+                    + project_settings.len()
+                    + slice_info.len()
+                    + 4096,
+            );
+            zip.add_stored("[Content_Types].xml", content_types.as_bytes());
+            zip.add_stored("_rels/.rels", root_rels.as_bytes());
             zip.add_stored("3D/_rels/3dmodel.model.rels", model_rels.as_bytes());
-            zip.add_stored("3D/Objects/object_1.model", object_model.as_bytes());
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(3 + vert_chunks.len() + tri_chunks.len());
+            parts.push(obj_head.as_bytes());
+            for c in &vert_chunks {
+                parts.push(c.as_bytes());
+            }
+            parts.push(obj_mid.as_bytes());
+            for c in &tri_chunks {
+                parts.push(c.as_bytes());
+            }
+            parts.push(obj_tail.as_bytes());
+            zip.add_stored_parts("3D/Objects/object_1.model", &parts);
             zip.add_stored("3D/3dmodel.model", root_model.as_bytes());
             zip.add_stored("Metadata/model_settings.config", model_settings.as_bytes());
             zip.add_stored("Metadata/project_settings.config", project_settings.as_bytes());
             zip.add_stored("Metadata/slice_info.config", slice_info.as_bytes());
+            zip.finish()
         }
     }
-    zip.finish()
 }
 
 /// Centers the Z-up millimeter bounding box on a 256×256 mm build plate with its bottom resting at `z = 0`.
@@ -997,12 +1195,61 @@ fn build_model_rels_xml() -> String {
     )
 }
 
-fn format_vertices_xml_parallel(positions: &[[f32; 3]], scale_to_mm: f32) -> String {
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = 10usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+#[inline]
+fn push_f32_5(out: &mut String, v: f32) {
+    if v.is_finite() && v.abs() < 1e9 {
+        let scaled = (v as f64 * 100_000.0).round_ties_even() as i64;
+        if scaled < 0 || (scaled == 0 && v.is_sign_negative()) {
+            out.push('-');
+        }
+        let abs_s = scaled.unsigned_abs();
+        let whole = abs_s / 100_000;
+        let frac = (abs_s % 100_000) as u32;
+        if whole <= u32::MAX as u64 {
+            push_u32(out, whole as u32);
+        } else {
+            let _ = write!(out, "{whole}");
+        }
+        let mut fbuf = [b'.', b'0', b'0', b'0', b'0', b'0'];
+        let mut rem = frac;
+        fbuf[5] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        fbuf[4] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        fbuf[3] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        fbuf[2] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        fbuf[1] = b'0' + (rem % 10) as u8;
+        // SAFETY: `fbuf` contains only ASCII '.' and digits.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&fbuf) });
+    } else {
+        let _ = write!(out, "{v:.5}");
+    }
+}
+
+fn format_vertices_chunks_parallel(positions: &[[f32; 3]], scale_to_mm: f32) -> Vec<String> {
     let n = positions.len();
     if n < 8_192 {
         let mut s = String::with_capacity(n * 48);
         write_vertex_chunk(&mut s, positions, scale_to_mm);
-        return s;
+        return vec![s];
     }
     let chunk_size = (n / 16).max(4_096);
     let num_chunks = n.div_ceil(chunk_size);
@@ -1018,37 +1265,35 @@ fn format_vertices_xml_parallel(positions: &[[f32; 3]], scale_to_mm: f32) -> Str
             *dst.add(ci) = buf;
         }
     });
-    let total_len: usize = chunks.iter().map(String::len).sum();
-    let mut out = String::with_capacity(total_len);
-    for c in chunks {
-        out.push_str(&c);
-    }
-    out
+    chunks
 }
 
 #[inline]
 fn write_vertex_chunk(out: &mut String, positions: &[[f32; 3]], scale_to_mm: f32) {
     // Exact inverse of ThreeMfImporter Y-up transform: (x, y, z)_Y-up -> (x, -z, y)_Z-up in mm.
     for p in positions {
-        let x_mm = p[0] * scale_to_mm;
-        let y_mm = -p[2] * scale_to_mm;
-        let z_mm = p[1] * scale_to_mm;
-        let _ = writeln!(out, "     <vertex x=\"{x_mm:.5}\" y=\"{y_mm:.5}\" z=\"{z_mm:.5}\"/>");
+        out.push_str("     <vertex x=\"");
+        push_f32_5(out, p[0] * scale_to_mm);
+        out.push_str("\" y=\"");
+        push_f32_5(out, -p[2] * scale_to_mm);
+        out.push_str("\" z=\"");
+        push_f32_5(out, p[1] * scale_to_mm);
+        out.push_str("\"/>\n");
     }
 }
 
-fn format_triangles_xml_parallel(
+fn format_triangles_chunks_parallel(
     tris: &[[u32; 3]],
     tri_slots: &[usize],
     include_material: bool,
     include_bambu_paint: bool,
-) -> String {
+) -> Vec<String> {
     let n = tris.len();
     let per_tri = if include_bambu_paint { 64 } else if include_material { 52 } else { 38 };
     if n < 8_192 {
         let mut s = String::with_capacity(n * per_tri);
         write_triangle_chunk(&mut s, tris, tri_slots, 0, include_material, include_bambu_paint);
-        return s;
+        return vec![s];
     }
     let chunk_size = (n / 16).max(4_096);
     let num_chunks = n.div_ceil(chunk_size);
@@ -1064,12 +1309,7 @@ fn format_triangles_xml_parallel(
             *dst.add(ci) = buf;
         }
     });
-    let total_len: usize = chunks.iter().map(String::len).sum();
-    let mut out = String::with_capacity(total_len);
-    for c in chunks {
-        out.push_str(&c);
-    }
-    out
+    chunks
 }
 
 #[inline]
@@ -1083,86 +1323,84 @@ fn write_triangle_chunk(
 ) {
     if !include_material {
         for tri in tris {
-            let _ = writeln!(out, "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>", tri[0], tri[1], tri[2]);
+            out.push_str("     <triangle v1=\"");
+            push_u32(out, tri[0]);
+            out.push_str("\" v2=\"");
+            push_u32(out, tri[1]);
+            out.push_str("\" v3=\"");
+            push_u32(out, tri[2]);
+            out.push_str("\"/>\n");
         }
         return;
     }
     if !include_bambu_paint {
         for (i, tri) in tris.iter().enumerate() {
-            let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0);
-            let _ = writeln!(
-                out,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\"/>",
-                tri[0], tri[1], tri[2], slot0
-            );
+            let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0) as u32;
+            out.push_str("     <triangle v1=\"");
+            push_u32(out, tri[0]);
+            out.push_str("\" v2=\"");
+            push_u32(out, tri[1]);
+            out.push_str("\" v3=\"");
+            push_u32(out, tri[2]);
+            out.push_str("\" pid=\"1\" p1=\"");
+            push_u32(out, slot0);
+            out.push_str("\"/>\n");
         }
         return;
     }
     for (i, tri) in tris.iter().enumerate() {
-        let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0);
-        let extruder_1based = (slot0 + 1) as u32;
-        if let Some(paint_hex) = encode_bambu_paint_color(extruder_1based, 1) {
-            let _ = writeln!(
-                out,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\" paint_color=\"{}\"/>",
-                tri[0], tri[1], tri[2], slot0, paint_hex
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\" pid=\"1\" p1=\"{}\"/>",
-                tri[0], tri[1], tri[2], slot0
-            );
+        let slot0 = tri_slots.get(base_idx + i).copied().unwrap_or(0) as u32;
+        out.push_str("     <triangle v1=\"");
+        push_u32(out, tri[0]);
+        out.push_str("\" v2=\"");
+        push_u32(out, tri[1]);
+        out.push_str("\" v3=\"");
+        push_u32(out, tri[2]);
+        out.push_str("\" pid=\"1\" p1=\"");
+        push_u32(out, slot0);
+        if let Some(paint_hex) = encode_bambu_paint_color_str(slot0 + 1, 1) {
+            out.push_str("\" paint_color=\"");
+            out.push_str(paint_hex);
         }
+        out.push_str("\"/>\n");
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_standard_model_xml(
+fn build_standard_model_shell(
     escaped_name: &str,
-    positions: &[[f32; 3]],
-    tris: &[[u32; 3]],
-    tri_slots: &[usize],
     palette: &[[u8; 3]],
-    scale_to_mm: f32,
     include_materials: bool,
     tx: f32,
     ty: f32,
     tz: f32,
-) -> String {
-    let verts_xml = format_vertices_xml_parallel(positions, scale_to_mm);
-    let tris_xml = format_triangles_xml_parallel(tris, tri_slots, include_materials, false);
-    let mut xml = String::with_capacity(verts_xml.len() + tris_xml.len() + 1024);
+) -> (String, &'static str, String) {
+    let mut head = String::with_capacity(1024);
     if include_materials {
-        xml.push_str(
+        head.push_str(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <model unit=\"millimeter\" xml:lang=\"en-US\" \
              xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" \
              xmlns:m=\"http://schemas.microsoft.com/3dmanufacturing/material/2015/02\">\n",
         );
     } else {
-        xml.push_str(
+        head.push_str(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <model unit=\"millimeter\" xml:lang=\"en-US\" \
              xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n",
         );
     }
-    let _ = writeln!(xml, " <metadata name=\"Title\">{escaped_name}</metadata>");
-    xml.push_str(" <resources>\n");
+    let _ = writeln!(head, " <metadata name=\"Title\">{escaped_name}</metadata>");
+    head.push_str(" <resources>\n");
     if include_materials {
-        xml.push_str("  <m:colorgroup id=\"1\">\n");
+        head.push_str("  <m:colorgroup id=\"1\">\n");
         for c in palette {
-            let _ = writeln!(xml, "   <m:color color=\"#{:02X}{:02X}{:02X}FF\"/>", c[0], c[1], c[2]);
+            let _ = writeln!(head, "   <m:color color=\"#{:02X}{:02X}{:02X}FF\"/>", c[0], c[1], c[2]);
         }
-        xml.push_str("  </m:colorgroup>\n");
+        head.push_str("  </m:colorgroup>\n");
     }
-    let _ = writeln!(xml, "  <object id=\"2\" name=\"{escaped_name}\" type=\"model\">");
-    xml.push_str("   <mesh>\n    <vertices>\n");
-    xml.push_str(&verts_xml);
-    xml.push_str("    </vertices>\n    <triangles>\n");
-    xml.push_str(&tris_xml);
-    let _ = write!(
-        xml,
+    let _ = writeln!(head, "  <object id=\"2\" name=\"{escaped_name}\" type=\"model\">");
+    head.push_str("   <mesh>\n    <vertices>\n");
+    let tail = format!(
         "    </triangles>\n\
          \x20\x20\x20</mesh>\n\
          \x20\x20</object>\n\
@@ -1172,20 +1410,12 @@ fn build_standard_model_xml(
          \x20</build>\n\
          </model>\n"
     );
-    xml
+    (head, "    </vertices>\n    <triangles>\n", tail)
 }
 
-fn build_object_model_xml(
-    positions: &[[f32; 3]],
-    tris: &[[u32; 3]],
-    tri_slots: &[usize],
-    palette: &[[u8; 3]],
-    scale_to_mm: f32,
-) -> String {
-    let verts_xml = format_vertices_xml_parallel(positions, scale_to_mm);
-    let tris_xml = format_triangles_xml_parallel(tris, tri_slots, true, true);
-    let mut xml = String::with_capacity(verts_xml.len() + tris_xml.len() + 1024);
-    xml.push_str(
+fn build_object_model_shell(palette: &[[u8; 3]]) -> (String, &'static str, &'static str) {
+    let mut head = String::with_capacity(1024);
+    head.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <model unit=\"millimeter\" xml:lang=\"en-US\" \
          xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\" \
@@ -1198,26 +1428,24 @@ fn build_object_model_xml(
          \x20\x20<m:colorgroup id=\"1\">\n",
     );
     for c in palette {
-        let _ = writeln!(xml, "   <m:color color=\"#{:02X}{:02X}{:02X}FF\"/>", c[0], c[1], c[2]);
+        let _ = writeln!(head, "   <m:color color=\"#{:02X}{:02X}{:02X}FF\"/>", c[0], c[1], c[2]);
     }
-    xml.push_str(
+    head.push_str(
         "  </m:colorgroup>\n\
          \x20\x20<object id=\"1\" p:UUID=\"00000001-0000-0000-0000-000000000001\" type=\"model\">\n\
          \x20\x20\x20<mesh>\n\
          \x20\x20\x20\x20<vertices>\n",
     );
-    xml.push_str(&verts_xml);
-    xml.push_str("    </vertices>\n    <triangles>\n");
-    xml.push_str(&tris_xml);
-    xml.push_str(
+    (
+        head,
+        "    </vertices>\n    <triangles>\n",
         "    </triangles>\n\
          \x20\x20\x20</mesh>\n\
          \x20\x20</object>\n\
          \x20</resources>\n\
          \x20<build/>\n\
          </model>\n",
-    );
-    xml
+    )
 }
 
 fn build_root_model_xml(escaped_name: &str, tx: f32, ty: f32, tz: f32) -> String {
@@ -1400,14 +1628,39 @@ struct ZipWriter {
 }
 
 impl ZipWriter {
-    fn new() -> Self {
-        Self { buf: Vec::with_capacity(16_384), entries: Vec::with_capacity(8) }
+    fn with_capacity(cap: usize) -> Self {
+        Self { buf: Vec::with_capacity(cap.max(16_384)), entries: Vec::with_capacity(8) }
     }
 
     fn add_stored(&mut self, name: &str, data: &[u8]) {
+        self.add_stored_parts(name, &[data]);
+    }
+
+    fn add_stored_parts(&mut self, name: &str, parts: &[&[u8]]) {
         let name_bytes = name.as_bytes();
-        let crc = crc32_ieee(data);
-        let size = data.len() as u32;
+        let total_size: usize = parts.iter().map(|p| p.len()).sum();
+        let crc = if parts.len() > 2 && total_size >= 262_144 {
+            let mut part_crcs = vec![0u32; parts.len()];
+            let crcs_ptr = part_crcs.as_mut_ptr() as usize;
+            parallel_for(parts.len(), 1, |p0, p1| unsafe {
+                let dst = crcs_ptr as *mut u32;
+                for i in p0..p1 {
+                    *dst.add(i) = !crc32_ieee_update(0xFFFF_FFFF, parts[i]);
+                }
+            });
+            let mut combined = part_crcs[0];
+            for i in 1..parts.len() {
+                combined = crc32_combine(combined, part_crcs[i], parts[i].len());
+            }
+            combined
+        } else {
+            let mut crc_state = 0xFFFF_FFFFu32;
+            for &part in parts {
+                crc_state = crc32_ieee_update(crc_state, part);
+            }
+            !crc_state
+        };
+        let size = total_size as u32;
         let local_offset = self.buf.len() as u32;
 
         // Local file header (30 bytes + name + data)
@@ -1423,7 +1676,9 @@ impl ZipWriter {
         self.buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
         self.buf.extend_from_slice(name_bytes);
-        self.buf.extend_from_slice(data);
+        for &part in parts {
+            self.buf.extend_from_slice(part);
+        }
 
         self.entries.push(ZipEntryMeta {
             name: name_bytes.to_vec(),
@@ -1471,29 +1726,111 @@ impl ZipWriter {
     }
 }
 
+#[cfg(test)]
 fn crc32_ieee(data: &[u8]) -> u32 {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    let lut = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, slot) in t.iter_mut().enumerate() {
+    !crc32_ieee_update(0xFFFF_FFFF, data)
+}
+
+fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
+    static TABLES: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
+    let t = TABLES.get_or_init(|| {
+        let mut tables = [[0u32; 256]; 8];
+        for i in 0..256 {
             let mut c = i as u32;
             for _ in 0..8 {
                 c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
             }
-            *slot = c;
+            tables[0][i] = c;
         }
-        t
+        for i in 0..256 {
+            let mut c = tables[0][i];
+            for k in 1..8 {
+                c = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+                tables[k][i] = c;
+            }
+        }
+        tables
     });
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = lut[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][(hi >> 24) as usize];
     }
-    !crc
+    for &b in chunks.remainder() {
+        crc = t[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+#[inline]
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for n in 0..32 {
+        square[n] = gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+/// Combines finalized IEEE 802.3 CRC32 values `crc1 = crc(A)` and `crc2 = crc(B)` into `crc(A || B)`.
+fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0xEDB8_8320;
+    let mut row = 1u32;
+    for n in 1..32 {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
     use crate::material_layers::{MaterialLayerStack, MultiChannelBrush, PbrChannelMask};
     use crate::primitives::make_uv_sphere;
@@ -1871,7 +2208,7 @@ mod tests {
     #[test]
     #[ignore]
     fn diagnose_real_fallfriends_3mf_e2e() {
-        let path = "C:/Users/ellac/OneDrive/Desktop/FallFriends.3mf";
+        let path = std::env::var("FALLFRIENDS_3MF").expect("set FALLFRIENDS_3MF");
         let raw = std::fs::read(path).expect("read FallFriends.3mf");
         println!("FallFriends.3mf file size = {} bytes", raw.len());
 
@@ -2169,5 +2506,25 @@ mod tests {
         // Newly painted cyan stroke must also appear in the exported filament palette!
         let has_cyan = re_fils.iter().any(|c| c[0] < 30 && c[1] > 210 && c[2] > 210);
         assert!(has_cyan, "Newly painted cyan stroke must appear in exported palette: {re_fils:?}");
+    }
+
+    #[test]
+    fn crc32_slice_by_8_and_combine_match_sequential() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        let payload: Vec<u8> = (0..400_000usize).map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8).collect();
+        let expected = crc32_ieee(&payload);
+        let splits = [0usize, 1, 7, 8, 9, 137, 65_536, 150_001, 299_999, payload.len()];
+        let parts: Vec<&[u8]> = splits.windows(2).map(|w| &payload[w[0]..w[1]]).collect();
+        let mut combined = crc32_ieee(parts[0]);
+        for &part in &parts[1..] {
+            combined = crc32_combine(combined, crc32_ieee(part), part.len());
+        }
+        assert_eq!(combined, expected, "crc32_combine must match sequential slice-by-8 CRC32");
+
+        let mut zip = ZipWriter::with_capacity(payload.len() + 256);
+        zip.add_stored_parts("big.bin", &parts);
+        let archive = zip.finish();
+        let stored_crc = u32::from_le_bytes([archive[14], archive[15], archive[16], archive[17]]);
+        assert_eq!(stored_crc, expected, "parallel ZipWriter::add_stored_parts CRC32 mismatch");
     }
 }

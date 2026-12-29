@@ -8,18 +8,21 @@
 //!
 //! Note: For exact B-Rep CAD booleans, `dittomesh` links directly to `dittoCAD`'s CAD kernel via `cad_bridge.rs`.
 
-use std::collections::HashMap;
-
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::bitset::BitSet;
+use crate::carry::Carry;
+use crate::data_transfer::closest_point_on_triangle;
+use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
 use crate::geometry::{Aabb, GeometryStore};
 use crate::pbvh::Pbvh;
-use crate::pool::parallel_for;
+use crate::pool::{map_parts, parallel_for};
 use crate::ray_bvh::RayBvh;
 use crate::scene::Mesh;
-use crate::topology::HalfEdgeMesh;
+use crate::topology::{HalfEdgeMesh, NONE};
 use crate::undo::{UndoEntry, UndoStack};
+use crate::weight_paint::VertexKdTree;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,23 +87,50 @@ pub struct LineClosestResult {
 
 #[derive(Clone, Copy)]
 struct Tri3 {
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    /// The triangle of its mesh that this is a piece of, or [`NONE`].
+    from: u32,
+}
+
+#[inline]
+fn to_f64(p: [f32; 3]) -> [f64; 3] {
+    [p[0] as f64, p[1] as f64, p[2] as f64]
+}
+
+#[inline]
+fn to_f32(p: [f64; 3]) -> [f32; 3] {
+    [p[0] as f32, p[1] as f32, p[2] as f32]
+}
+
+#[inline]
+fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+#[inline]
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 impl Tri3 {
     #[inline]
     fn aabb(&self) -> Aabb {
         let mut bb = Aabb::EMPTY;
-        bb.expand_point(self.a);
-        bb.expand_point(self.b);
-        bb.expand_point(self.c);
+        bb.expand_point(to_f32(self.a));
+        bb.expand_point(to_f32(self.b));
+        bb.expand_point(to_f32(self.c));
         bb
     }
 
     #[inline]
-    fn centroid(&self) -> [f32; 3] {
+    fn centroid(&self) -> [f64; 3] {
         [
             (self.a[0] + self.b[0] + self.c[0]) * (1.0 / 3.0),
             (self.a[1] + self.b[1] + self.c[1]) * (1.0 / 3.0),
@@ -109,23 +139,23 @@ impl Tri3 {
     }
 
     #[inline]
-    fn normal(&self) -> [f32; 3] {
-        let e1 = sub3(self.b, self.a);
-        let e2 = sub3(self.c, self.a);
-        let cr = cross3(e1, e2);
-        let l = dot3(cr, cr).sqrt().max(1e-12);
-        [cr[0] / l, cr[1] / l, cr[2] / l]
+    fn normal(&self) -> [f64; 3] {
+        let e1 = sub3_f64(self.b, self.a);
+        let e2 = sub3_f64(self.c, self.a);
+        let cr = cross3_f64(e1, e2);
+        let inv = 1.0 / dot3_f64(cr, cr).sqrt().max(1e-20);
+        [cr[0] * inv, cr[1] * inv, cr[2] * inv]
     }
 
     #[inline]
-    fn area_sq(&self) -> f32 {
-        let cr = cross3(sub3(self.b, self.a), sub3(self.c, self.a));
-        0.25 * dot3(cr, cr)
+    fn area_sq(&self) -> f64 {
+        let cr = cross3_f64(sub3_f64(self.b, self.a), sub3_f64(self.c, self.a));
+        0.25 * dot3_f64(cr, cr)
     }
 
     #[inline]
     fn flipped(self) -> Self {
-        Self { a: self.a, b: self.c, c: self.b }
+        Self { b: self.c, c: self.b, ..self }
     }
 }
 
@@ -159,6 +189,31 @@ pub fn mesh_boolean(
         });
     }
 
+    let (ng, nt, res) = combine(geom_a, topo_a.as_ref(), attrs_a, None, geom_b, op);
+    *geom_a = ng;
+    *topo_a = Some(nt);
+    pbvh_a.invalidate();
+    dirty_a.mark_all_dirty(res.vert_count);
+    res
+}
+
+/// Builds the result of `op` between a mesh and the solid `geom_b`, and moves the attributes over to
+/// it. With `part`, only those triangles of the mesh take part and the others are left out.
+pub(crate) fn combine(
+    geom: &GeometryStore,
+    topo: Option<&HalfEdgeMesh>,
+    attrs: &mut AttributeStore,
+    part: Option<&[u32]>,
+    geom_b: &GeometryStore,
+    op: BooleanOp,
+) -> (GeometryStore, HalfEdgeMesh, EditResult) {
+    let only = part.map(|part| {
+        let mut only = geom.clone();
+        only.tri_indices = part.iter().flat_map(|&t| geom.tri_indices[t as usize * 3..][..3].iter().copied()).collect();
+        only.tri_to_face = (0..part.len() as u32).collect();
+        only
+    });
+    let geom_a = only.as_ref().unwrap_or(geom);
     let mut bvh_a = RayBvh::new();
     bvh_a.build(geom_a);
     let mut bvh_b = RayBvh::new();
@@ -168,31 +223,23 @@ pub fn mesh_boolean(
     let tris_b = extract_tris(geom_b);
     let bbs_a: Vec<Aabb> = tris_a.iter().map(Tri3::aabb).collect();
     let bbs_b: Vec<Aabb> = tris_b.iter().map(Tri3::aabb).collect();
-    let total_bb_a = geom_a.recompute_aabb();
+    let normals_a: Vec<[f64; 3]> = tris_a.iter().map(Tri3::normal).collect();
+    let normals_b: Vec<[f64; 3]> = tris_b.iter().map(Tri3::normal).collect();
+    let total_bb_a = bbs_a.iter().fold(Aabb::EMPTY, |all, bb| all.union(*bb));
     let mut gb_copy_bb = Aabb::EMPTY;
     for bb in &bbs_b {
         gb_copy_bb = gb_copy_bb.union(*bb);
     }
 
     // 1. Split every triangle of A that overlaps B's AABB against intersecting triangles of B (and vice versa).
-    let split_a = split_mesh_against(&tris_a, &bbs_a, &tris_b, &bbs_b, gb_copy_bb);
-    let split_b = split_mesh_against(&tris_b, &bbs_b, &tris_a, &bbs_a, total_bb_a);
+    let split_a = split_mesh_against(&tris_a, &bbs_a, &normals_a, &tris_b, &bbs_b, &normals_b, &bvh_b, gb_copy_bb);
+    let split_b = split_mesh_against(&tris_b, &bbs_b, &normals_b, &tris_a, &bbs_a, &normals_a, &bvh_a, total_bb_a);
 
     // 2. Classify every sub-triangle centroid via exact two-sided normal probing so flush/same-normal
     //    AND opposite-normal coplanar boundary faces resolve cleanly with ZERO duplicate overlapping triangles!
     let mut kept: Vec<Tri3> = Vec::with_capacity(split_a.len() + split_b.len());
-    let probe_eps = 2e-4f32;
 
-    for t in split_a {
-        if t.area_sq() < 1e-14 {
-            continue;
-        }
-        let c = t.centroid();
-        let n = t.normal();
-        let p_pos = [c[0] + n[0] * probe_eps, c[1] + n[1] * probe_eps, c[2] + n[2] * probe_eps];
-        let p_neg = [c[0] - n[0] * probe_eps, c[1] - n[1] * probe_eps, c[2] - n[2] * probe_eps];
-        let in_pos = point_inside_mesh(geom_b, &bvh_b, p_pos, gb_copy_bb);
-        let in_neg = point_inside_mesh(geom_b, &bvh_b, p_neg, gb_copy_bb);
+    for (t, [in_pos, in_neg]) in sides_inside(split_a, &tris_b, &normals_b, &bvh_b, gb_copy_bb) {
         let keep = if in_pos == in_neg {
             let in_b = in_pos;
             match op {
@@ -218,16 +265,8 @@ pub fn mesh_boolean(
         }
     }
 
-    for t in split_b {
-        if t.area_sq() < 1e-14 {
-            continue;
-        }
-        let c = t.centroid();
-        let n = t.normal();
-        let p_pos = [c[0] + n[0] * probe_eps, c[1] + n[1] * probe_eps, c[2] + n[2] * probe_eps];
-        let p_neg = [c[0] - n[0] * probe_eps, c[1] - n[1] * probe_eps, c[2] - n[2] * probe_eps];
-        let in_pos = point_inside_mesh(geom_a, &bvh_a, p_pos, total_bb_a);
-        let in_neg = point_inside_mesh(geom_a, &bvh_a, p_neg, total_bb_a);
+    for (t, [in_pos, in_neg]) in sides_inside(split_b, &tris_a, &normals_a, &bvh_a, total_bb_a) {
+        let t = Tri3 { from: NONE, ..t };
         if in_pos == in_neg {
             let in_a = in_pos;
             match op {
@@ -251,145 +290,723 @@ pub fn mesh_boolean(
         // Coplanar B triangles are already tie-broken cleanly by A above (zero duplicates!).
     }
 
-    // 3. Spatial-hash weld seams into a clean watertight GeometryStore + HalfEdgeMesh!
-    let weld_eps = 1e-4f32;
-    let inv_eps = 1.0 / weld_eps;
-    let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(kept.len());
-    let mut ng = GeometryStore::with_capacity(kept.len(), kept.len());
-
-    let mut get_v = |ng: &mut GeometryStore, p: [f32; 3]| -> u32 {
-        let key = (
-            (p[0] * inv_eps).round() as i32,
-            (p[1] * inv_eps).round() as i32,
-            (p[2] * inv_eps).round() as i32,
-        );
-        if let Some(&id) = weld_map.get(&key) {
-            return id;
+    // 3. Weld the pieces along the seams, and give what is left of A its attributes back. The faces
+    //    that come from B get none: its surface is not that of this mesh.
+    let mut carry = Carry::new(geom, topo, attrs);
+    let whole = |t: u32| part.map_or(t, |part| part[t as usize]);
+    let (mut ng, corners) = weld_tris(&kept);
+    if carry.is_active() {
+        let mut parts = vec![Vec::new(); ng.vertex_count()];
+        for (t, ids) in kept.iter().zip(&corners).filter(|(t, _)| t.from != NONE) {
+            let tri = tris_a[t.from as usize];
+            for (&v, p) in ids.iter().zip([t.a, t.b, t.c]) {
+                if parts[v as usize].is_empty() {
+                    // A vertex on an edge or a corner takes nothing from the rest of the triangle.
+                    let weights = closest_point_on_triangle(to_f32(p), to_f32(tri.a), to_f32(tri.b), to_f32(tri.c))
+                        .1
+                        .map(|w| if w < 1e-4 { 0.0 } else { w });
+                    let sum: f32 = weights.iter().sum();
+                    parts[v as usize] =
+                        (0..3).filter(|&k| weights[k] > 0.0).map(|k| (geom_a.tri_indices[t.from as usize * 3 + k], weights[k] / sum)).collect();
+                }
+            }
         }
-        let id = ng.push_vertex(p);
-        weld_map.insert(key, id);
-        id
-    };
-
-    for (fi, t) in kept.iter().enumerate() {
-        let ia = get_v(&mut ng, t.a);
-        let ib = get_v(&mut ng, t.b);
-        let ic = get_v(&mut ng, t.c);
-        if ia != ib && ib != ic && ic != ia {
-            ng.push_triangle(ia, ib, ic, fi as u32);
-        }
+        carry.verts_from(parts);
     }
-    // 4. Heal any Boolean seam T-junctions: if a vertex lies strictly on an open boundary edge `(u, v)`,
-    //    split that triangle `(u, v, w)` into `(u, mid, w)` and `(mid, v, w)` for clean manifold topology!
     heal_t_junctions(&mut ng);
+    carry.faces_from(
+        ng.tri_to_face
+            .iter()
+            .map(|&piece| match kept[piece as usize].from {
+                NONE => NONE,
+                t => geom.tri_to_face.get(whole(t) as usize).copied().unwrap_or(whole(t)),
+            })
+            .collect(),
+    );
+    ng.tri_to_face = (0..ng.tri_count() as u32).collect();
     ng.recompute_normals_full();
     ng.recompute_aabb();
     let nt = HalfEdgeMesh::from_triangles(ng.vertex_count(), &ng.tri_indices);
-    let res = EditResult {
-        vert_count: ng.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: ng.tri_count() as u32,
+    let res = EditResult::of(&ng, &nt);
+    carry.finish(&ng, Some(&nt), attrs);
+    (ng, nt, res)
+}
+
+/// The triangles that have an area, each with whether the places just in front of it and just behind it are inside the
+/// mesh. Genuine coplanar boundary triangles are detected directly against triangles of `geom` (never via a fixed
+/// normal-offset probe that could step across a nearby non-coplanar wall).
+fn sides_inside(
+    mut tris: Vec<(Tri3, bool)>,
+    other_tris: &[Tri3],
+    other_normals: &[[f64; 3]],
+    bvh: &RayBvh,
+    bb: Aabb,
+) -> impl Iterator<Item = (Tri3, [bool; 2])> {
+    const COPLANAR_EPS: f64 = 1e-5;
+    const COPLANAR_EPS2: f32 = (COPLANAR_EPS * COPLANAR_EPS) as f32;
+    const COPLANAR_NORMAL_DOT: f64 = 0.9999;
+    tris.retain(|(t, _)| t.area_sq() > 1e-24);
+    let pad_min = [bb.min[0] as f64 - COPLANAR_EPS, bb.min[1] as f64 - COPLANAR_EPS, bb.min[2] as f64 - COPLANAR_EPS];
+    let pad_max = [bb.max[0] as f64 + COPLANAR_EPS, bb.max[1] as f64 + COPLANAR_EPS, bb.max[2] as f64 + COPLANAR_EPS];
+    let use_bvh = bvh.is_valid();
+    let sides = map_parts(tris.len(), 256, |range| {
+        let mut cands: Vec<u32> = Vec::with_capacity(16);
+        tris[range]
+            .iter()
+            .map(|&(t, near_other)| {
+                let c = t.centroid();
+                if c[0] < pad_min[0]
+                    || c[0] > pad_max[0]
+                    || c[1] < pad_min[1]
+                    || c[1] > pad_max[1]
+                    || c[2] < pad_min[2]
+                    || c[2] > pad_max[2]
+                {
+                    return [false, false];
+                }
+                if near_other && use_bvh {
+                    let cf = to_f32(c);
+                    let qeps = COPLANAR_EPS as f32 * 2.0;
+                    cands.clear();
+                    bvh.query_aabb(
+                        [cf[0] - qeps, cf[1] - qeps, cf[2] - qeps],
+                        [cf[0] + qeps, cf[1] + qeps, cf[2] + qeps],
+                        &mut cands,
+                    );
+                    if !cands.is_empty() {
+                        let n = t.normal();
+                        let mut best_d2 = COPLANAR_EPS2;
+                        let mut best_dot = 0.0f64;
+                        for &oi_u32 in &cands {
+                            let oi = oi_u32 as usize;
+                            let d = dot3_f64(n, other_normals[oi]);
+                            if d.abs() < COPLANAR_NORMAL_DOT {
+                                continue;
+                            }
+                            let ot = other_tris[oi];
+                            let (dist2, _) = closest_point_on_triangle(cf, to_f32(ot.a), to_f32(ot.b), to_f32(ot.c));
+                            if dist2 < best_d2 {
+                                best_d2 = dist2;
+                                best_dot = d;
+                            }
+                        }
+                        if best_dot != 0.0 {
+                            return if best_dot > 0.0 { [false, true] } else { [true, false] };
+                        }
+                    }
+                }
+                let inside = point_inside_mesh(bvh, c, bb);
+                [inside, inside]
+            })
+            .collect()
+    });
+    tris.into_iter().map(|(t, _)| t).zip(sides)
+}
+
+/// Joins triangles where their corners meet within Euclidean `WELD_EPS`. Every triangle of the result has the place of
+/// its source in `tris` as its face. Also returns the vertices of each source triangle.
+fn weld_tris(tris: &[Tri3]) -> (GeometryStore, Vec<[u32; 3]>) {
+    const WELD_EPS: f64 = 8e-6;
+    const WELD_EPS2: f64 = WELD_EPS * WELD_EPS;
+    const CELL: f64 = 1.6e-5;
+    const INV_CELL: f64 = 1.0 / CELL;
+    let mut heads: DetHashMap<[i32; 3], u32> = det_map_with_capacity(tris.len());
+    let mut next: Vec<u32> = Vec::with_capacity(tris.len());
+    let mut pts: Vec<[f64; 3]> = Vec::with_capacity(tris.len());
+    let mut geom = GeometryStore::with_capacity(tris.len(), tris.len());
+    let mut vertex = |geom: &mut GeometryStore, p: [f64; 3]| -> u32 {
+        let base = [
+            (p[0] * INV_CELL - 0.5).floor() as i32,
+            (p[1] * INV_CELL - 0.5).floor() as i32,
+            (p[2] * INV_CELL - 0.5).floor() as i32,
+        ];
+        let mut best_id = NONE;
+        let mut best_d2 = WELD_EPS2;
+        for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    let mut cur = heads.get(&key).copied().unwrap_or(NONE);
+                    while cur != NONE {
+                        let q = pts[cur as usize];
+                        let d = sub3_f64(p, q);
+                        let d2 = dot3_f64(d, d);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_id = cur;
+                        }
+                        cur = next[cur as usize];
+                    }
+                }
+            }
+        }
+        if best_id != NONE {
+            return best_id;
+        }
+        let id = geom.push_vertex(to_f32(p));
+        pts.push(p);
+        let key = [(p[0] * INV_CELL).floor() as i32, (p[1] * INV_CELL).floor() as i32, (p[2] * INV_CELL).floor() as i32];
+        let prev = heads.insert(key, id).unwrap_or(NONE);
+        next.push(prev);
+        id
     };
-    attrs_a.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom_a = ng;
-    *topo_a = Some(nt);
-    pbvh_a.invalidate();
-    dirty_a.mark_all_dirty(res.vert_count);
-    res
+    const MIN_WELDED_ALTITUDE: f64 = 1e-7;
+    const MIN_WELDED_ALTITUDE_SQ: f64 = MIN_WELDED_ALTITUDE * MIN_WELDED_ALTITUDE;
+    let mut corners = Vec::with_capacity(tris.len());
+    for (i, t) in tris.iter().enumerate() {
+        let [a, b, c] = [t.a, t.b, t.c].map(|p| vertex(&mut geom, p));
+        if a != b && b != c && c != a {
+            let pa = to_f64(geom.vertex_pos(a));
+            let pb = to_f64(geom.vertex_pos(b));
+            let pc = to_f64(geom.vertex_pos(c));
+            let e0 = sub3_f64(pb, pa);
+            let e1 = sub3_f64(pc, pb);
+            let e2 = sub3_f64(pa, pc);
+            let cross = cross3_f64(e0, sub3_f64(pc, pa));
+            let area2_sq = dot3_f64(cross, cross);
+            let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
+            // Drop triangles collapsed into a collinear cap or flipped inside-out by seam welding;
+            // their interior vertex lies within MIN_WELDED_ALTITUDE of the long edge and is healed by heal_t_junctions.
+            if area2_sq > max_e2 * MIN_WELDED_ALTITUDE_SQ && dot3_f64(cross, t.normal()) > 0.0 {
+                geom.push_triangle(a, b, c, i as u32);
+            }
+        }
+        corners.push([a, b, c]);
+    }
+    (geom, corners)
 }
 
 /// Splits triangles along open boundary edges that contain another mesh vertex strictly inside `(a, b)`,
 /// healing Boolean intersection T-junctions into clean conformal manifold edges!
+/// Tracks directed half-edges live per split so two adjacent open edges can never cross-split each other
+/// or create duplicate same-direction half-edges.
 fn heal_t_junctions(geom: &mut GeometryStore) {
-    let eps = 2e-4f32;
-    let eps2 = eps * eps;
-    for _pass in 0..4 {
-        let tc = geom.tri_count();
-        if tc == 0 { break; }
-        let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::with_capacity(tc * 2);
-        for t in 0..tc {
-            let tb = t * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for k in 0..3 {
-                let a = vs[k];
-                let b = vs[(k + 1) % 3];
-                *edge_cnt.entry(if a < b { (a, b) } else { (b, a) }).or_insert(0) += 1;
-            }
-        }
-        // Collect unique vertices belonging to open boundary edges (the only candidates for T-junctions!).
-        let mut bnd_verts: Vec<u32> = Vec::new();
-        for (&(a, b), &cnt) in &edge_cnt {
-            if cnt == 1 {
-                bnd_verts.push(a);
-                bnd_verts.push(b);
-            }
-        }
-        if bnd_verts.is_empty() {
-            break;
-        }
-        bnd_verts.sort_unstable();
-        bnd_verts.dedup();
+    type DirEdge = (u32, u32);
+    let dir_sides = |v: [u32; 3]| [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])];
 
-        let mut new_indices = Vec::with_capacity(geom.tri_indices.len());
-        let mut new_t2f = Vec::with_capacity(geom.tri_to_face.len());
-        let mut splits = 0usize;
+    let mut dir_uses: DetHashMap<DirEdge, i32> = det_map_with_capacity(geom.tri_indices.len());
+    for v in geom.tri_indices.chunks_exact(3) {
+        for e in dir_sides([v[0], v[1], v[2]]) {
+            *dir_uses.entry(e).or_insert(0) += 1;
+        }
+    }
+    let mut open: DetHashSet<DirEdge> = dir_uses
+        .iter()
+        .filter_map(|(&(a, b), &c)| {
+            let opp = dir_uses.get(&(b, a)).copied().unwrap_or(0);
+            (c > opp).then_some((a, b))
+        })
+        .collect();
 
-        for t in 0..tc {
-            let tb = t * 3;
-            let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            let fid = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-            let mut split_done = false;
-            for k in 0..3 {
-                let a = vs[k];
-                let b = vs[(k + 1) % 3];
-                let c = vs[(k + 2) % 3];
-                let key = if a < b { (a, b) } else { (b, a) };
-                if edge_cnt.get(&key).copied().unwrap_or(0) != 1 {
+    // Heal exact collinear T-junctions first before relaxing tolerance, so a near-miss vertex on an
+    // adjacent edge can never hijack a split before the true collinear edge claims it.
+    for near in [2e-6f64, 1e-5f64, 5e-5f64] {
+        let near2 = near * near;
+        let tight2 = (near * 0.25).min(2e-6).powi(2);
+        for _pass in 0..32 {
+            // Only vertices of open edges can lie on one.
+            let mut rim: Vec<u32> = open.iter().flat_map(|&(a, b)| [a, b]).collect();
+            if rim.is_empty() {
+                return;
+            }
+            rim.sort_unstable();
+            rim.dedup();
+            let mut on_rim = BitSet::new(geom.vertex_count());
+            rim.iter().for_each(|&v| on_rim.set(v as usize, true));
+            let rim_kd = VertexKdTree::from_points(
+                rim.iter().map(|&v| (geom.vertex_pos(v), v)).collect(),
+            );
+            let mut cand_verts: Vec<u32> = Vec::with_capacity(16);
+
+            let mut splits: Vec<(usize, [u32; 4])> = Vec::new();
+            let mut drop_cap: Vec<usize> = Vec::new();
+            for (t, v) in geom.tri_indices.chunks_exact(3).enumerate() {
+                if v.iter().filter(|&&v| on_rim.get(v as usize)).count() < 2 {
                     continue;
                 }
-                let pa = [geom.px[a as usize], geom.py[a as usize], geom.pz[a as usize]];
-                let pb = [geom.px[b as usize], geom.py[b as usize], geom.pz[b as usize]];
-                let ab = sub3(pb, pa);
-                let ab2 = dot3(ab, ab);
-                if ab2 < 1e-10 { continue; }
-                let mut best_v = u32::MAX;
-                let mut best_t = 0.5f32;
-                let mut best_d2 = eps2;
-                for &v in &bnd_verts {
-                    if v == a || v == b || v == c { continue; }
-                    let pv = [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
-                    let ap = sub3(pv, pa);
-                    let u = dot3(ap, ab) / ab2;
-                    if u <= 1e-3 || u >= 1.0 - 1e-3 { continue; }
-                    let proj = [pa[0] + ab[0] * u, pa[1] + ab[1] * u, pa[2] + ab[2] * u];
-                    let d = sub3(pv, proj);
-                    let d2 = dot3(d, d);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_v = v;
-                        best_t = u;
+                // First check if this triangle is a collinear cap/needle whose own opposite vertex `c` lies
+                // strictly inside its own long edge `(a -> b)`:
+                // - If `(a -> b)` is open: dropping `(a, b, c)` splits `(a -> b)` at `c` into `(a -> c) + (c -> b)`.
+                // - If both `(b -> c)` and `(c -> a)` are open: dropping `(a, b, c)` collapses the 2-edge tooth
+                //   back into the single seam edge `(b -> a)`, strictly reducing open edges by 1.
+                // - If any edge is open and `c` lies within 1e-6 of `(a, b)` (sub-micron needle): dropping it
+                //   exposes the real non-degenerate triangle behind it so T-junction splitting is not blocked.
+                let mut is_collinear_cap = false;
+                for k in 0..3 {
+                    let [a, b, c] = [0, 1, 2].map(|i| v[(k + i) % 3]);
+                    let ab_open = open.contains(&(a, b));
+                    let bc_open = open.contains(&(b, c));
+                    let ca_open = open.contains(&(c, a));
+                    let two_short_open = bc_open && ca_open;
+                    if !ab_open && !bc_open && !ca_open {
+                        continue;
+                    }
+                    let (pa, pb, pc) = (
+                        to_f64(geom.vertex_pos(a)),
+                        to_f64(geom.vertex_pos(b)),
+                        to_f64(geom.vertex_pos(c)),
+                    );
+                    let ab = sub3_f64(pb, pa);
+                    let ab2 = dot3_f64(ab, ab);
+                    if ab2 < 1e-16 {
+                        continue;
+                    }
+                    let u = dot3_f64(sub3_f64(pc, pa), ab) / ab2;
+                    if u <= 0.0 || u >= 1.0 {
+                        continue;
+                    }
+                    let d = sub3_f64(pc, [pa[0] + ab[0] * u, pa[1] + ab[1] * u, pa[2] + ab[2] * u]);
+                    let d2 = dot3_f64(d, d);
+                    let drop_ok = if ab_open || two_short_open {
+                        d2 < near2 && (two_short_open || d2 <= tight2 || on_rim.get(c as usize) || bc_open || ca_open)
+                    } else {
+                        d2 < near2.min(1e-12)
+                    };
+                    if drop_ok {
+                        is_collinear_cap = true;
+                        drop_cap.push(t);
+                        let mut touch = |u: u32, w: u32, delta: i32| {
+                            let entry = dir_uses.entry((u, w)).or_insert(0);
+                            *entry += delta;
+                            let fwd = *entry;
+                            let rev = dir_uses.get(&(w, u)).copied().unwrap_or(0);
+                            if fwd > rev {
+                                open.insert((u, w));
+                            } else {
+                                open.remove(&(u, w));
+                            }
+                            if rev > fwd {
+                                open.insert((w, u));
+                            } else {
+                                open.remove(&(w, u));
+                            }
+                        };
+                        touch(a, b, -1);
+                        touch(b, c, -1);
+                        touch(c, a, -1);
+                        break;
                     }
                 }
-                if best_v != u32::MAX && best_t > 0.0 {
-                    new_indices.extend_from_slice(&[a, best_v, c, best_v, b, c]);
-                    new_t2f.push(fid);
-                    new_t2f.push(fid);
-                    splits += 1;
-                    split_done = true;
+                if is_collinear_cap {
+                    continue;
+                }
+                let mut best_edge: Option<(bool, bool, f64, f64, [u32; 4])> = None;
+                for k in 0..3 {
+                    let [a, b, c] = [0, 1, 2].map(|i| v[(k + i) % 3]);
+                    if !open.contains(&(a, b)) {
+                        continue;
+                    }
+                    let (pa_f, pb_f, pc_f) = (geom.vertex_pos(a), geom.vertex_pos(b), geom.vertex_pos(c));
+                    let (pa, pb, pc) = (to_f64(pa_f), to_f64(pb_f), to_f64(pc_f));
+                    let ab = sub3_f64(pb, pa);
+                    let ab2 = dot3_f64(ab, ab);
+                    if ab2 < 1e-12 {
+                        continue;
+                    }
+                    let n_orig = cross3_f64(ab, sub3_f64(pc, pa));
+                    let n_orig2 = dot3_f64(n_orig, n_orig);
+                    let qmin = [0, 1, 2].map(|axis| {
+                        let slack = (near * 2.0) as f32 + (pa_f[axis].abs() + pb_f[axis].abs()) * 1e-5;
+                        pa_f[axis].min(pb_f[axis]) - slack
+                    });
+                    let qmax = [0, 1, 2].map(|axis| {
+                        let slack = (near * 2.0) as f32 + (pa_f[axis].abs() + pb_f[axis].abs()) * 1e-5;
+                        pa_f[axis].max(pb_f[axis]) + slack
+                    });
+                    rim_kd.query_aabb(qmin, qmax, &mut cand_verts);
+                    for &mid in &cand_verts {
+                        if mid == a || mid == b || mid == c {
+                            continue;
+                        }
+                        // Manifold orientation invariant: never create an unbalanced duplicate same-direction half-edge
+                        // (allow if the opposite directed edge is currently open and needs cancellation),
+                        // and never split into an interior chord whose directed half-edge already exists.
+                        if (dir_uses.get(&(a, mid)).copied().unwrap_or(0) > 0 && !open.contains(&(mid, a)))
+                            || (dir_uses.get(&(mid, b)).copied().unwrap_or(0) > 0 && !open.contains(&(b, mid)))
+                            || dir_uses.get(&(mid, c)).copied().unwrap_or(0) > 0
+                            || dir_uses.get(&(c, mid)).copied().unwrap_or(0) > 0
+                        {
+                            continue;
+                        }
+                        let pv = to_f64(geom.vertex_pos(mid));
+                        let u = dot3_f64(sub3_f64(pv, pa), ab) / ab2;
+                        if u <= 0.0 || u >= 1.0 {
+                            continue;
+                        }
+                        let d = sub3_f64(pv, [pa[0] + ab[0] * u, pa[1] + ab[1] * u, pa[2] + ab[2] * u]);
+                        let d2 = dot3_f64(d, d);
+                        if d2 >= near2 {
+                            continue;
+                        }
+                        let closes_both = open.contains(&(mid, a)) && open.contains(&(b, mid));
+                        let closes_mate = closes_both || open.contains(&(mid, a)) || open.contains(&(b, mid));
+                        let is_tight = d2 <= tight2;
+                        if n_orig2 > 1e-24 && !(closes_both || (closes_mate && is_tight)) {
+                            let n1 = cross3_f64(sub3_f64(pv, pa), sub3_f64(pc, pa));
+                            let n2 = cross3_f64(sub3_f64(pb, pv), sub3_f64(pc, pv));
+                            let inv_tol = if closes_mate { n_orig2 * 1e-3 } else { 0.0 };
+                            if dot3_f64(n_orig, n1) < -inv_tol || dot3_f64(n_orig, n2) < -inv_tol {
+                                continue;
+                            }
+                        }
+                        let off_middle = (u - 0.5).abs();
+                        let better = match best_edge {
+                            None => true,
+                            Some((b_mate, b_tight, b_d2, b_off, b_split)) => {
+                                if is_tight != b_tight {
+                                    is_tight
+                                } else if closes_mate != b_mate {
+                                    closes_mate
+                                } else if is_tight {
+                                    off_middle < b_off || (off_middle == b_off && mid < b_split[3])
+                                } else {
+                                    d2 < b_d2 || (d2 == b_d2 && (off_middle < b_off || (off_middle == b_off && mid < b_split[3])))
+                                }
+                            }
+                        };
+                        if better {
+                            best_edge = Some((closes_mate, is_tight, d2, off_middle, [a, b, c, mid]));
+                        }
+                    }
+                }
+                if let Some((_, _, _, _, split)) = best_edge {
+                    let [a, b, c, mid] = split;
+                    splits.push((t, split));
+                    // Update directed edge uses and open set live so subsequent triangles in this pass never cross-split.
+                    let mut touch = |u: u32, w: u32, delta: i32| {
+                        let entry = dir_uses.entry((u, w)).or_insert(0);
+                        *entry += delta;
+                        let fwd = *entry;
+                        let rev = dir_uses.get(&(w, u)).copied().unwrap_or(0);
+                        if fwd > rev {
+                            open.insert((u, w));
+                        } else {
+                            open.remove(&(u, w));
+                        }
+                        if rev > fwd {
+                            open.insert((w, u));
+                        } else {
+                            open.remove(&(w, u));
+                        }
+                    };
+                    touch(a, b, -1);
+                    touch(a, mid, 1);
+                    touch(mid, b, 1);
+                    touch(mid, c, 1);
+                    touch(c, mid, 1);
+                }
+            }
+            if splits.is_empty() && drop_cap.is_empty() {
+                break;
+            }
+
+            let mut indices = Vec::with_capacity(geom.tri_indices.len() + splits.len() * 3);
+            let mut faces = Vec::with_capacity(geom.tri_count() + splits.len());
+            let (mut si, mut di, mut done) = (0usize, 0usize, 0usize);
+            while si < splits.len() || di < drop_cap.len() {
+                let next_s = splits.get(si).map_or(usize::MAX, |&(t, _)| t);
+                let next_d = drop_cap.get(di).copied().unwrap_or(usize::MAX);
+                if next_d < next_s {
+                    indices.extend_from_slice(&geom.tri_indices[done * 3..next_d * 3]);
+                    faces.extend((done..next_d).map(|t| geom.face_of_tri(t)));
+                    done = next_d + 1;
+                    di += 1;
+                } else {
+                    let (t, [a, b, c, middle]) = splits[si];
+                    indices.extend_from_slice(&geom.tri_indices[done * 3..t * 3]);
+                    faces.extend((done..t).map(|t| geom.face_of_tri(t)));
+                    indices.extend_from_slice(&[a, middle, c, middle, b, c]);
+                    faces.extend([geom.face_of_tri(t); 2]);
+                    done = t + 1;
+                    si += 1;
+                }
+            }
+            indices.extend_from_slice(&geom.tri_indices[done * 3..]);
+            faces.extend((done..geom.tri_count()).map(|t| geom.face_of_tri(t)));
+            geom.tri_indices = indices;
+            geom.tri_to_face = faces;
+        }
+    }
+
+    // Final seam reconciliation for any remaining microscopic open loops:
+    // 1. Snap 2-open-edge flap tips `(u, a, v)` onto a nearby matching open corner `b` when `(v->b)` and `(b->u)`
+    //    close the exact 4-edge slit without inverting the triangle or creating duplicate half-edges.
+    // 2. Drop detached single-triangle slivers whose all 3 edges are open (0 shared edges with the closed solid).
+    if !open.is_empty() {
+        let touch_edge = |dir_uses: &mut DetHashMap<DirEdge, i32>, open: &mut DetHashSet<DirEdge>, u: u32, w: u32, delta: i32| {
+            let entry = dir_uses.entry((u, w)).or_insert(0);
+            *entry += delta;
+            let fwd = *entry;
+            let rev = dir_uses.get(&(w, u)).copied().unwrap_or(0);
+            if fwd > rev {
+                open.insert((u, w));
+            } else {
+                open.remove(&(u, w));
+            }
+            if rev > fwd {
+                open.insert((w, u));
+            } else {
+                open.remove(&(w, u));
+            }
+        };
+
+        for _ in 0..8 {
+            if open.is_empty() {
+                break;
+            }
+            let mut open_out: DetHashMap<u32, Vec<u32>> = det_map_with_capacity(open.len());
+            for &(u, v) in &open {
+                open_out.entry(u).or_default().push(v);
+            }
+            let mut changed = false;
+            let mut drop_tri = vec![false; geom.tri_count()];
+            for t in 0..geom.tri_count() {
+                let tb = t * 3;
+                let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                let e_open = [
+                    open.contains(&(tri[0], tri[1])),
+                    open.contains(&(tri[1], tri[2])),
+                    open.contains(&(tri[2], tri[0])),
+                ];
+                let n_open = e_open[0] as u8 + e_open[1] as u8 + e_open[2] as u8;
+                if n_open == 3 {
+                    // Isolated 1-triangle sliver with 0 shared edges.
+                    if dir_uses.get(&(tri[1], tri[0])).copied().unwrap_or(0) == 0
+                        && dir_uses.get(&(tri[2], tri[1])).copied().unwrap_or(0) == 0
+                        && dir_uses.get(&(tri[0], tri[2])).copied().unwrap_or(0) == 0
+                    {
+                        touch_edge(&mut dir_uses, &mut open, tri[0], tri[1], -1);
+                        touch_edge(&mut dir_uses, &mut open, tri[1], tri[2], -1);
+                        touch_edge(&mut dir_uses, &mut open, tri[2], tri[0], -1);
+                        drop_tri[t] = true;
+                        changed = true;
+                    }
+                    continue;
+                }
+                if n_open == 2 {
+                    // Rotate so `(u -> a)` and `(a -> v)` are the two open edges.
+                    let (u, a, v) = if e_open[0] && e_open[1] {
+                        (tri[0], tri[1], tri[2])
+                    } else if e_open[1] && e_open[2] {
+                        (tri[1], tri[2], tri[0])
+                    } else {
+                        (tri[2], tri[0], tri[1])
+                    };
+                    let Some(cands_b) = open_out.get(&v) else { continue; };
+                    let (pu, pa, pv) = (
+                        to_f64(geom.vertex_pos(u)),
+                        to_f64(geom.vertex_pos(a)),
+                        to_f64(geom.vertex_pos(v)),
+                    );
+                    let n_old = cross3_f64(sub3_f64(pa, pu), sub3_f64(pv, pu));
+                    let max_d = 0.25 * (dot3_f64(sub3_f64(pa, pu), sub3_f64(pa, pu)).sqrt()
+                        + dot3_f64(sub3_f64(pv, pa), sub3_f64(pv, pa)).sqrt());
+                    let max_d2 = max_d * max_d;
+                    let mut best_b: Option<(f64, u32)> = None;
+                    for &b in cands_b {
+                        if b == u || b == a || b == v {
+                            continue;
+                        }
+                        if !open.contains(&(v, b)) || !open.contains(&(b, u)) {
+                            continue;
+                        }
+                        if dir_uses.get(&(u, b)).copied().unwrap_or(0) > 0
+                            || dir_uses.get(&(b, v)).copied().unwrap_or(0) > 0
+                        {
+                            continue;
+                        }
+                        let pb = to_f64(geom.vertex_pos(b));
+                        let d = sub3_f64(pb, pa);
+                        let d2 = dot3_f64(d, d);
+                        if d2 > max_d2 {
+                            continue;
+                        }
+                        let n_new = cross3_f64(sub3_f64(pb, pu), sub3_f64(pv, pu));
+                        if dot3_f64(n_old, n_new) <= 0.0 {
+                            continue;
+                        }
+                        if best_b.is_none_or(|(bd2, _)| d2 < bd2) {
+                            best_b = Some((d2, b));
+                        }
+                    }
+                    if let Some((_, b)) = best_b {
+                        touch_edge(&mut dir_uses, &mut open, u, a, -1);
+                        touch_edge(&mut dir_uses, &mut open, a, v, -1);
+                        touch_edge(&mut dir_uses, &mut open, u, b, 1);
+                        touch_edge(&mut dir_uses, &mut open, b, v, 1);
+                        geom.tri_indices[tb] = u;
+                        geom.tri_indices[tb + 1] = b;
+                        geom.tri_indices[tb + 2] = v;
+                        changed = true;
+                    }
+                }
+            }
+            if drop_tri.iter().any(|&d| d) {
+                let mut indices = Vec::with_capacity(geom.tri_indices.len());
+                let mut faces = Vec::with_capacity(geom.tri_count());
+                for t in 0..geom.tri_count() {
+                    if !drop_tri[t] {
+                        let tb = t * 3;
+                        indices.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                        faces.push(geom.face_of_tri(t));
+                    }
+                }
+                geom.tri_indices = indices;
+                geom.tri_to_face = faces;
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 3. Close any remaining microscopic seam-slit loops (3..=16 edges) via minimum-area ear capping.
+        //    Handles pinched figure-8 boundaries by extracting simple sub-cycles at the first repeated vertex.
+        //    Only caps thin slits whose ear triangles have microscopic altitude (<= 5e-4), preserving any
+        //    genuinely open non-manifold/open-shell input boundaries.
+        if !open.is_empty() {
+            const MAX_SLIT_ALT: f64 = 5e-4;
+            const MAX_SLIT_ALT2: f64 = MAX_SLIT_ALT * MAX_SLIT_ALT;
+            let mut extra_tris: Vec<[u32; 3]> = Vec::new();
+            for _round in 0..8 {
+                if open.is_empty() {
+                    break;
+                }
+                let mut open_out: DetHashMap<u32, Vec<u32>> = det_map_with_capacity(open.len());
+                for &(u, v) in &open {
+                    open_out.entry(u).or_default().push(v);
+                }
+                let mut visited: DetHashSet<DirEdge> = crate::det_hash::det_set_with_capacity(open.len());
+                let mut open_list: Vec<DirEdge> = open.iter().copied().collect();
+                open_list.sort_unstable();
+                let mut round_added = 0usize;
+                for (u0, v0) in open_list {
+                    if !open.contains(&(u0, v0)) || !visited.insert((u0, v0)) {
+                        continue;
+                    }
+                    let mut path = vec![u0, v0];
+                    let mut cur = v0;
+                    let mut simple_ring: Option<Vec<u32>> = None;
+                    for _ in 0..32 {
+                        let Some(next) = open_out
+                            .get(&cur)
+                            .and_then(|ns| ns.iter().copied().find(|&w| open.contains(&(cur, w)) && !visited.contains(&(cur, w))))
+                        else {
+                            break;
+                        };
+                        visited.insert((cur, next));
+                        if let Some(pos) = path.iter().position(|&x| x == next) {
+                            let sub = path[pos..].to_vec();
+                            if (3..=16).contains(&sub.len()) {
+                                simple_ring = Some(sub);
+                            }
+                            break;
+                        }
+                        path.push(next);
+                        cur = next;
+                    }
+                    let Some(ring) = simple_ring else {
+                        continue;
+                    };
+                    // Tentatively ear-clip the simple loop from smallest-altitude ears first; commit only if the entire loop closes cleanly!
+                    let mut local_ring = ring;
+                    let mut planned: Vec<[u32; 3]> = Vec::with_capacity(local_ring.len() - 2);
+                    let mut local_added: DetHashSet<DirEdge> = DetHashSet::default();
+                    let can_use_dir = |a: u32, b: u32, dir_uses: &DetHashMap<DirEdge, i32>, open: &DetHashSet<DirEdge>, local_added: &DetHashSet<DirEdge>| -> bool {
+                        if local_added.contains(&(a, b)) {
+                            return false;
+                        }
+                        dir_uses.get(&(a, b)).copied().unwrap_or(0) == 0 || open.contains(&(b, a))
+                    };
+                    let mut ok = true;
+                    while local_ring.len() > 3 {
+                        let m = local_ring.len();
+                        let mut best: Option<(f64, usize)> = None;
+                        for i in 0..m {
+                            let prev = local_ring[(i + m - 1) % m];
+                            let mid = local_ring[i];
+                            let next = local_ring[(i + 1) % m];
+                            if prev == next || prev == mid || mid == next {
+                                continue;
+                            }
+                            // Adding triangle `(next, mid, prev)` adds edges `(next->mid)`, `(mid->prev)`, `(prev->next)`.
+                            if !can_use_dir(next, mid, &dir_uses, &open, &local_added)
+                                || !can_use_dir(mid, prev, &dir_uses, &open, &local_added)
+                                || !can_use_dir(prev, next, &dir_uses, &open, &local_added)
+                            {
+                                continue;
+                            }
+                            let (pp, pm, pn) = (
+                                to_f64(geom.vertex_pos(prev)),
+                                to_f64(geom.vertex_pos(mid)),
+                                to_f64(geom.vertex_pos(next)),
+                            );
+                            let e0 = sub3_f64(pm, pp);
+                            let e1 = sub3_f64(pn, pm);
+                            let e2 = sub3_f64(pp, pn);
+                            let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
+                            if max_e2 <= 1e-24 {
+                                continue;
+                            }
+                            let cr = cross3_f64(e0, sub3_f64(pn, pp));
+                            let alt2 = dot3_f64(cr, cr) / max_e2;
+                            if alt2 <= MAX_SLIT_ALT2 && best.is_none_or(|(b_alt2, _)| alt2 < b_alt2) {
+                                best = Some((alt2, i));
+                            }
+                        }
+                        let Some((_, bi)) = best else {
+                            ok = false;
+                            break;
+                        };
+                        let prev = local_ring[(bi + m - 1) % m];
+                        let mid = local_ring[bi];
+                        let next = local_ring[(bi + 1) % m];
+                        planned.push([next, mid, prev]);
+                        local_added.insert((next, mid));
+                        local_added.insert((mid, prev));
+                        local_added.insert((prev, next));
+                        local_ring.remove(bi);
+                    }
+                    if ok && local_ring.len() == 3 {
+                        let [a, b, c] = [local_ring[0], local_ring[1], local_ring[2]];
+                        if a != b && b != c && c != a
+                            && can_use_dir(c, b, &dir_uses, &open, &local_added)
+                            && can_use_dir(b, a, &dir_uses, &open, &local_added)
+                            && can_use_dir(a, c, &dir_uses, &open, &local_added)
+                        {
+                            let (pa, pb, pc) = (
+                                to_f64(geom.vertex_pos(a)),
+                                to_f64(geom.vertex_pos(b)),
+                                to_f64(geom.vertex_pos(c)),
+                            );
+                            let e0 = sub3_f64(pb, pa);
+                            let e1 = sub3_f64(pc, pb);
+                            let e2 = sub3_f64(pa, pc);
+                            let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
+                            let cr = cross3_f64(e0, sub3_f64(pc, pa));
+                            let alt2 = if max_e2 > 1e-24 { dot3_f64(cr, cr) / max_e2 } else { 0.0 };
+                            if alt2 <= MAX_SLIT_ALT2 {
+                                planned.push([c, b, a]);
+                                for tri in planned {
+                                    touch_edge(&mut dir_uses, &mut open, tri[0], tri[1], 1);
+                                    touch_edge(&mut dir_uses, &mut open, tri[1], tri[2], 1);
+                                    touch_edge(&mut dir_uses, &mut open, tri[2], tri[0], 1);
+                                    extra_tris.push(tri);
+                                    round_added += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if round_added == 0 {
                     break;
                 }
             }
-            if !split_done {
-                new_indices.extend_from_slice(&vs);
-                new_t2f.push(fid);
+            let fallback_face = geom.tri_to_face.first().copied().unwrap_or(0);
+            for [a, b, c] in extra_tris {
+                geom.tri_indices.extend_from_slice(&[a, b, c]);
+                geom.tri_to_face.push(fallback_face);
             }
         }
-        if splits == 0 {
-            break;
-        }
-        geom.tri_indices = new_indices;
-        geom.tri_to_face = new_t2f;
     }
 }
 
@@ -402,9 +1019,10 @@ fn extract_tris(geom: &GeometryStore) -> Vec<Tri3> {
         let b = geom.tri_indices[tb + 1] as usize;
         let c = geom.tri_indices[tb + 2] as usize;
         out.push(Tri3 {
-            a: [geom.px[a], geom.py[a], geom.pz[a]],
-            b: [geom.px[b], geom.py[b], geom.pz[b]],
-            c: [geom.px[c], geom.py[c], geom.pz[c]],
+            a: [geom.px[a] as f64, geom.py[a] as f64, geom.pz[a] as f64],
+            b: [geom.px[b] as f64, geom.py[b] as f64, geom.pz[b] as f64],
+            c: [geom.px[c] as f64, geom.py[c] as f64, geom.pz[c] as f64],
+            from: t as u32,
         });
     }
     out
@@ -421,167 +1039,181 @@ fn aabbs_overlap(a: Aabb, b: Aabb) -> bool {
 }
 
 /// Splits triangles in `src` along intersection planes of AABB-overlapping triangles in `other`,
-/// accelerated via a 3D uniform spatial grid over `other` (eliminates O(N*M) all-pairs AABB scans!).
+/// reusing `other_bvh` (`RayBvh::query_aabb`) for exact O(N log M) overlap lookup with zero grid or per-thread stamp allocations.
+#[allow(clippy::too_many_arguments)]
 fn split_mesh_against(
     src: &[Tri3],
     src_bbs: &[Aabb],
+    src_normals: &[[f64; 3]],
     other: &[Tri3],
     other_bbs: &[Aabb],
+    other_normals: &[[f64; 3]],
+    other_bvh: &RayBvh,
     other_total_bb: Aabb,
-) -> Vec<Tri3> {
-    let mut out = Vec::with_capacity(src.len() * 2);
+) -> Vec<(Tri3, bool)> {
+    const PLANE_EPS: f64 = 1e-9;
     if other.is_empty() {
-        out.extend_from_slice(src);
-        return out;
+        return src.iter().map(|&t| (t, false)).collect();
     }
-    // Build a fast 16x16x16 spatial cell grid over `other` when `other.len() >= 32`.
-    const G: usize = 16;
-    let use_grid = other.len() >= 32;
-    let ext = [
-        (other_total_bb.max[0] - other_total_bb.min[0]).max(1e-5),
-        (other_total_bb.max[1] - other_total_bb.min[1]).max(1e-5),
-        (other_total_bb.max[2] - other_total_bb.min[2]).max(1e-5),
-    ];
-    let inv_cell = [G as f32 / ext[0], G as f32 / ext[1], G as f32 / ext[2]];
-    let mut grid: Vec<Vec<usize>> = if use_grid { vec![Vec::new(); G * G * G] } else { Vec::new() };
-    if use_grid {
-        for (oi, bb) in other_bbs.iter().enumerate() {
-            let x0 = (((bb.min[0] - other_total_bb.min[0]) * inv_cell[0]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let x1 = (((bb.max[0] - other_total_bb.min[0]) * inv_cell[0]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let y0 = (((bb.min[1] - other_total_bb.min[1]) * inv_cell[1]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let y1 = (((bb.max[1] - other_total_bb.min[1]) * inv_cell[1]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let z0 = (((bb.min[2] - other_total_bb.min[2]) * inv_cell[2]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let z1 = (((bb.max[2] - other_total_bb.min[2]) * inv_cell[2]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            for z in z0..=z1 {
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        grid[(z * G + y) * G + x].push(oi);
-                    }
-                }
-            }
-        }
-    }
+    let use_bvh = other.len() >= 32 && other_bvh.is_valid();
 
-    let mut work: Vec<Tri3> = Vec::with_capacity(16);
-    let mut next_work: Vec<Tri3> = Vec::with_capacity(16);
-    let mut cand_stamp = if use_grid { vec![0u32; other.len()] } else { Vec::new() };
-    let mut cands: Vec<usize> = Vec::with_capacity(64);
-    let mut stamp = 0u32;
+    let per_part = src.len().div_ceil(32).max(1024);
+    map_parts(src.len(), per_part, |range| {
+        let mut out: Vec<(Tri3, bool)> = Vec::with_capacity(range.len() * 2);
+        let mut work: Vec<Tri3> = Vec::with_capacity(16);
+        let mut next_work: Vec<Tri3> = Vec::with_capacity(16);
+        let mut cands: Vec<u32> = Vec::with_capacity(64);
 
-    for (si, &tri) in src.iter().enumerate() {
-        let sbb = src_bbs[si];
-        if !aabbs_overlap(sbb, other_total_bb) {
-            out.push(tri);
-            continue;
-        }
-        work.clear();
-        work.push(tri);
-
-        cands.clear();
-        if use_grid {
-            stamp = stamp.wrapping_add(1).max(1);
-            let x0 = (((sbb.min[0] - other_total_bb.min[0]) * inv_cell[0]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let x1 = (((sbb.max[0] - other_total_bb.min[0]) * inv_cell[0]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let y0 = (((sbb.min[1] - other_total_bb.min[1]) * inv_cell[1]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let y1 = (((sbb.max[1] - other_total_bb.min[1]) * inv_cell[1]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let z0 = (((sbb.min[2] - other_total_bb.min[2]) * inv_cell[2]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            let z1 = (((sbb.max[2] - other_total_bb.min[2]) * inv_cell[2]).floor() as i32).clamp(0, G as i32 - 1) as usize;
-            for z in z0..=z1 {
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        for &oi in &grid[(z * G + y) * G + x] {
-                            if cand_stamp[oi] != stamp {
-                                cand_stamp[oi] = stamp;
-                                cands.push(oi);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            cands.extend(0..other.len());
-        }
-
-        for &oi in &cands {
-            if !aabbs_overlap(sbb, other_bbs[oi]) {
+        for (si, &tri) in src.iter().enumerate().take(range.end).skip(range.start) {
+            let sbb = src_bbs[si];
+            if !aabbs_overlap(sbb, other_total_bb) {
+                out.push((tri, false));
                 continue;
             }
-            let otri = other[oi];
-            let pn = otri.normal();
-            let po = otri.a;
-            let tn = tri.normal();
-            let od0 = dot3(sub3(otri.a, tri.a), tn);
-            let od1 = dot3(sub3(otri.b, tri.a), tn);
-            let od2 = dot3(sub3(otri.c, tri.a), tn);
-            if (od0 > 1e-5 && od1 > 1e-5 && od2 > 1e-5) || (od0 < -1e-5 && od1 < -1e-5 && od2 < -1e-5) {
-                continue;
+            let tn = src_normals[si];
+            work.clear();
+            work.push(tri);
+
+            cands.clear();
+            if use_bvh {
+                let qmin = [sbb.min[0] - 1e-5, sbb.min[1] - 1e-5, sbb.min[2] - 1e-5];
+                let qmax = [sbb.max[0] + 1e-5, sbb.max[1] + 1e-5, sbb.max[2] + 1e-5];
+                other_bvh.query_aabb(qmin, qmax, &mut cands);
+                cands.sort_unstable();
+            } else {
+                cands.extend(0..other.len() as u32);
             }
 
-            next_work.clear();
-            for &sub in &work {
-                if !aabbs_overlap(sub.aabb(), other_bbs[oi]) {
-                    next_work.push(sub);
+            let mut near_other = false;
+            for &oi_u32 in &cands {
+                let oi = oi_u32 as usize;
+                if !aabbs_overlap(sbb, other_bbs[oi]) {
                     continue;
                 }
-                split_tri_by_plane(sub, po, pn, &mut next_work);
+                near_other = true;
+                let otri = other[oi];
+                let od = [otri.a, otri.b, otri.c].map(|p| dot3_f64(sub3_f64(p, tri.a), tn));
+                if od.iter().all(|&d| d > PLANE_EPS) || od.iter().all(|&d| d < -PLANE_EPS) {
+                    continue;
+                }
+                let pn = other_normals[oi];
+                let td = [tri.a, tri.b, tri.c].map(|p| dot3_f64(sub3_f64(p, otri.a), pn));
+                if td.iter().all(|&d| d > PLANE_EPS) || td.iter().all(|&d| d < -PLANE_EPS) {
+                    continue;
+                }
+                // Where the other triangle meets the plane of this one: a piece beyond is not cut by it.
+                let line = cross3_f64(tn, pn);
+                let line_len = dot3_f64(line, line).sqrt();
+                if line_len < 1e-12 {
+                    continue;
+                }
+                let reach = span_on_plane([otri.a, otri.b, otri.c], od, line);
+                // A single-point tangent touch has zero segment length on this plane and must not slice the face.
+                if !reach[0].is_finite() || reach[1] - reach[0] <= 1e-7 * line_len {
+                    continue;
+                }
+                let slack = 1e-4 * line_len;
+
+                next_work.clear();
+                if work.len() == 1 {
+                    let sub = work[0];
+                    let own = span_on_plane([sub.a, sub.b, sub.c], td, line);
+                    if own[0] <= reach[1] + slack && reach[0] <= own[1] + slack {
+                        split_tri_by_plane_with_d(sub, td, &mut next_work);
+                    } else {
+                        next_work.push(sub);
+                    }
+                } else {
+                    for &sub in &work {
+                        if aabbs_overlap(sub.aabb(), other_bbs[oi]) {
+                            let d = [sub.a, sub.b, sub.c].map(|p| dot3_f64(sub3_f64(p, otri.a), pn));
+                            let own = span_on_plane([sub.a, sub.b, sub.c], d, line);
+                            if own[0] <= reach[1] + slack && reach[0] <= own[1] + slack {
+                                split_tri_by_plane_with_d(sub, d, &mut next_work);
+                                continue;
+                            }
+                        }
+                        next_work.push(sub);
+                    }
+                }
+                std::mem::swap(&mut work, &mut next_work);
             }
-            std::mem::swap(&mut work, &mut next_work);
-            if work.len() > 256 {
-                break;
-            }
+            out.extend(work.iter().map(|&t| (t, near_other)));
         }
-        out.extend_from_slice(&work);
-    }
-    out
+        out
+    })
 }
 
-/// Splits a triangle cleanly into 1, 2, or 3 sub-triangles along plane `(po, pn)` if it crosses the plane.
-fn split_tri_by_plane(tri: Tri3, po: [f32; 3], pn: [f32; 3], out: &mut Vec<Tri3>) {
-    let eps = 1e-5f32;
+/// How far along `line` the triangle `pts` meets a plane that its corners are `d` away from.
+fn span_on_plane(pts: [[f64; 3]; 3], d: [f64; 3], line: [f64; 3]) -> [f64; 2] {
+    const PLANE_EPS: f64 = 1e-9;
+    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut add = |x: f64| span = [span[0].min(x), span[1].max(x)];
+    let along = pts.map(|p| dot3_f64(p, line));
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if d[i].abs() <= PLANE_EPS {
+            add(along[i]);
+        }
+        if (d[i] > 0.0) != (d[j] > 0.0) {
+            add(along[i] + (along[j] - along[i]) * (d[i] / (d[i] - d[j])));
+        }
+    }
+    span
+}
+
+/// Splits a triangle cleanly into 1, 2, or 3 sub-triangles along a plane given precomputed signed corner distances `d`.
+fn split_tri_by_plane_with_d(tri: Tri3, d: [f64; 3], out: &mut Vec<Tri3>) {
+    const EPS: f64 = 1e-9;
     let pts = [tri.a, tri.b, tri.c];
-    let d = [
-        dot3(sub3(pts[0], po), pn),
-        dot3(sub3(pts[1], po), pn),
-        dot3(sub3(pts[2], po), pn),
-    ];
-    let pos_cnt = d.iter().filter(|&&x| x > eps).count();
-    let neg_cnt = d.iter().filter(|&&x| x < -eps).count();
+    let pos_cnt = (d[0] > EPS) as u8 + (d[1] > EPS) as u8 + (d[2] > EPS) as u8;
+    let neg_cnt = (d[0] < -EPS) as u8 + (d[1] < -EPS) as u8 + (d[2] < -EPS) as u8;
     if pos_cnt == 0 || neg_cnt == 0 {
         out.push(tri);
         return;
     }
 
-    // Collect polygons on the positive (`>= 0`) and negative (`<= 0`) sides via Sutherland-Hodgman!
-    let mut front = Vec::with_capacity(4);
-    let mut back = Vec::with_capacity(4);
+    // Collect polygons on the positive (`>= 0`) and negative (`<= 0`) sides via Sutherland-Hodgman on stack arrays.
+    let mut front = [[0.0f64; 3]; 5];
+    let mut front_n = 0usize;
+    let mut back = [[0.0f64; 3]; 5];
+    let mut back_n = 0usize;
     for i in 0..3 {
         let j = (i + 1) % 3;
         let pi = pts[i];
         let pj = pts[j];
         let di = d[i];
         let dj = d[j];
-        if di >= -eps {
-            front.push(pi);
+        if di >= -EPS {
+            front[front_n] = pi;
+            front_n += 1;
         }
-        if di <= eps {
-            back.push(pi);
+        if di <= EPS {
+            back[back_n] = pi;
+            back_n += 1;
         }
-        if (di > eps && dj < -eps) || (di < -eps && dj > eps) {
+        if (di > EPS && dj < -EPS) || (di < -EPS && dj > EPS) {
             let t = di / (di - dj);
             let m = [
                 pi[0] + (pj[0] - pi[0]) * t,
                 pi[1] + (pj[1] - pi[1]) * t,
                 pi[2] + (pj[2] - pi[2]) * t,
             ];
-            front.push(m);
-            back.push(m);
+            front[front_n] = m;
+            front_n += 1;
+            back[back_n] = m;
+            back_n += 1;
         }
     }
-    for poly in [&front, &back] {
-        if poly.len() >= 3 {
-            for k in 1..(poly.len() - 1) {
-                let t = Tri3 { a: poly[0], b: poly[k], c: poly[k + 1] };
-                if t.area_sq() > 1e-14 {
+    for (poly, len) in [(&front, front_n), (&back, back_n)] {
+        if len >= 3 {
+            for k in 1..(len - 1) {
+                let t = Tri3 { a: poly[0], b: poly[k], c: poly[k + 1], from: tri.from };
+                let e0 = sub3_f64(t.b, t.a);
+                let e1 = sub3_f64(t.c, t.b);
+                let e2 = sub3_f64(t.a, t.c);
+                let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
+                if t.area_sq() > 1e-24 && 4.0 * t.area_sq() > max_e2 * 1e-16 {
                     out.push(t);
                 }
             }
@@ -589,37 +1221,32 @@ fn split_tri_by_plane(tri: Tri3, po: [f32; 3], pn: [f32; 3], out: &mut Vec<Tri3>
     }
 }
 
-/// Robust inside/outside classification using 3 irrational-direction parity rays via quantized AVX2 `RayBvh`.
-fn point_inside_mesh(geom: &GeometryStore, bvh: &RayBvh, p: [f32; 3], bb: Aabb) -> bool {
-    if p[0] < bb.min[0] - 1e-5
-        || p[0] > bb.max[0] + 1e-5
-        || p[1] < bb.min[1] - 1e-5
-        || p[1] > bb.max[1] + 1e-5
-        || p[2] < bb.min[2] - 1e-5
-        || p[2] > bb.max[2] + 1e-5
+/// Robust inside/outside classification using 3 irrational-direction single-pass `f64` parity rays via `RayBvh`.
+fn point_inside_mesh(bvh: &RayBvh, p: [f64; 3], bb: Aabb) -> bool {
+    if p[0] < bb.min[0] as f64 - 1e-5
+        || p[0] > bb.max[0] as f64 + 1e-5
+        || p[1] < bb.min[1] as f64 - 1e-5
+        || p[1] > bb.max[1] as f64 + 1e-5
+        || p[2] < bb.min[2] as f64 - 1e-5
+        || p[2] > bb.max[2] as f64 + 1e-5
     {
         return false;
     }
-    const DIRS: [[f32; 3]; 3] = [
-        [0.857_492_9, 0.342_997_2, 0.383_482_5],
-        [-0.316_227_8, 0.894_427_2, 0.316_227_8],
-        [0.267_261_2, -0.534_522_5, 0.801_783_7],
+    const DIRS: [[f64; 3]; 3] = [
+        [0.857_492_925_712_544_1, 0.342_997_170_285_017_64, 0.383_482_494_423_685_2],
+        [-0.316_227_766_016_837_94, 0.894_427_190_999_915_9, 0.316_227_766_016_837_94],
+        [0.267_261_241_912_424_4, -0.534_522_483_824_848_8, 0.801_783_725_737_273_2],
     ];
     let mut inside_votes = 0u32;
-    for &dir in &DIRS {
-        let mut hits = 0u32;
-        let mut cur = p;
-        for _ in 0..64 {
-            if let Some(h) = bvh.raycast(geom, cur, dir, 1e6) {
-                hits += 1;
-                let step = h.t + 1e-4;
-                cur = [cur[0] + dir[0] * step, cur[1] + dir[1] * step, cur[2] + dir[2] * step];
-            } else {
-                break;
-            }
-        }
+    for (ri, &dir) in DIRS.iter().enumerate() {
+        let hits = bvh.count_ray_hits_f64(p, dir);
         if (hits & 1) == 1 {
             inside_votes += 1;
+            if inside_votes == 2 {
+                return true;
+            }
+        } else if ri == 1 && inside_votes == 0 {
+            return false;
         }
     }
     inside_votes >= 2
@@ -643,7 +1270,12 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[inline]
 fn norm3(a: [f32; 3]) -> [f32; 3] {
     let l = dot3(a, a).sqrt();
-    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+    if l > 1e-12 {
+        let inv = 1.0 / l;
+        [a[0] * inv, a[1] * inv, a[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
 }
 
 // ============================================================================
@@ -651,33 +1283,7 @@ fn norm3(a: [f32; 3]) -> [f32; 3] {
 // ============================================================================
 
 fn build_mesh_from_tris(name: &str, tris: &[Tri3]) -> Mesh {
-    let weld_eps = 1e-4f32;
-    let inv_eps = 1.0 / weld_eps;
-    let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(tris.len());
-    let mut ng = GeometryStore::with_capacity(tris.len(), tris.len());
-    let mut get_v = |ng: &mut GeometryStore, p: [f32; 3]| -> u32 {
-        let key = (
-            (p[0] * inv_eps).round() as i32,
-            (p[1] * inv_eps).round() as i32,
-            (p[2] * inv_eps).round() as i32,
-        );
-        if let Some(&id) = weld_map.get(&key) {
-            return id;
-        }
-        let id = ng.push_vertex(p);
-        weld_map.insert(key, id);
-        id
-    };
-    for (fi, t) in tris.iter().enumerate() {
-        let ia = get_v(&mut ng, t.a);
-        let ib = get_v(&mut ng, t.b);
-        let ic = get_v(&mut ng, t.c);
-        if ia != ib && ib != ic && ic != ia {
-            ng.push_triangle(ia, ib, ic, fi as u32);
-        }
-    }
-    ng.recompute_normals_full();
-    ng.recompute_aabb();
+    let (ng, _) = weld_tris(tris);
     let mut pos = Vec::with_capacity(ng.vertex_count() * 3);
     for i in 0..ng.vertex_count() {
         pos.push(ng.px[i]);
@@ -775,7 +1381,7 @@ fn chain_segments_into_loops(segs: &[([f32; 3], [f32; 3])]) -> Vec<Vec<[f32; 3]>
     let qkey = |p: [f32; 3]| -> (i32, i32, i32) {
         ((p[0] * inv_eps).round() as i32, (p[1] * inv_eps).round() as i32, (p[2] * inv_eps).round() as i32)
     };
-    let mut adj: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(segs.len());
+    let mut adj: DetHashMap<(i32, i32, i32), Vec<usize>> = det_map_with_capacity(segs.len());
     for (idx, &(a, _)) in segs.iter().enumerate() {
         adj.entry(qkey(a)).or_default().push(idx);
     }
@@ -1024,7 +1630,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
                     }
                 }
                 if !has_inner {
-                    let t = Tri3 { a: ring3[i_prev], b: ring3[i_cur], c: ring3[i_next] };
+                    let t = Tri3 { a: to_f64(ring3[i_prev]), b: to_f64(ring3[i_cur]), c: to_f64(ring3[i_next]), from: NONE };
                     if t.area_sq() > 1e-14 {
                         out.push(if flip_winding { t.flipped() } else { t });
                     }
@@ -1044,7 +1650,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
                     idx.remove(k);
                 } else {
                     for k in 1..(idx.len() - 1) {
-                        let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[k]], c: ring3[idx[k + 1]] };
+                        let t = Tri3 { a: to_f64(ring3[idx[0]]), b: to_f64(ring3[idx[k]]), c: to_f64(ring3[idx[k + 1]]), from: NONE };
                         if t.area_sq() > 1e-14 {
                             out.push(if flip_winding { t.flipped() } else { t });
                         }
@@ -1055,7 +1661,7 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
             }
         }
         if idx.len() == 3 {
-            let t = Tri3 { a: ring3[idx[0]], b: ring3[idx[1]], c: ring3[idx[2]] };
+            let t = Tri3 { a: to_f64(ring3[idx[0]]), b: to_f64(ring3[idx[1]]), c: to_f64(ring3[idx[2]]), from: NONE };
             if t.area_sq() > 1e-14 {
                 out.push(if flip_winding { t.flipped() } else { t });
             }
@@ -1157,23 +1763,23 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
         // Positive half cap faces `-pn` (flip_winding = true); Negative half cap faces `+pn` (flip_winding = false)!
         for ct in triangulate_planar_loops_with_holes(&loops, pn, true) {
             pos_tris.push([
-                AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] },
             ]);
         }
         for ct in triangulate_planar_loops_with_holes(&loops, pn, false) {
             neg_tris.push([
-                AttrVert { p: ct.a, uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: ct.b, uv: [0.0, 0.0], col: [1.0; 4] },
-                AttrVert { p: ct.c, uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] },
+                AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] },
             ]);
         }
     }
 
     let build_half = |name: String, tris: &[[AttrVert; 3]]| -> Mesh {
         let inv_eps = 1.0 / 1e-4f32;
-        let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(tris.len());
+        let mut map: DetHashMap<(i32, i32, i32), u32> = det_map_with_capacity(tris.len());
         let mut pos = Vec::with_capacity(tris.len() * 3);
         let mut uvs = Vec::with_capacity(tris.len());
         let mut cols = Vec::with_capacity(tris.len());
@@ -1439,10 +2045,10 @@ pub fn line_drill_hole(mesh: &mut Mesh, line: InfiniteLine, radius: f32, segment
     }
     for i in 0..segs {
         let j = (i + 1) % segs;
-        tris.push(Tri3 { a: ring0[i], b: ring0[j], c: ring1[j] });
-        tris.push(Tri3 { a: ring0[i], b: ring1[j], c: ring1[i] });
-        tris.push(Tri3 { a: p0, b: ring0[j], c: ring0[i] });
-        tris.push(Tri3 { a: p1, b: ring1[i], c: ring1[j] });
+        tris.push(Tri3 { a: to_f64(ring0[i]), b: to_f64(ring0[j]), c: to_f64(ring1[j]), from: NONE });
+        tris.push(Tri3 { a: to_f64(ring0[i]), b: to_f64(ring1[j]), c: to_f64(ring1[i]), from: NONE });
+        tris.push(Tri3 { a: to_f64(p0), b: to_f64(ring0[j]), c: to_f64(ring0[i]), from: NONE });
+        tris.push(Tri3 { a: to_f64(p1), b: to_f64(ring1[i]), c: to_f64(ring1[j]), from: NONE });
     }
     let cyl = build_mesh_from_tris("DrillCylinder", &tris);
     let res = mesh_boolean(
@@ -1457,4 +2063,189 @@ pub fn line_drill_hole(mesh: &mut Mesh, line: InfiniteLine, radius: f32, segment
     );
     mesh.ray_bvh.invalidate();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::{make_cube, make_torus, make_uv_sphere};
+
+    fn transform_geom(g: &mut GeometryStore, ry: f32, rx: f32, shift: [f32; 3]) {
+        let (sy, cy) = ry.sin_cos();
+        let (sx, cx) = rx.sin_cos();
+        for v in 0..g.vertex_count() {
+            let (x0, y0, z0) = (g.px[v], g.py[v], g.pz[v]);
+            // Turn about y then about x, then shift.
+            let (x1, y1, z1) = (x0 * cy + z0 * sy, y0, -x0 * sy + z0 * cy);
+            let (x2, y2, z2) = (x1, y1 * cx - z1 * sx, y1 * sx + z1 * cx);
+            g.px[v] = x2 + shift[0];
+            g.py[v] = y2 + shift[1];
+            g.pz[v] = z2 + shift[2];
+        }
+        g.recompute_normals_full();
+        g.recompute_aabb();
+    }
+
+    fn assert_watertight_manifold(geom: &GeometryStore, label: &str) {
+        assert!(geom.tri_count() >= 4, "{label}: empty boolean result");
+        let mut dir_counts: DetHashMap<(u32, u32), i32> = DetHashMap::default();
+        let mut undir_counts: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+        let mut vol6 = 0.0f64;
+        for t in geom.tri_indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]];
+            let pa = to_f64(geom.vertex_pos(a));
+            let pb = to_f64(geom.vertex_pos(b));
+            let pc = to_f64(geom.vertex_pos(c));
+            vol6 += dot3_f64(pa, cross3_f64(pb, pc));
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if u < v {
+                    *dir_counts.entry((u, v)).or_insert(0) += 1;
+                } else {
+                    *dir_counts.entry((v, u)).or_insert(0) -= 1;
+                }
+                *undir_counts.entry((u.min(v), u.max(v))).or_insert(0) += 1;
+            }
+        }
+        let open_directed = dir_counts.values().filter(|&&c| c != 0).count();
+        let non_manifold = undir_counts.values().filter(|&&c| c != 2).count();
+        assert_eq!(open_directed, 0, "{label}: {open_directed} open directed edges");
+        assert_eq!(non_manifold, 0, "{label}: {non_manifold} non-manifold edges");
+        assert!(vol6 > 0.0, "{label}: non-positive enclosed volume {}", vol6 / 6.0);
+    }
+
+    #[test]
+    fn cube_uv_sphere_boolean_is_watertight_across_40_offsets() {
+        for (op_name, op) in [
+            ("union", BooleanOp::Union),
+            ("difference", BooleanOp::Difference),
+            ("intersect", BooleanOp::Intersect),
+        ] {
+            for i in 0..40usize {
+                let mut a = make_cube(2.0);
+                let mut b = make_uv_sphere(1.0, 32, 16);
+                let dx = 0.5 + 0.013 * i as f32;
+                let dy = 0.007 * (i % 7) as f32;
+                let dz = 0.011 * (i % 5) as f32;
+                for v in 0..b.geom.vertex_count() {
+                    b.geom.px[v] += dx;
+                    b.geom.py[v] += dy;
+                    b.geom.pz[v] += dz;
+                }
+                b.geom.recompute_aabb();
+                mesh_boolean(
+                    &mut a.geom,
+                    &mut a.topo,
+                    &mut a.attrs,
+                    &mut a.pbvh,
+                    &mut a.dirty,
+                    None,
+                    &b.geom,
+                    op,
+                );
+                assert_watertight_manifold(&a.geom, &format!("{op_name} i={i}"));
+            }
+        }
+    }
+
+    #[test]
+    fn coplanar_cubes_and_offset_spheres_booleans_are_watertight() {
+        for (op_name, op) in [
+            ("union", BooleanOp::Union),
+            ("difference", BooleanOp::Difference),
+            ("intersect", BooleanOp::Intersect),
+        ] {
+            // Coplanar overlapping cubes (sharing top, bottom, front, back planes).
+            let mut ca = make_cube(2.0);
+            let mut cb = make_cube(2.0);
+            for v in 0..cb.geom.vertex_count() {
+                cb.geom.px[v] += 1.0;
+            }
+            cb.geom.recompute_aabb();
+            mesh_boolean(&mut ca.geom, &mut ca.topo, &mut ca.attrs, &mut ca.pbvh, &mut ca.dirty, None, &cb.geom, op);
+            assert_watertight_manifold(&ca.geom, &format!("coplanar cubes {op_name}"));
+
+            // Overlapping UV spheres.
+            let mut sa = make_uv_sphere(1.0, 24, 12);
+            let mut sb = make_uv_sphere(1.0, 24, 12);
+            for v in 0..sb.geom.vertex_count() {
+                sb.geom.px[v] += 0.73;
+                sb.geom.py[v] += 0.19;
+                sb.geom.pz[v] -= 0.11;
+            }
+            sb.geom.recompute_aabb();
+            mesh_boolean(&mut sa.geom, &mut sa.topo, &mut sa.attrs, &mut sa.pbvh, &mut sa.dirty, None, &sb.geom, op);
+            assert_watertight_manifold(&sa.geom, &format!("offset spheres {op_name}"));
+        }
+    }
+
+    #[test]
+    fn rotated_meshes_and_torus_booleans_are_watertight() {
+        for (op_name, op) in [
+            ("union", BooleanOp::Union),
+            ("difference", BooleanOp::Difference),
+            ("intersect", BooleanOp::Intersect),
+        ] {
+            // Case 1: rotated cubes (both rotation conventions).
+            for sign in [1.0f32, -1.0f32] {
+                let mut ca = make_cube(2.0);
+                let mut cb = make_cube(1.5);
+                transform_geom(&mut cb.geom, 0.124 * sign, 0.124 * sign, [0.6, 0.32, 0.2]);
+                mesh_boolean(&mut ca.geom, &mut ca.topo, &mut ca.attrs, &mut ca.pbvh, &mut ca.dirty, None, &cb.geom, op);
+                assert_watertight_manifold(&ca.geom, &format!("rot_cubes(s={sign}) {op_name}"));
+            }
+
+            // Case 2: rotated high-res UV spheres (shift y=0.1 and y=0.13).
+            for sy in [0.1f32, 0.13f32] {
+                let mut sa = make_uv_sphere(1.0, 256, 128);
+                let mut sb = make_uv_sphere(1.0, 256, 128);
+                transform_geom(&mut sb.geom, 0.4, 0.4, [0.6, sy, 0.05]);
+                mesh_boolean(&mut sa.geom, &mut sa.topo, &mut sa.attrs, &mut sa.pbvh, &mut sa.dirty, None, &sb.geom, op);
+                assert_watertight_manifold(&sa.geom, &format!("rot_spheres_256 sy={sy} {op_name}"));
+            }
+
+            // Case 3: torus x cube (with positive-volume outward torus winding).
+            let mut ta = make_torus(1.0, 0.35, 48, 24);
+            let mut tb = make_cube(1.2);
+            transform_geom(&mut tb.geom, 0.2, 0.1, [0.8, 0.05, 0.1]);
+            mesh_boolean(&mut ta.geom, &mut ta.topo, &mut ta.attrs, &mut ta.pbvh, &mut ta.dirty, None, &tb.geom, op);
+            assert_watertight_manifold(&ta.geom, &format!("torus_cube {op_name}"));
+        }
+    }
+
+    #[test]
+    fn angle_sweeps_on_torus_icosphere_and_dense_spheres_are_watertight() {
+        // Full 40-angle x 3-op torus x icosphere sweep (120 cases).
+        for i in 0..40 {
+            let r = 0.03 * i as f32;
+            let shift = [0.7f32, 0.02 * i as f32, 0.1];
+            for (op_name, op) in [
+                ("union", BooleanOp::Union),
+                ("diff", BooleanOp::Difference),
+                ("inter", BooleanOp::Intersect),
+            ] {
+                let mut ta = make_torus(1.0, 0.35, 48, 24);
+                let mut ib = crate::primitives::make_icosphere(0.8, 3);
+                transform_geom(&mut ib.geom, r, r, shift);
+                mesh_boolean(&mut ta.geom, &mut ta.topo, &mut ta.attrs, &mut ta.pbvh, &mut ta.dirty, None, &ib.geom, op);
+                assert_watertight_manifold(&ta.geom, &format!("torus_ico i={i} {op_name}"));
+            }
+        }
+
+        // Dense 130k-tri rotated UV-sphere angles covering collinear caps, figure-8 pinch slits, pole fans, and sub-micron needles.
+        for i in [1usize, 2, 4, 7] {
+            let r = 0.4 + 0.05 * i as f32;
+            let shift = [0.6f32, 0.1 + 0.03 * i as f32, 0.05];
+            for (op_name, op) in [
+                ("union", BooleanOp::Union),
+                ("diff", BooleanOp::Difference),
+                ("inter", BooleanOp::Intersect),
+            ] {
+                let mut sa = make_uv_sphere(1.0, 256, 128);
+                let mut sb = make_uv_sphere(1.0, 256, 128);
+                transform_geom(&mut sb.geom, r, r, shift);
+                mesh_boolean(&mut sa.geom, &mut sa.topo, &mut sa.attrs, &mut sa.pbvh, &mut sa.dirty, None, &sb.geom, op);
+                assert_watertight_manifold(&sa.geom, &format!("spheres256 i={i} {op_name}"));
+            }
+        }
+    }
 }

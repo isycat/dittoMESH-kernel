@@ -64,6 +64,10 @@ pub struct DirtyTracker {
     /// Pending GPU upload ranges since the last `consume_gpu_dirty_ranges()` call.
     gpu_ranges: Vec<DirtyRange>,
     gpu_full_upload: bool,
+    /// The vertex count left by an operation that removed vertices and marked every vertex whose
+    /// place or contents changed. The packed render buffer may then shrink to that count without
+    /// packing every vertex again.
+    tracked_shrink_to: Option<u32>,
 }
 
 impl DirtyTracker {
@@ -106,6 +110,7 @@ impl DirtyTracker {
     }
 
     pub fn mark_all_dirty(&mut self, vertex_count: u32) {
+        self.tracked_shrink_to = None;
         self.flags = DirtyFlags::ALL;
         self.vertex_ranges.clear();
         if vertex_count > 0 {
@@ -183,6 +188,17 @@ impl DirtyTracker {
         self.gpu_ranges.clear();
         self.gpu_full_upload = false;
         self.flags = DirtyFlags(self.flags.0 & !DirtyFlags::RENDER_PACKED.0);
+    }
+
+    /// Says that the operation which just removed vertices, leaving `vertex_count`, marked every
+    /// vertex that moved to another index or changed.
+    pub fn note_tracked_shrink(&mut self, vertex_count: u32) {
+        self.tracked_shrink_to = Some(vertex_count);
+    }
+
+    /// Whether the marked ranges account for a shrink to `vertex_count`. Asked once per packing.
+    pub fn take_tracked_shrink(&mut self, vertex_count: u32) -> bool {
+        self.tracked_shrink_to.take() == Some(vertex_count)
     }
 
     #[inline]

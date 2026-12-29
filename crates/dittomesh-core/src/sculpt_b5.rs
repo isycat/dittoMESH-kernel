@@ -10,18 +10,20 @@
 //! - Visibility, Lasso & Trim Gestures (`box_hide`, `lasso_hide`, `lasso_mask`, `box_face_set`, `lasso_face_set`, `box_trim`, `line_trim`)
 //! - Mesh Fairing (`fair_positions` C0 Laplacian & `fair_tangency` C1 Biharmonic, matching `BKE_mesh_fair`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::bitset::BitSet;
+use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::edit::EditResult;
 use crate::edit_ops;
+use crate::face_sets;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
+use crate::pool::parallel_for;
 use crate::primitives;
 use crate::ray_bvh::RayBvh;
 use crate::remesh;
-use crate::sculpt::{BrushKind, BrushParams, DabResult, FalloffCurve};
+use crate::sculpt::{BrushKind, BrushParams, DabResult, FalloffCurve, LeafMasks};
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
 
@@ -412,6 +414,9 @@ pub fn sculpt_scene_project_dab(
     }
     let r = params.radius.max(1e-5);
     let r2 = r * r;
+    let inv_r = 1.0 / r;
+    let half_max = max_dist * 0.5;
+    let ray_len = max_dist * 1.5;
     let strength = params.strength.clamp(0.0, 1.0);
     let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
         Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
@@ -423,7 +428,8 @@ pub fn sculpt_scene_project_dab(
         + project_dir[2] * project_dir[2])
         .sqrt();
     let fixed_dir = if dir_len > 1e-6 {
-        Some([project_dir[0] / dir_len, project_dir[1] / dir_len, project_dir[2] / dir_len])
+        let inv_dl = 1.0 / dir_len;
+        Some([project_dir[0] * inv_dl, project_dir[1] * inv_dl, project_dir[2] * inv_dl])
     } else {
         None
     };
@@ -435,91 +441,108 @@ pub fn sculpt_scene_project_dab(
         let mut leaves = Vec::new();
         pbvh.query_sphere(center, r, &mut leaves);
         touched_leaves = leaves.len() as u32;
-        let mut dirty_ranges = Vec::with_capacity(leaves.len());
-        let mut dirty_boundary_verts = Vec::new();
-        let mut refit_leaf_ids = Vec::with_capacity(leaves.len());
-        for &li in &leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let beg = leaf.vert_start as usize;
-            let end = beg.saturating_add(leaf.vert_count as usize);
-            if end > vc {
-                continue;
-            }
-            let mut lmin = [f32::INFINITY; 3];
-            let mut lmax = [f32::NEG_INFINITY; 3];
-            let mut leaf_mod = 0u32;
-            for v in beg..end {
-                if attrs.vert_hide.get(v) {
-                    continue;
+        if !leaves.is_empty() {
+            let mut leaf_results = vec![(0u32, crate::geometry::Aabb::EMPTY); leaves.len()];
+            let px_p = geom.px.as_mut_ptr() as usize;
+            let py_p = geom.py.as_mut_ptr() as usize;
+            let pz_p = geom.pz.as_mut_ptr() as usize;
+            let nx_ref = &geom.nx;
+            let ny_ref = &geom.ny;
+            let nz_ref = &geom.nz;
+            let res_p = leaf_results.as_mut_ptr() as usize;
+            let leaves_ref = &pbvh.leaves;
+            let hit_ref = &leaves;
+            let hidden_ref = &attrs.vert_hide;
+
+            parallel_for(leaves.len(), 2, |lb, le| unsafe {
+                let px = px_p as *mut f32;
+                let py = py_p as *mut f32;
+                let pz = pz_p as *mut f32;
+                let res_out = res_p as *mut (u32, crate::geometry::Aabb);
+                for pos in lb..le {
+                    let li = hit_ref[pos];
+                    let leaf = leaves_ref[li as usize];
+                    let beg = leaf.vert_start as usize;
+                    let end = beg.saturating_add(leaf.vert_count as usize);
+                    if end > vc {
+                        continue;
+                    }
+                    let mut bb = crate::geometry::Aabb::EMPTY;
+                    let mut leaf_mod = 0u32;
+                    for v in beg..end {
+                        let mut vx = *px.add(v);
+                        let mut vy = *py.add(v);
+                        let mut vz = *pz.add(v);
+                        if !hidden_ref.get(v) {
+                            let dx = vx - center[0];
+                            let dy = vy - center[1];
+                            let dz = vz - center[2];
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 <= r2 {
+                                let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                if w > 1e-6 {
+                                    let d = fixed_dir.unwrap_or([-nx_ref[v], -ny_ref[v], -nz_ref[v]]);
+                                    let origin_back = [
+                                        vx - d[0] * half_max,
+                                        vy - d[1] * half_max,
+                                        vz - d[2] * half_max,
+                                    ];
+                                    if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
+                                        vx += (hit.position[0] - vx) * w;
+                                        vy += (hit.position[1] - vy) * w;
+                                        vz += (hit.position[2] - vz) * w;
+                                        *px.add(v) = vx;
+                                        *py.add(v) = vy;
+                                        *pz.add(v) = vz;
+                                        leaf_mod += 1;
+                                    }
+                                }
+                            }
+                        }
+                        bb.expand_point([vx, vy, vz]);
+                    }
+                    *res_out.add(pos) = (leaf_mod, bb);
                 }
-                let dx = geom.px[v] - center[0];
-                let dy = geom.py[v] - center[1];
-                let dz = geom.pz[v] - center[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 <= r2 {
-                    let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                    let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
-                    if w > 1e-6 {
-                        let p = [geom.px[v], geom.py[v], geom.pz[v]];
-                        let d = fixed_dir.unwrap_or([-geom.nx[v], -geom.ny[v], -geom.nz[v]]);
-                        let origin_back = [
-                            p[0] - d[0] * max_dist * 0.5,
-                            p[1] - d[1] * max_dist * 0.5,
-                            p[2] - d[2] * max_dist * 0.5,
-                        ];
-                        if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, max_dist * 1.5) {
-                            geom.px[v] += (hit.position[0] - p[0]) * w;
-                            geom.py[v] += (hit.position[1] - p[1]) * w;
-                            geom.pz[v] += (hit.position[2] - p[2]) * w;
-                            leaf_mod += 1;
+            });
+
+            let mut dirty_ranges = Vec::with_capacity(leaves.len());
+            let mut dirty_boundary_verts = Vec::new();
+            let mut refit_leaf_ids = Vec::with_capacity(leaves.len());
+            let flags = DirtyFlags::POSITIONS
+                .union(DirtyFlags::NORMALS)
+                .union(DirtyFlags::RENDER_PACKED);
+            for (&li, &(leaf_mod, mut bb)) in leaves.iter().zip(&leaf_results) {
+                if leaf_mod > 0 {
+                    modified += leaf_mod;
+                    let leaf = pbvh.leaves[li as usize];
+                    let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                    for &bv in bnd {
+                        let bi = bv as usize;
+                        if bi < vc {
+                            bb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
                         }
                     }
-                }
-                lmin[0] = lmin[0].min(geom.px[v]);
-                lmin[1] = lmin[1].min(geom.py[v]);
-                lmin[2] = lmin[2].min(geom.pz[v]);
-                lmax[0] = lmax[0].max(geom.px[v]);
-                lmax[1] = lmax[1].max(geom.py[v]);
-                lmax[2] = lmax[2].max(geom.pz[v]);
-            }
-            if leaf_mod > 0 {
-                modified += leaf_mod;
-                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
-                for &bv in bnd {
-                    let bi = bv as usize;
-                    if bi < vc {
-                        lmin[0] = lmin[0].min(geom.px[bi]);
-                        lmin[1] = lmin[1].min(geom.py[bi]);
-                        lmin[2] = lmin[2].min(geom.pz[bi]);
-                        lmax[0] = lmax[0].max(geom.px[bi]);
-                        lmax[1] = lmax[1].max(geom.py[bi]);
-                        lmax[2] = lmax[2].max(geom.pz[bi]);
+                    dirty_boundary_verts.extend_from_slice(bnd);
+                    if bb.min[0].is_finite() {
+                        pbvh.set_leaf_aabb(li as usize, bb);
                     }
+                    refit_leaf_ids.push(li);
+                    dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                    dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
                 }
-                dirty_boundary_verts.extend_from_slice(bnd);
-                if lmin[0].is_finite() {
-                    pbvh.set_leaf_aabb(li as usize, crate::geometry::Aabb { min: lmin, max: lmax });
-                }
-                refit_leaf_ids.push(li);
-                dirty_ranges.push(crate::dirty::DirtyRange::new(beg as u32, (end - beg) as u32));
-                dirty.mark_vertex_range(
-                    beg as u32,
-                    (end - beg) as u32,
-                    DirtyFlags::POSITIONS.union(DirtyFlags::NORMALS).union(DirtyFlags::RENDER_PACKED),
-                );
             }
-        }
-        if modified > 0 {
-            pbvh.refit_leaves(&refit_leaf_ids);
-            DirtyTracker::coalesce_ranges(&mut dirty_ranges);
-            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
-                &dirty_ranges,
-                &[],
-                Some(&dirty_boundary_verts),
-            );
-            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
-            for br in boundary_ranges {
-                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            if modified > 0 {
+                pbvh.refit_leaves(&refit_leaf_ids);
+                DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+                let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                    &dirty_ranges,
+                    Some(&dirty_boundary_verts),
+                );
+                let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+                for br in boundary_ranges {
+                    dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+                }
             }
         }
     } else {
@@ -535,14 +558,14 @@ pub fn sculpt_scene_project_dab(
                 continue;
             }
             let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-            let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
+            let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
             if w <= 1e-6 {
                 continue;
             }
             let p = [geom.px[v], geom.py[v], geom.pz[v]];
             let d = fixed_dir.unwrap_or([-geom.nx[v], -geom.ny[v], -geom.nz[v]]);
-            let origin_back = [p[0] - d[0] * max_dist * 0.5, p[1] - d[1] * max_dist * 0.5, p[2] - d[2] * max_dist * 0.5];
-            if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, max_dist * 1.5) {
+            let origin_back = [p[0] - d[0] * half_max, p[1] - d[1] * half_max, p[2] - d[2] * half_max];
+            if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
                 geom.px[v] += (hit.position[0] - p[0]) * w;
                 geom.py[v] += (hit.position[1] - p[1]) * w;
                 geom.pz[v] += (hit.position[2] - p[2]) * w;
@@ -573,6 +596,7 @@ pub fn sculpt_multi_plane_scrape_dab(
     stroke_dir: [f32; 3],
     plane_angle_rad: f32,
     params: BrushParams,
+    protected: Option<LeafMasks<'_>>,
 ) -> DabResult {
     let vc = geom.vertex_count();
     if vc == 0
@@ -588,8 +612,9 @@ pub fn sculpt_multi_plane_scrape_dab(
     }
     let r = params.radius.max(1e-5);
     let r2 = r * r;
-    let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-12);
-    let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
+    let inv_r = 1.0 / r;
+    let inv_nlen = 1.0 / (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-12);
+    let n = [normal[0] * inv_nlen, normal[1] * inv_nlen, normal[2] * inv_nlen];
 
     // Orthonormal tangent (stroke_dir projected onto tangent plane) and side vector.
     let dot_sn = stroke_dir[0] * n[0] + stroke_dir[1] * n[1] + stroke_dir[2] * n[2];
@@ -603,8 +628,8 @@ pub fn sculpt_multi_plane_scrape_dab(
         ty = n[2] * ref_v[0] - n[0] * ref_v[2];
         tz = n[0] * ref_v[1] - n[1] * ref_v[0];
     }
-    let tl = (tx * tx + ty * ty + tz * tz).sqrt().max(1e-12);
-    let t = [tx / tl, ty / tl, tz / tl];
+    let inv_tl = 1.0 / (tx * tx + ty * ty + tz * tz).sqrt().max(1e-12);
+    let t = [tx * inv_tl, ty * inv_tl, tz * inv_tl];
     let side = [
         n[1] * t[2] - n[2] * t[1],
         n[2] * t[0] - n[0] * t[2],
@@ -612,17 +637,13 @@ pub fn sculpt_multi_plane_scrape_dab(
     ];
 
     let half_a = (plane_angle_rad * 0.5).clamp(0.05, 1.45);
-    let ca = half_a.cos();
-    let sa = half_a.sin();
+    let (sa, ca) = half_a.sin_cos();
     let sign = if params.invert != 0 { -1.0 } else { 1.0 };
     // Two plane normals tilted +/- half_a around the stroke tangent!
     let n_right = [n[0] * ca + side[0] * sa * sign, n[1] * ca + side[1] * sa * sign, n[2] * ca + side[2] * sa * sign];
     let n_left = [n[0] * ca - side[0] * sa * sign, n[1] * ca - side[1] * sa * sign, n[2] * ca - side[2] * sa * sign];
 
-    let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
-        Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
-        _ => None,
-    };
+    let mask = attrs.active_sculpt_mask().filter(|m| m.len() == vc);
 
     let mut modified = 0u32;
     let mut touched_leaves = 0u32;
@@ -631,73 +652,102 @@ pub fn sculpt_multi_plane_scrape_dab(
         let mut hit_leaves = Vec::new();
         pbvh.query_sphere(center, r, &mut hit_leaves);
         touched_leaves = hit_leaves.len() as u32;
-        let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
-        let mut dirty_boundary_verts = Vec::new();
-        let mut refit_leaf_ids = Vec::with_capacity(hit_leaves.len());
-        let flags = DirtyFlags::POSITIONS
-            .union(DirtyFlags::NORMALS)
-            .union(DirtyFlags::RENDER_PACKED);
-        for li in hit_leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let e = s.saturating_add(leaf.vert_count as usize);
-            if e > vc {
-                continue;
-            }
-            let mut leaf_mod = 0u32;
-            let mut aabb = crate::geometry::Aabb::EMPTY;
-            for v in s..e {
-                if !attrs.vert_hide.get(v) {
-                    let dx = geom.px[v] - center[0];
-                    let dy = geom.py[v] - center[1];
-                    let dz = geom.pz[v] - center[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 <= r2 {
-                        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                        let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
-                        if w > 1e-6 {
-                            let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
-                            let pn = if s_coord >= 0.0 { n_right } else { n_left };
-                            let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
-                            if signed_dist > 0.0 {
-                                let push = signed_dist * w;
-                                geom.px[v] -= pn[0] * push;
-                                geom.py[v] -= pn[1] * push;
-                                geom.pz[v] -= pn[2] * push;
-                                leaf_mod += 1;
+        if !hit_leaves.is_empty() {
+            let mut leaf_results = vec![(0u32, crate::geometry::Aabb::EMPTY); hit_leaves.len()];
+            let px_p = geom.px.as_mut_ptr() as usize;
+            let py_p = geom.py.as_mut_ptr() as usize;
+            let pz_p = geom.pz.as_mut_ptr() as usize;
+            let res_p = leaf_results.as_mut_ptr() as usize;
+            let leaves_ref = &pbvh.leaves;
+            let hit_ref = &hit_leaves;
+            let hidden_ref = &attrs.vert_hide;
+
+            parallel_for(hit_leaves.len(), 2, |lb, le| unsafe {
+                let px = px_p as *mut f32;
+                let py = py_p as *mut f32;
+                let pz = pz_p as *mut f32;
+                let res_out = res_p as *mut (u32, crate::geometry::Aabb);
+                for pos in lb..le {
+                    let li = hit_ref[pos];
+                    let leaf = leaves_ref[li as usize];
+                    let s = leaf.vert_start as usize;
+                    let e = s.saturating_add(leaf.vert_count as usize);
+                    if e > vc {
+                        continue;
+                    }
+                    let leaf_mask = protected.and_then(|masks| masks.of(li)).or_else(|| mask.map(|mask| &mask[s..e]));
+                    let mut leaf_mod = 0u32;
+                    let mut aabb = crate::geometry::Aabb::EMPTY;
+                    for v in s..e {
+                        let mut vx = *px.add(v);
+                        let mut vy = *py.add(v);
+                        let mut vz = *pz.add(v);
+                        if !hidden_ref.get(v) {
+                            let dx = vx - center[0];
+                            let dy = vy - center[1];
+                            let dz = vz - center[2];
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 <= r2 {
+                                let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
+                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                if w > 1e-6 {
+                                    let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
+                                    let pn = if s_coord >= 0.0 { n_right } else { n_left };
+                                    let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
+                                    if signed_dist > 0.0 {
+                                        let push = signed_dist * w;
+                                        vx -= pn[0] * push;
+                                        vy -= pn[1] * push;
+                                        vz -= pn[2] * push;
+                                        *px.add(v) = vx;
+                                        *py.add(v) = vy;
+                                        *pz.add(v) = vz;
+                                        leaf_mod += 1;
+                                    }
+                                }
                             }
                         }
+                        aabb.expand_point([vx, vy, vz]);
                     }
+                    *res_out.add(pos) = (leaf_mod, aabb);
                 }
-                aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
-            }
-            if leaf_mod > 0 {
-                modified += leaf_mod;
-                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
-                for &bv in bnd {
-                    let bi = bv as usize;
-                    if bi < vc {
-                        aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+            });
+
+            let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
+            let mut dirty_boundary_verts = Vec::new();
+            let mut refit_leaf_ids = Vec::with_capacity(hit_leaves.len());
+            let flags = DirtyFlags::POSITIONS
+                .union(DirtyFlags::NORMALS)
+                .union(DirtyFlags::RENDER_PACKED);
+            for (&li, &(leaf_mod, mut aabb)) in hit_leaves.iter().zip(&leaf_results) {
+                if leaf_mod > 0 {
+                    modified += leaf_mod;
+                    let leaf = pbvh.leaves[li as usize];
+                    let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                    for &bv in bnd {
+                        let bi = bv as usize;
+                        if bi < vc {
+                            aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
+                        }
                     }
+                    dirty_boundary_verts.extend_from_slice(bnd);
+                    pbvh.set_leaf_aabb(li as usize, aabb);
+                    refit_leaf_ids.push(li);
+                    dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                    dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
                 }
-                dirty_boundary_verts.extend_from_slice(bnd);
-                pbvh.set_leaf_aabb(li as usize, aabb);
-                refit_leaf_ids.push(li);
-                dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
-                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
             }
-        }
-        if modified > 0 {
-            pbvh.refit_leaves(&refit_leaf_ids);
-            DirtyTracker::coalesce_ranges(&mut dirty_ranges);
-            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
-                &dirty_ranges,
-                &[],
-                Some(&dirty_boundary_verts),
-            );
-            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
-            for br in boundary_ranges {
-                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+            if modified > 0 {
+                pbvh.refit_leaves(&refit_leaf_ids);
+                DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+                let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                    &dirty_ranges,
+                    Some(&dirty_boundary_verts),
+                );
+                let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+                for br in boundary_ranges {
+                    dirty.mark_vertex_range(br.start, br.count, nrm_flags);
+                }
             }
         }
     } else {
@@ -713,7 +763,7 @@ pub fn sculpt_multi_plane_scrape_dab(
                 continue;
             }
             let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-            let w = eval_falloff(params.falloff, d2.sqrt() / r) * strength * (1.0 - m);
+            let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
             if w <= 1e-6 {
                 continue;
             }
@@ -817,14 +867,8 @@ pub fn sculpt_add_primitive(
     *topo = None;
     attrs.resize_domains(new_vc, new_tc * 3 / 2, new_tc, new_tc * 3);
 
-    // Assign a fresh Face Set ID to the newly inserted primitive!
-    let fs_col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, new_vc);
-    if let AttrColumn::I32(fs) = fs_col {
-        let next_id = fs.iter().copied().max().unwrap_or(0) + 1;
-        for v in (base_v as usize)..new_vc {
-            fs[v] = next_id;
-        }
-    }
+    let group = face_sets::unused_group(attrs);
+    face_sets::assign_from_triangle(geom, attrs, group, new_tc - ptc);
 
     pbvh.invalidate();
     dirty.mark_all_dirty(new_vc as u32);
@@ -917,6 +961,7 @@ pub fn sculpt_pose_ik_chain(
     // Pivot sits `radius` behind origin along -normal / -chain axis; rotate vertices across `segs` joints!
     let r = radius * (segs as f32).sqrt();
     let r2 = r * r;
+    let inv_r = 1.0 / r;
     let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
         Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
         _ => None,
@@ -931,86 +976,114 @@ pub fn sculpt_pose_ik_chain(
     ];
     let rlen = (rot_axis_raw[0] * rot_axis_raw[0] + rot_axis_raw[1] * rot_axis_raw[1] + rot_axis_raw[2] * rot_axis_raw[2]).sqrt();
     let rot_axis = if rlen > 1e-6 {
-        [rot_axis_raw[0] / rlen, rot_axis_raw[1] / rlen, rot_axis_raw[2] / rlen]
+        let inv_rl = 1.0 / rlen;
+        [rot_axis_raw[0] * inv_rl, rot_axis_raw[1] * inv_rl, rot_axis_raw[2] * inv_rl]
     } else {
         [0.0, 0.0, 1.0]
     };
     let total_angle = (move_len / radius).atan() * strength.clamp(0.0, 1.0);
-    let seg_angle = total_angle / segs as f32;
+    let inv_segs = 1.0 / segs as f32;
+    let seg_angle = total_angle * inv_segs;
+    let mut seg_pivots = [[0.0f32; 3]; 16];
+    let mut seg_angles = [0.0f32; 16];
+    for seg in 0..segs {
+        let frac = (seg as f32 + 1.0) * inv_segs;
+        seg_pivots[seg] = [origin[0], origin[1] - radius * frac, origin[2]];
+        seg_angles[seg] = seg_angle * (1.0 - 0.5 * (1.0 - frac));
+    }
 
     let mut modified = 0u32;
     if pbvh.is_consistent_with(geom) && !pbvh.leaves.is_empty() {
         let mut hit_leaves = Vec::new();
         pbvh.query_sphere(origin, r, &mut hit_leaves);
-        let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
-        let mut dirty_boundary_verts = Vec::new();
-        let mut refit_leaf_ids = Vec::with_capacity(hit_leaves.len());
-        let flags = DirtyFlags::POSITIONS
-            .union(DirtyFlags::NORMALS)
-            .union(DirtyFlags::RENDER_PACKED);
-        for li in hit_leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let e = s.saturating_add(leaf.vert_count as usize);
-            if e > vc {
-                continue;
-            }
-            let mut leaf_mod = 0u32;
-            let mut aabb = crate::geometry::Aabb::EMPTY;
-            for v in s..e {
-                if !attrs.vert_hide.get(v) {
-                    let vx = geom.px[v] - origin[0];
-                    let vy = geom.py[v] - origin[1];
-                    let vz = geom.pz[v] - origin[2];
-                    let d2 = vx * vx + vy * vy + vz * vz;
-                    if d2 <= r2 {
-                        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                        let d_norm = d2.sqrt() / r;
-                        let w = (1.0 - d_norm).clamp(0.0, 1.0) * (1.0 - m);
-                        if w > 1e-6 {
-                            let mut p = [geom.px[v], geom.py[v], geom.pz[v]];
-                            for seg in 0..segs {
-                                let frac = (seg as f32 + 1.0) / segs as f32;
-                                let pivot = [origin[0], origin[1] - radius * frac, origin[2]];
-                                let ang = seg_angle * w * (1.0 - 0.5 * (1.0 - frac));
-                                p = rotate_around_axis(p, pivot, rot_axis, ang);
+        if !hit_leaves.is_empty() {
+            let mut leaf_results = vec![(0u32, crate::geometry::Aabb::EMPTY); hit_leaves.len()];
+            let px_p = geom.px.as_mut_ptr() as usize;
+            let py_p = geom.py.as_mut_ptr() as usize;
+            let pz_p = geom.pz.as_mut_ptr() as usize;
+            let res_p = leaf_results.as_mut_ptr() as usize;
+            let leaves_ref = &pbvh.leaves;
+            let hit_ref = &hit_leaves;
+            let hidden_ref = &attrs.vert_hide;
+
+            parallel_for(hit_leaves.len(), 2, |lb, le| unsafe {
+                let px = px_p as *mut f32;
+                let py = py_p as *mut f32;
+                let pz = pz_p as *mut f32;
+                let res_out = res_p as *mut (u32, crate::geometry::Aabb);
+                for pos in lb..le {
+                    let li = hit_ref[pos];
+                    let leaf = leaves_ref[li as usize];
+                    let s = leaf.vert_start as usize;
+                    let e = s.saturating_add(leaf.vert_count as usize);
+                    if e > vc {
+                        continue;
+                    }
+                    let mut leaf_mod = 0u32;
+                    let mut aabb = crate::geometry::Aabb::EMPTY;
+                    for v in s..e {
+                        let mut p = [*px.add(v), *py.add(v), *pz.add(v)];
+                        if !hidden_ref.get(v) {
+                            let vx = p[0] - origin[0];
+                            let vy = p[1] - origin[1];
+                            let vz = p[2] - origin[2];
+                            let d2 = vx * vx + vy * vy + vz * vz;
+                            if d2 <= r2 {
+                                let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                                let d_norm = d2.sqrt() * inv_r;
+                                let w = (1.0 - d_norm).clamp(0.0, 1.0) * (1.0 - m);
+                                if w > 1e-6 {
+                                    for seg in 0..segs {
+                                        p = rotate_around_axis(p, seg_pivots[seg], rot_axis, seg_angles[seg] * w);
+                                    }
+                                    *px.add(v) = p[0];
+                                    *py.add(v) = p[1];
+                                    *pz.add(v) = p[2];
+                                    leaf_mod += 1;
+                                }
                             }
-                            geom.px[v] = p[0];
-                            geom.py[v] = p[1];
-                            geom.pz[v] = p[2];
-                            leaf_mod += 1;
+                        }
+                        aabb.expand_point(p);
+                    }
+                    *res_out.add(pos) = (leaf_mod, aabb);
+                }
+            });
+
+            let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
+            let mut dirty_boundary_verts = Vec::new();
+            let mut refit_leaf_ids = Vec::with_capacity(hit_leaves.len());
+            let flags = DirtyFlags::POSITIONS
+                .union(DirtyFlags::NORMALS)
+                .union(DirtyFlags::RENDER_PACKED);
+            for (&li, &(leaf_mod, mut aabb)) in hit_leaves.iter().zip(&leaf_results) {
+                if leaf_mod > 0 {
+                    modified += leaf_mod;
+                    let leaf = pbvh.leaves[li as usize];
+                    let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
+                    for &bv in bnd {
+                        let bi = bv as usize;
+                        if bi < vc {
+                            aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
                         }
                     }
+                    dirty_boundary_verts.extend_from_slice(bnd);
+                    pbvh.set_leaf_aabb(li as usize, aabb);
+                    refit_leaf_ids.push(li);
+                    dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+                    dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
                 }
-                aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
             }
-            if leaf_mod > 0 {
-                modified += leaf_mod;
-                let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
-                for &bv in bnd {
-                    let bi = bv as usize;
-                    if bi < vc {
-                        aabb.expand_point([geom.px[bi], geom.py[bi], geom.pz[bi]]);
-                    }
+            if modified > 0 {
+                pbvh.refit_leaves(&refit_leaf_ids);
+                DirtyTracker::coalesce_ranges(&mut dirty_ranges);
+                let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
+                    &dirty_ranges,
+                    Some(&dirty_boundary_verts),
+                );
+                let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
+                for br in boundary_ranges {
+                    dirty.mark_vertex_range(br.start, br.count, nrm_flags);
                 }
-                dirty_boundary_verts.extend_from_slice(bnd);
-                pbvh.set_leaf_aabb(li as usize, aabb);
-                refit_leaf_ids.push(li);
-                dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
-                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
-            }
-        }
-        if modified > 0 {
-            pbvh.refit_leaves(&refit_leaf_ids);
-            DirtyTracker::coalesce_ranges(&mut dirty_ranges);
-            let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
-                &dirty_ranges,
-                &[],
-                Some(&dirty_boundary_verts),
-            );
-            let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
-            for br in boundary_ranges {
-                dirty.mark_vertex_range(br.start, br.count, nrm_flags);
             }
         }
         return modified;
@@ -1028,7 +1101,7 @@ pub fn sculpt_pose_ik_chain(
             continue;
         }
         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-        let d_norm = d2.sqrt() / r;
+        let d_norm = d2.sqrt() * inv_r;
         let w = (1.0 - d_norm).clamp(0.0, 1.0) * (1.0 - m);
         if w <= 1e-6 {
             continue;
@@ -1036,10 +1109,7 @@ pub fn sculpt_pose_ik_chain(
         // Apply cascaded segment rotations around progressive chain pivots.
         let mut p = [geom.px[v], geom.py[v], geom.pz[v]];
         for s in 0..segs {
-            let frac = (s as f32 + 1.0) / segs as f32;
-            let pivot = [origin[0], origin[1] - radius * frac, origin[2]];
-            let ang = seg_angle * w * (1.0 - 0.5 * (1.0 - frac));
-            p = rotate_around_axis(p, pivot, rot_axis, ang);
+            p = rotate_around_axis(p, seg_pivots[s], rot_axis, seg_angles[s] * w);
         }
         geom.px[v] = p[0];
         geom.py[v] = p[1];
@@ -1081,13 +1151,31 @@ pub fn sculpt_boundary_deform(
     }
     let r = radius.max(1e-5);
     let r2 = r * r;
+    let inv_r = 1.0 / r;
+    let clamped_strength = strength.clamp(0.0, 1.0);
     let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
         Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
         _ => None,
     };
-    let nlen = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-12);
-    let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
+    let inv_nlen = 1.0 / (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-12);
+    let n = [normal[0] * inv_nlen, normal[1] * inv_nlen, normal[2] * inv_nlen];
     let drag_mag = (drag_delta[0] * drag_delta[0] + drag_delta[1] * drag_delta[1] + drag_delta[2] * drag_delta[2]).sqrt();
+    let bend_scale = drag_mag * inv_r;
+    let twist_scale = bend_scale * 2.0;
+    let bend_ax = {
+        let axis = [
+            n[1] * drag_delta[2] - n[2] * drag_delta[1],
+            n[2] * drag_delta[0] - n[0] * drag_delta[2],
+            n[0] * drag_delta[1] - n[1] * drag_delta[0],
+        ];
+        let al = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if al > 1e-6 {
+            let inv_al = 1.0 / al;
+            [axis[0] * inv_al, axis[1] * inv_al, axis[2] * inv_al]
+        } else {
+            [1.0, 0.0, 0.0]
+        }
+    };
 
     // Strictly O(k) localized PBVH fast path (zero full-mesh clones, scans, or PBVH invalidations!).
     if pbvh.is_consistent_with(geom) && !pbvh.leaves.is_empty() {
@@ -1100,51 +1188,7 @@ pub fn sculpt_boundary_deform(
             geom.ensure_adjacency();
         }
         geom.ensure_vert_tris();
-        let mut boundary_set: HashSet<u32> = HashSet::new();
         let mut nb_counts: Vec<(u32, u8)> = Vec::with_capacity(16);
-        for &li in &hit_leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let e = s.saturating_add(leaf.vert_count as usize).min(vc);
-            for v in s..e {
-                let vu = v as u32;
-                nb_counts.clear();
-                for &ti in geom.adjacency.tris_of(vu) {
-                    let tb = ti as usize * 3;
-                    if tb + 2 >= geom.tri_indices.len() {
-                        continue;
-                    }
-                    for c in 0..3 {
-                        let u = geom.tri_indices[tb + c];
-                        if u == vu {
-                            continue;
-                        }
-                        if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
-                            entry.1 = entry.1.saturating_add(1);
-                        } else {
-                            nb_counts.push((u, 1));
-                        }
-                    }
-                }
-                if nb_counts.iter().any(|&(_, cnt)| cnt == 1) {
-                    boundary_set.insert(vu);
-                }
-            }
-        }
-
-        // Snapshot only touched-leaf vertex positions (O(k)) so Smooth/Bend/Twist read consistent pre-dab coordinates.
-        let mut local_snap: HashMap<usize, (Vec<f32>, Vec<f32>, Vec<f32>)> = HashMap::with_capacity(hit_leaves.len());
-        for &li in &hit_leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let e = s.saturating_add(leaf.vert_count as usize);
-            if e <= vc {
-                local_snap.insert(
-                    li as usize,
-                    (geom.px[s..e].to_vec(), geom.py[s..e].to_vec(), geom.pz[s..e].to_vec()),
-                );
-            }
-        }
 
         let mut modified = 0u32;
         let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
@@ -1162,45 +1206,54 @@ pub fn sculpt_boundary_deform(
             if e > vc {
                 continue;
             }
-            let Some((spx, spy, spz)) = local_snap.get(&(li as usize)) else {
-                continue;
-            };
             let mut leaf_mod = 0u32;
             let mut aabb = crate::geometry::Aabb::EMPTY;
-            for k in 0..(e - s) {
-                let v = s + k;
+            for v in s..e {
                 if !attrs.vert_hide.get(v) {
-                    let ox = spx[k];
-                    let oy = spy[k];
-                    let oz = spz[k];
+                    let ox = geom.px[v];
+                    let oy = geom.py[v];
+                    let oz = geom.pz[v];
                     let dx = ox - center[0];
                     let dy = oy - center[1];
                     let dz = oz - center[2];
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 <= r2 {
                         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                        let b_boost = if boundary_set.contains(&(v as u32)) { 1.0 } else { 0.65 };
-                        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() / r)
-                            * strength.clamp(0.0, 1.0)
+                        let vu = v as u32;
+                        nb_counts.clear();
+                        for &ti in geom.adjacency.tris_of(vu) {
+                            let tb = ti as usize * 3;
+                            if tb + 2 >= geom.tri_indices.len() {
+                                continue;
+                            }
+                            for c in 0..3 {
+                                let u = geom.tri_indices[tb + c];
+                                if u == vu {
+                                    continue;
+                                }
+                                if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
+                                    entry.1 = entry.1.saturating_add(1);
+                                } else {
+                                    nb_counts.push((u, 1));
+                                }
+                            }
+                        }
+                        let is_bnd = nb_counts.iter().any(|&(_, cnt)| cnt == 1);
+                        let b_boost = if is_bnd { 1.0 } else { 0.65 };
+                        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                            * clamped_strength
                             * (1.0 - m)
                             * b_boost;
                         if w > 1e-6 {
                             match mode {
                                 BoundaryDeformMode::Bend => {
-                                    let axis = [
-                                        n[1] * drag_delta[2] - n[2] * drag_delta[1],
-                                        n[2] * drag_delta[0] - n[0] * drag_delta[2],
-                                        n[0] * drag_delta[1] - n[1] * drag_delta[0],
-                                    ];
-                                    let al = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-                                    let ax = if al > 1e-6 { [axis[0] / al, axis[1] / al, axis[2] / al] } else { [1.0, 0.0, 0.0] };
-                                    let p = rotate_around_axis([ox, oy, oz], center, ax, drag_mag / r * w);
+                                    let p = rotate_around_axis([ox, oy, oz], center, bend_ax, bend_scale * w);
                                     geom.px[v] = p[0];
                                     geom.py[v] = p[1];
                                     geom.pz[v] = p[2];
                                 }
                                 BoundaryDeformMode::Twist => {
-                                    let p = rotate_around_axis([ox, oy, oz], center, n, (drag_mag / r) * 2.0 * w);
+                                    let p = rotate_around_axis([ox, oy, oz], center, n, twist_scale * w);
                                     geom.px[v] = p[0];
                                     geom.py[v] = p[1];
                                     geom.pz[v] = p[2];
@@ -1299,7 +1352,6 @@ pub fn sculpt_boundary_deform(
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
             let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
                 &dirty_ranges,
-                &[],
                 Some(&dirty_boundary_verts),
             );
             let nrm_flags = DirtyFlags::NORMALS.union(DirtyFlags::RENDER_PACKED);
@@ -1316,7 +1368,7 @@ pub fn sculpt_boundary_deform(
     };
 
     // Identify boundary vertices (edges incident to 1 triangle) and compute topological distance from boundary.
-    let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_use: DetHashMap<u64, u32> = det_map_with_capacity(geom.tri_count() * 3 / 2);
     for t in 0..geom.tri_count() {
         let tb = t * 3;
         let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -1324,16 +1376,16 @@ pub fn sculpt_boundary_deform(
             let a = tri[e];
             let b = tri[(e + 1) % 3];
             if (a as usize) < vc && (b as usize) < vc {
-                let key = if a < b { (a, b) } else { (b, a) };
+                let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
                 *edge_use.entry(key).or_insert(0) += 1;
             }
         }
     }
     let mut is_boundary = vec![false; vc];
-    for (&(a, b), &c) in &edge_use {
+    for (&key, &c) in &edge_use {
         if c == 1 {
-            is_boundary[a as usize] = true;
-            is_boundary[b as usize] = true;
+            is_boundary[(key >> 32) as usize] = true;
+            is_boundary[(key & 0xFFFF_FFFF) as usize] = true;
         }
     }
 
@@ -1355,26 +1407,19 @@ pub fn sculpt_boundary_deform(
         }
         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
         let b_boost = if is_boundary[v] { 1.0 } else { 0.65 };
-        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() / r) * strength.clamp(0.0, 1.0) * (1.0 - m) * b_boost;
+        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r) * clamped_strength * (1.0 - m) * b_boost;
         if w <= 1e-6 {
             continue;
         }
         match mode {
             BoundaryDeformMode::Bend => {
-                let axis = [
-                    n[1] * drag_delta[2] - n[2] * drag_delta[1],
-                    n[2] * drag_delta[0] - n[0] * drag_delta[2],
-                    n[0] * drag_delta[1] - n[1] * drag_delta[0],
-                ];
-                let al = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-                let ax = if al > 1e-6 { [axis[0] / al, axis[1] / al, axis[2] / al] } else { [1.0, 0.0, 0.0] };
-                let p = rotate_around_axis([old_px[v], old_py[v], old_pz[v]], center, ax, drag_mag / r * w);
+                let p = rotate_around_axis([old_px[v], old_py[v], old_pz[v]], center, bend_ax, bend_scale * w);
                 geom.px[v] = p[0];
                 geom.py[v] = p[1];
                 geom.pz[v] = p[2];
             }
             BoundaryDeformMode::Twist => {
-                let p = rotate_around_axis([old_px[v], old_py[v], old_pz[v]], center, n, (drag_mag / r) * 2.0 * w);
+                let p = rotate_around_axis([old_px[v], old_py[v], old_pz[v]], center, n, twist_scale * w);
                 geom.px[v] = p[0];
                 geom.py[v] = p[1];
                 geom.pz[v] = p[2];
@@ -1421,179 +1466,21 @@ fn rotate_around_axis(p: [f32; 3], pivot: [f32; 3], axis: [f32; 3], angle: f32) 
     let x = p[0] - pivot[0];
     let y = p[1] - pivot[1];
     let z = p[2] - pivot[2];
-    let c = angle.cos();
-    let s = angle.sin();
-    let dot = axis[0] * x + axis[1] * y + axis[2] * z;
+    let (s, c) = angle.sin_cos();
+    let dot_omc = (axis[0] * x + axis[1] * y + axis[2] * z) * (1.0 - c);
     let cx = axis[1] * z - axis[2] * y;
     let cy = axis[2] * x - axis[0] * z;
     let cz = axis[0] * y - axis[1] * x;
     [
-        pivot[0] + x * c + cx * s + axis[0] * dot * (1.0 - c),
-        pivot[1] + y * c + cy * s + axis[1] * dot * (1.0 - c),
-        pivot[2] + z * c + cz * s + axis[2] * dot * (1.0 - c),
+        pivot[0] + x * c + cx * s + axis[0] * dot_omc,
+        pivot[1] + y * c + cy * s + axis[1] * dot_omc,
+        pivot[2] + z * c + cz * s + axis[2] * dot_omc,
     ]
 }
 
 // ============================================================================
 // Face Set Operations & Visibility Management
 // ============================================================================
-
-/// Initializes Face Sets from connected mesh islands (loose parts).
-pub fn face_set_init_from_loose_parts(geom: &mut GeometryStore, attrs: &mut AttributeStore) -> u32 {
-    let vc = geom.vertex_count();
-    let adj = {
-        geom.ensure_adjacency();
-        geom.adjacency.clone()
-    };
-    let mut visited = vec![false; vc];
-    let mut labels = vec![0i32; vc];
-    let mut next_id = 1i32;
-
-    for start in 0..vc {
-        if visited[start] {
-            continue;
-        }
-        let mut q = VecDeque::new();
-        visited[start] = true;
-        labels[start] = next_id;
-        q.push_back(start as u32);
-        while let Some(u) = q.pop_front() {
-            for &nb in adj.neighbors_of(u) {
-                let nbu = nb as usize;
-                if !visited[nbu] {
-                    visited[nbu] = true;
-                    labels[nbu] = next_id;
-                    q.push_back(nb);
-                }
-            }
-        }
-        next_id += 1;
-    }
-
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    if let AttrColumn::I32(fs) = col {
-        *fs = labels;
-    }
-    (next_id - 1) as u32
-}
-
-/// Initializes Face Sets by flood-filling across edges that are NOT marked sharp or UV seams.
-pub fn face_set_init_from_edge_boundaries(
-    geom: &GeometryStore,
-    topo: &HalfEdgeMesh,
-    attrs: &mut AttributeStore,
-    use_seams: bool,
-) -> u32 {
-    let vc = geom.vertex_count();
-    let mut blocked_edges: HashSet<(u32, u32)> = HashSet::new();
-    let bitset = if use_seams { &attrs.edge_seam } else { &attrs.edge_sharp };
-    for e in bitset.iter_ones() {
-        let eu = e as usize;
-        if eu < topo.edge_v0.len() {
-            let (a, b) = (topo.edge_v0[eu], topo.edge_v1[eu]);
-            blocked_edges.insert(if a < b { (a, b) } else { (b, a) });
-        }
-    }
-
-    let mut vert_nbrs: Vec<Vec<u32>> = vec![Vec::new(); vc];
-    for t in 0..geom.tri_count() {
-        let tb = t * 3;
-        let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-        for e in 0..3 {
-            let a = tri[e];
-            let b = tri[(e + 1) % 3];
-            let key = if a < b { (a, b) } else { (b, a) };
-            if !blocked_edges.contains(&key) {
-                vert_nbrs[a as usize].push(b);
-                vert_nbrs[b as usize].push(a);
-            }
-        }
-    }
-
-    let mut labels = vec![0i32; vc];
-    let mut next_id = 1i32;
-    for start in 0..vc {
-        if labels[start] != 0 {
-            continue;
-        }
-        let mut q = VecDeque::new();
-        labels[start] = next_id;
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            for &nb in &vert_nbrs[u] {
-                if labels[nb as usize] == 0 {
-                    labels[nb as usize] = next_id;
-                    q.push_back(nb as usize);
-                }
-            }
-        }
-        next_id += 1;
-    }
-
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    if let AttrColumn::I32(fs) = col {
-        *fs = labels;
-    }
-    (next_id - 1) as u32
-}
-
-/// Grows or shrinks `target_face_set` by one topological ring across vertex adjacency.
-pub fn face_set_grow_shrink(geom: &mut GeometryStore, attrs: &mut AttributeStore, target_face_set: i32, grow: bool) -> u32 {
-    let vc = geom.vertex_count();
-    let adj = {
-        geom.ensure_adjacency();
-        geom.adjacency.clone()
-    };
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let prev = fs.clone();
-    let mut changed = 0u32;
-
-    if grow {
-        for v in 0..vc {
-            if prev[v] != target_face_set
-                && adj.neighbors_of(v as u32).iter().any(|&nb| prev[nb as usize] == target_face_set)
-            {
-                fs[v] = target_face_set;
-                changed += 1;
-            }
-        }
-    } else {
-        for v in 0..vc {
-            if prev[v] == target_face_set {
-                if let Some(&other_nb) = adj.neighbors_of(v as u32).iter().find(|&&nb| prev[nb as usize] != target_face_set) {
-                    fs[v] = prev[other_nb as usize];
-                    changed += 1;
-                }
-            }
-        }
-    }
-    changed
-}
-
-/// Toggles visibility so only `keep_face_set` stays visible (or reveals all if already isolated).
-pub fn face_set_hide_toggle(geom: &GeometryStore, attrs: &mut AttributeStore, keep_face_set: i32) -> u32 {
-    let vc = geom.vertex_count();
-    attrs.vert_hide.resize(vc, false);
-    let fs: Vec<i32> = match attrs.get(AttrDomain::Vertex, semantic::FACE_SET) {
-        Some(AttrColumn::I32(v)) => v.clone(),
-        _ => return 0,
-    };
-    let already_isolated = (0..vc).all(|v| (fs.get(v).copied().unwrap_or(0) == keep_face_set) == !attrs.vert_hide.get(v));
-    let mut hidden_count = 0u32;
-    if already_isolated {
-        attrs.vert_hide.clear_all();
-    } else {
-        for (v, &id) in fs.iter().take(vc).enumerate() {
-            let hide = id != keep_face_set;
-            attrs.vert_hide.set(v, hide);
-            if hide {
-                hidden_count += 1;
-            }
-        }
-    }
-    hidden_count
-}
 
 pub fn visibility_reveal_all(attrs: &mut AttributeStore) {
     attrs.vert_hide.clear_all();
@@ -1633,39 +1520,61 @@ pub fn box_hide(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3],
 }
 
 pub fn box_face_set(geom: &GeometryStore, attrs: &mut AttributeStore, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
-    let vc = geom.vertex_count();
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let (x, y, z) = (geom.px[v], geom.py[v], geom.pz[v]);
-        if x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2] {
-            fs[v] = face_set_id;
-            affected += 1;
-        }
-    }
-    affected
+    face_sets::assign_inside(geom, attrs, face_set_id, |p| (0..3).all(|k| p[k] >= min[k] && p[k] <= max[k]))
 }
 
-/// 2D point-in-polygon ray-casting test over `(u, v)` projection coordinates.
-#[inline]
-fn point_in_polygon_2d(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        let intersect = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi);
-        if intersect {
-            inside = !inside;
+/// Precomputed 2D polygon with AABB reject and per-edge inverse slopes for zero-division point-in-polygon tests.
+struct LassoPoly2d {
+    min_u: f32,
+    max_u: f32,
+    min_v: f32,
+    max_v: f32,
+    edges: Vec<(f32, f32, f32, f32)>,
+}
+
+impl LassoPoly2d {
+    fn new(poly: &[[f32; 2]]) -> Self {
+        let n = poly.len();
+        if n < 3 {
+            return Self {
+                min_u: f32::INFINITY,
+                max_u: f32::NEG_INFINITY,
+                min_v: f32::INFINITY,
+                max_v: f32::NEG_INFINITY,
+                edges: Vec::new(),
+            };
         }
-        j = i;
+        let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut edges = Vec::with_capacity(n);
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = (poly[i][0], poly[i][1]);
+            let (xj, yj) = (poly[j][0], poly[j][1]);
+            min_u = min_u.min(xi);
+            max_u = max_u.max(xi);
+            min_v = min_v.min(yi);
+            max_v = max_v.max(yi);
+            let slope = (xj - xi) / ((yj - yi) + 1e-12);
+            edges.push((xi, yi, yj, slope));
+            j = i;
+        }
+        Self { min_u, max_u, min_v, max_v, edges }
     }
-    inside
+
+    #[inline]
+    fn contains(&self, px: f32, py: f32) -> bool {
+        if self.edges.is_empty() || px < self.min_u || px > self.max_u || py < self.min_v || py > self.max_v {
+            return false;
+        }
+        let mut inside = false;
+        for &(xi, yi, yj, slope) in &self.edges {
+            if ((yi > py) != (yj > py)) && (px < (py - yi) * slope + xi) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
 }
 
 /// Lasso Mask over a 2D polygon projected onto plane `(axis_u, axis_v)`.
@@ -1678,19 +1587,34 @@ pub fn lasso_mask(
     value: f32,
 ) -> u32 {
     let vc = geom.vertex_count();
+    let poly = LassoPoly2d::new(poly_2d);
     let col = attrs.ensure_column(AttrDomain::Vertex, semantic::SCULPT_MASK, AttrType::F32, vc);
     let AttrColumn::F32(mask) = col else { return 0; };
-    let mut affected = 0u32;
-    let val = value.clamp(0.0, 1.0);
-    for v in 0..vc {
-        let u = geom.px[v] * axis_u[0] + geom.py[v] * axis_u[1] + geom.pz[v] * axis_u[2];
-        let w = geom.px[v] * axis_v[0] + geom.py[v] * axis_v[1] + geom.pz[v] * axis_v[2];
-        if point_in_polygon_2d(u, w, poly_2d) {
-            mask[v] = val;
-            affected += 1;
-        }
+    if poly.edges.is_empty() {
+        return 0;
     }
-    affected
+    let val = value.clamp(0.0, 1.0);
+    let mask_p = mask.as_mut_ptr() as usize;
+    let affected = std::sync::atomic::AtomicU32::new(0);
+    let px = &geom.px;
+    let py = &geom.py;
+    let pz = &geom.pz;
+    parallel_for(vc, 4096, |beg, end| unsafe {
+        let dst = mask_p as *mut f32;
+        let mut local = 0u32;
+        for v in beg..end {
+            let u = px[v] * axis_u[0] + py[v] * axis_u[1] + pz[v] * axis_u[2];
+            let w = px[v] * axis_v[0] + py[v] * axis_v[1] + pz[v] * axis_v[2];
+            if poly.contains(u, w) {
+                *dst.add(v) = val;
+                local += 1;
+            }
+        }
+        if local > 0 {
+            affected.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    affected.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Lasso Hide over a 2D polygon projected onto `(axis_u, axis_v)`.
@@ -1704,11 +1628,15 @@ pub fn lasso_hide(
 ) -> u32 {
     let vc = geom.vertex_count();
     attrs.vert_hide.resize(vc, false);
+    let poly = LassoPoly2d::new(poly_2d);
+    if poly.edges.is_empty() {
+        return 0;
+    }
     let mut affected = 0u32;
     for v in 0..vc {
         let u = geom.px[v] * axis_u[0] + geom.py[v] * axis_u[1] + geom.pz[v] * axis_u[2];
         let w = geom.px[v] * axis_v[0] + geom.py[v] * axis_v[1] + geom.pz[v] * axis_v[2];
-        if point_in_polygon_2d(u, w, poly_2d) {
+        if poly.contains(u, w) {
             attrs.vert_hide.set(v, hide);
             affected += 1;
         }
@@ -1725,19 +1653,9 @@ pub fn lasso_face_set(
     axis_v: [f32; 3],
     face_set_id: i32,
 ) -> u32 {
-    let vc = geom.vertex_count();
-    let col = attrs.ensure_column(AttrDomain::Vertex, semantic::FACE_SET, AttrType::I32, vc);
-    let AttrColumn::I32(fs) = col else { return 0; };
-    let mut affected = 0u32;
-    for v in 0..vc {
-        let u = geom.px[v] * axis_u[0] + geom.py[v] * axis_u[1] + geom.pz[v] * axis_u[2];
-        let w = geom.px[v] * axis_v[0] + geom.py[v] * axis_v[1] + geom.pz[v] * axis_v[2];
-        if point_in_polygon_2d(u, w, poly_2d) {
-            fs[v] = face_set_id;
-            affected += 1;
-        }
-    }
-    affected
+    let poly = LassoPoly2d::new(poly_2d);
+    let along = |p: [f32; 3], axis: [f32; 3]| p[0] * axis[0] + p[1] * axis[1] + p[2] * axis[2];
+    face_sets::assign_inside(geom, attrs, face_set_id, |p| poly.contains(along(p, axis_u), along(p, axis_v)))
 }
 
 /// **Line Trim Gesture**: cuts and cleanly caps the mesh along plane `(plane_origin, plane_normal)`!
@@ -1780,18 +1698,19 @@ pub fn lasso_trim(
             attrs: attrs.clone(),
         });
     }
+    let poly = LassoPoly2d::new(poly_2d);
     let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
     for t in 0..geom.tri_count() {
         let tb = t * 3;
         let a = geom.tri_indices[tb] as usize;
         let b = geom.tri_indices[tb + 1] as usize;
         let c = geom.tri_indices[tb + 2] as usize;
-        let cx = (geom.px[a] + geom.px[b] + geom.px[c]) / 3.0;
-        let cy = (geom.py[a] + geom.py[b] + geom.py[c]) / 3.0;
-        let cz = (geom.pz[a] + geom.pz[b] + geom.pz[c]) / 3.0;
+        let cx = (geom.px[a] + geom.px[b] + geom.px[c]) * (1.0 / 3.0);
+        let cy = (geom.py[a] + geom.py[b] + geom.py[c]) * (1.0 / 3.0);
+        let cz = (geom.pz[a] + geom.pz[b] + geom.pz[c]) * (1.0 / 3.0);
         let u = cx * axis_u[0] + cy * axis_u[1] + cz * axis_u[2];
         let v = cx * axis_v[0] + cy * axis_v[1] + cz * axis_v[2];
-        let inside = point_in_polygon_2d(u, v, poly_2d);
+        let inside = poly.contains(u, v);
         if inside == invert {
             keep_tris.push([a as u32, b as u32, c as u32]);
         }
@@ -1854,9 +1773,9 @@ pub fn box_trim(
         let a = geom.tri_indices[tb] as usize;
         let b = geom.tri_indices[tb + 1] as usize;
         let c = geom.tri_indices[tb + 2] as usize;
-        let cx = (geom.px[a] + geom.px[b] + geom.px[c]) / 3.0;
-        let cy = (geom.py[a] + geom.py[b] + geom.py[c]) / 3.0;
-        let cz = (geom.pz[a] + geom.pz[b] + geom.pz[c]) / 3.0;
+        let cx = (geom.px[a] + geom.px[b] + geom.px[c]) * (1.0 / 3.0);
+        let cy = (geom.py[a] + geom.py[b] + geom.py[c]) * (1.0 / 3.0);
+        let cz = (geom.pz[a] + geom.pz[b] + geom.pz[c]) * (1.0 / 3.0);
         let inside = cx >= min[0] && cx <= max[0] && cy >= min[1] && cy <= max[1] && cz >= min[2] && cz <= max[2];
         if !inside {
             keep_tris.push([a as u32, b as u32, c as u32]);
@@ -1913,23 +1832,18 @@ pub fn mesh_fairing(
     iterations: u32,
 ) -> u32 {
     let vc = geom.vertex_count();
-    let adj = {
-        geom.ensure_adjacency();
-        geom.adjacency.clone()
-    };
+    geom.ensure_adjacency();
     let mask = match attrs.get(AttrDomain::Vertex, semantic::SCULPT_MASK) {
         Some(AttrColumn::F32(m)) if m.len() == vc => Some(m.as_slice()),
         _ => None,
     };
 
     let mut active: Vec<usize> = Vec::new();
-    let mut is_active = vec![false; vc];
     for v in 0..vc {
         let masked = mask.is_some_and(|m| m[v] > 0.5);
         let sel = attrs.vert_select.get(v);
         if masked || sel {
             active.push(v);
-            is_active[v] = true;
         }
     }
     if active.is_empty() {
@@ -1937,13 +1851,14 @@ pub fn mesh_fairing(
     }
 
     let iters = iterations.clamp(1, 200);
-    let mut lx = vec![0.0f32; vc];
-    let mut ly = vec![0.0f32; vc];
-    let mut lz = vec![0.0f32; vc];
+    let adj = &geom.adjacency;
+    let px = &mut geom.px;
+    let py = &mut geom.py;
+    let pz = &mut geom.pz;
 
-    for _ in 0..iters {
-        if !tangency_c1 {
-            // C0 Harmonic fairing: Gauss-Seidel Laplacian relaxation ΔP = 0
+    if !tangency_c1 {
+        // C0 Harmonic fairing: Gauss-Seidel Laplacian relaxation ΔP = 0
+        for _ in 0..iters {
             for &v in &active {
                 let nbs = adj.neighbors_of(v as u32);
                 if nbs.is_empty() {
@@ -1951,55 +1866,109 @@ pub fn mesh_fairing(
                 }
                 let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
                 for &nb in nbs {
-                    sx += geom.px[nb as usize];
-                    sy += geom.py[nb as usize];
-                    sz += geom.pz[nb as usize];
+                    let nbu = nb as usize;
+                    sx += px[nbu];
+                    sy += py[nbu];
+                    sz += pz[nbu];
                 }
                 let inv = 1.0 / nbs.len() as f32;
-                geom.px[v] = sx * inv;
-                geom.py[v] = sy * inv;
-                geom.pz[v] = sz * inv;
+                px[v] = sx * inv;
+                py[v] = sy * inv;
+                pz[v] = sz * inv;
             }
-        } else {
-            // C1 Biharmonic fairing: Δ(ΔP) = 0 preserves boundary tangency!
-            // Compute Laplacian L(v) = avg(nb) - P(v) on active + 1-ring boundary neighbors.
-            for v in 0..vc {
-                let nbs = adj.neighbors_of(v as u32);
-                if nbs.is_empty() {
-                    lx[v] = 0.0; ly[v] = 0.0; lz[v] = 0.0;
-                    continue;
-                }
-                let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
-                for &nb in nbs {
-                    sx += geom.px[nb as usize];
-                    sy += geom.py[nb as usize];
-                    sz += geom.pz[nb as usize];
-                }
-                let inv = 1.0 / nbs.len() as f32;
-                lx[v] = sx * inv - geom.px[v];
-                ly[v] = sy * inv - geom.py[v];
-                lz[v] = sz * inv - geom.pz[v];
+        }
+    } else {
+        // C1 Biharmonic fairing: Δ(ΔP) = 0 preserves boundary tangency!
+        // Only active vertices and their 1-ring boundary neighbors ever contribute to the update,
+        // avoiding full-mesh O(iters * V) sweeps on localized masked patches.
+        let mut in_lap = BitSet::new(vc);
+        let mut lap_verts: Vec<usize> = Vec::with_capacity(active.len() * 2);
+        for &v in &active {
+            if !in_lap.get(v) {
+                in_lap.set(v, true);
+                lap_verts.push(v);
             }
-            for &v in &active {
-                let nbs = adj.neighbors_of(v as u32);
-                if nbs.is_empty() {
-                    continue;
+            for &nb in adj.neighbors_of(v as u32) {
+                let nbu = nb as usize;
+                if nbu < vc && !in_lap.get(nbu) {
+                    in_lap.set(nbu, true);
+                    lap_verts.push(nbu);
                 }
-                let (mut slx, mut sly, mut slz) = (0.0, 0.0, 0.0);
-                for &nb in nbs {
-                    slx += lx[nb as usize];
-                    sly += ly[nb as usize];
-                    slz += lz[nb as usize];
-                }
-                let inv = 1.0 / nbs.len() as f32;
-                // Biharmonic update: drive L(v) -> avg(L(nb)) smoothly with stability damping 0.4!
-                let bx = lx[v] - slx * inv;
-                let by = ly[v] - sly * inv;
-                let bz = lz[v] - slz * inv;
-                geom.px[v] += bx * 0.4;
-                geom.py[v] += by * 0.4;
-                geom.pz[v] += bz * 0.4;
             }
+        }
+        let mut lx = vec![0.0f32; vc];
+        let mut ly = vec![0.0f32; vc];
+        let mut lz = vec![0.0f32; vc];
+
+        for _ in 0..iters {
+            let lx_p = lx.as_mut_ptr() as usize;
+            let ly_p = ly.as_mut_ptr() as usize;
+            let lz_p = lz.as_mut_ptr() as usize;
+            let px_r: &[f32] = px;
+            let py_r: &[f32] = py;
+            let pz_r: &[f32] = pz;
+            let lap_r: &[usize] = &lap_verts;
+            parallel_for(lap_r.len(), 2048, |beg, end| unsafe {
+                let lxp = lx_p as *mut f32;
+                let lyp = ly_p as *mut f32;
+                let lzp = lz_p as *mut f32;
+                for i in beg..end {
+                    let v = lap_r[i];
+                    let nbs = adj.neighbors_of(v as u32);
+                    if nbs.is_empty() {
+                        *lxp.add(v) = 0.0;
+                        *lyp.add(v) = 0.0;
+                        *lzp.add(v) = 0.0;
+                        continue;
+                    }
+                    let (mut sx, mut sy, mut sz) = (0.0, 0.0, 0.0);
+                    for &nb in nbs {
+                        let nbu = nb as usize;
+                        sx += px_r[nbu];
+                        sy += py_r[nbu];
+                        sz += pz_r[nbu];
+                    }
+                    let inv = 1.0 / nbs.len() as f32;
+                    *lxp.add(v) = sx * inv - px_r[v];
+                    *lyp.add(v) = sy * inv - py_r[v];
+                    *lzp.add(v) = sz * inv - pz_r[v];
+                }
+            });
+
+            let px_p = px.as_mut_ptr() as usize;
+            let py_p = py.as_mut_ptr() as usize;
+            let pz_p = pz.as_mut_ptr() as usize;
+            let lx_r: &[f32] = &lx;
+            let ly_r: &[f32] = &ly;
+            let lz_r: &[f32] = &lz;
+            let act_r: &[usize] = &active;
+            parallel_for(act_r.len(), 2048, |beg, end| unsafe {
+                let pxp = px_p as *mut f32;
+                let pyp = py_p as *mut f32;
+                let pzp = pz_p as *mut f32;
+                for i in beg..end {
+                    let v = act_r[i];
+                    let nbs = adj.neighbors_of(v as u32);
+                    if nbs.is_empty() {
+                        continue;
+                    }
+                    let (mut slx, mut sly, mut slz) = (0.0, 0.0, 0.0);
+                    for &nb in nbs {
+                        let nbu = nb as usize;
+                        slx += lx_r[nbu];
+                        sly += ly_r[nbu];
+                        slz += lz_r[nbu];
+                    }
+                    let inv = 1.0 / nbs.len() as f32;
+                    // Biharmonic update: drive L(v) -> avg(L(nb)) smoothly with stability damping 0.4!
+                    let bx = lx_r[v] - slx * inv;
+                    let by = ly_r[v] - sly * inv;
+                    let bz = lz_r[v] - slz * inv;
+                    *pxp.add(v) += bx * 0.4;
+                    *pyp.add(v) += by * 0.4;
+                    *pzp.add(v) += bz * 0.4;
+                }
+            });
         }
     }
 

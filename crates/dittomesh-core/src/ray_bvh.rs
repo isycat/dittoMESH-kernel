@@ -65,12 +65,18 @@ impl RayBvh {
 
         let aabb = if geom.aabb.min[0].is_finite() {
             geom.aabb
+        } else if geom.vertex_count() > 0 {
+            let r = unsafe {
+                crate::zig_ffi::dm_zig_compute_aabb_range(
+                    geom.px.as_ptr(),
+                    geom.py.as_ptr(),
+                    geom.pz.as_ptr(),
+                    geom.vertex_count(),
+                )
+            };
+            Aabb::from_zig(r)
         } else {
-            let mut b = Aabb::EMPTY;
-            for i in 0..geom.vertex_count() {
-                b.expand_point([geom.px[i], geom.py[i], geom.pz[i]]);
-            }
-            b
+            Aabb::EMPTY
         };
         let ext = aabb.extent();
         let flat_y = ext[1] < 1e-5 * ext[0].max(ext[2]).max(1.0);
@@ -101,25 +107,33 @@ impl RayBvh {
             let py = py_p as *const f32;
             let pz = pz_p as *const f32;
             let ti = ti_p as *const u32;
-            for t in beg..end {
-                let b = t * 3;
-                let a = *ti.add(b) as usize;
-                let b_i = *ti.add(b + 1) as usize;
-                let c = *ti.add(b + 2) as usize;
-                let cx = (*px.add(a) + *px.add(b_i) + *px.add(c)) * (1.0 / 3.0);
-                let cy = (*py.add(a) + *py.add(b_i) + *py.add(c)) * (1.0 / 3.0);
-                let cz = (*pz.add(a) + *pz.add(b_i) + *pz.add(c)) * (1.0 / 3.0);
-                let code = if flat_y {
+            const THIRD: f32 = 1.0 / 3.0;
+            if flat_y {
+                for t in beg..end {
+                    let b = t * 3;
+                    let a = *ti.add(b) as usize;
+                    let b_i = *ti.add(b + 1) as usize;
+                    let c = *ti.add(b + 2) as usize;
+                    let cx = (*px.add(a) + *px.add(b_i) + *px.add(c)) * THIRD;
+                    let cz = (*pz.add(a) + *pz.add(b_i) + *pz.add(c)) * THIRD;
                     let qx = ((cx - aabb.min[0]) * sx).clamp(0.0, 4095.0) as u32;
                     let qz = ((cz - aabb.min[2]) * sz).clamp(0.0, 4095.0) as u32;
-                    morton2d_12bit(qx, qz)
-                } else {
+                    *pp.add(t) = (morton2d_12bit(qx, qz), t as u32);
+                }
+            } else {
+                for t in beg..end {
+                    let b = t * 3;
+                    let a = *ti.add(b) as usize;
+                    let b_i = *ti.add(b + 1) as usize;
+                    let c = *ti.add(b + 2) as usize;
+                    let cx = (*px.add(a) + *px.add(b_i) + *px.add(c)) * THIRD;
+                    let cy = (*py.add(a) + *py.add(b_i) + *py.add(c)) * THIRD;
+                    let cz = (*pz.add(a) + *pz.add(b_i) + *pz.add(c)) * THIRD;
                     let qx = ((cx - aabb.min[0]) * sx).clamp(0.0, 255.0) as u32;
                     let qy = ((cy - aabb.min[1]) * sy).clamp(0.0, 255.0) as u32;
                     let qz = ((cz - aabb.min[2]) * sz).clamp(0.0, 255.0) as u32;
-                    morton3d_8bit(qx, qy, qz)
-                };
-                *pp.add(t) = (code, t as u32);
+                    *pp.add(t) = (morton3d_8bit(qx, qy, qz), t as u32);
+                }
             }
         });
 
@@ -340,22 +354,25 @@ impl RayBvh {
             sp -= 1;
             let n_idx = stack[sp] as usize;
             let Some(node) = self.nodes.get(n_idx) else { continue; };
-            let (ox, oy, oz) = (node.origin_x, node.origin_y, node.origin_z);
+            let (cx, cy, cz) = (center[0] - node.origin_x, center[1] - node.origin_y, center[2] - node.origin_z);
             let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
             for lane in 0..8 {
                 let ch = node.child[lane];
                 if ch == ZIG_NO_HIT { continue; }
-                let min_x = ox + node.qmin_x[lane] as f32 * sx;
-                let max_x = ox + node.qmax_x[lane] as f32 * sx;
-                let min_y = oy + node.qmin_y[lane] as f32 * sy;
-                let max_y = oy + node.qmax_y[lane] as f32 * sy;
-                let min_z = oz + node.qmin_z[lane] as f32 * sz;
-                let max_z = oz + node.qmax_z[lane] as f32 * sz;
-
-                let dx = if center[0] < min_x { min_x - center[0] } else if center[0] > max_x { center[0] - max_x } else { 0.0 };
-                let dy = if center[1] < min_y { min_y - center[1] } else if center[1] > max_y { center[1] - max_y } else { 0.0 };
-                let dz = if center[2] < min_z { min_z - center[2] } else if center[2] > max_z { center[2] - max_z } else { 0.0 };
-                if dx * dx + dy * dy + dz * dz > r2 { continue; }
+                let min_x = node.qmin_x[lane] as f32 * sx;
+                let max_x = node.qmax_x[lane] as f32 * sx;
+                let dx = if cx < min_x { min_x - cx } else if cx > max_x { cx - max_x } else { 0.0 };
+                let dx2 = dx * dx;
+                if dx2 > r2 { continue; }
+                let min_y = node.qmin_y[lane] as f32 * sy;
+                let max_y = node.qmax_y[lane] as f32 * sy;
+                let dy = if cy < min_y { min_y - cy } else if cy > max_y { cy - max_y } else { 0.0 };
+                let dxy2 = dx2 + dy * dy;
+                if dxy2 > r2 { continue; }
+                let min_z = node.qmin_z[lane] as f32 * sz;
+                let max_z = node.qmax_z[lane] as f32 * sz;
+                let dz = if cz < min_z { min_z - cz } else if cz > max_z { cz - max_z } else { 0.0 };
+                if dxy2 + dz * dz > r2 { continue; }
 
                 if (ch & LEAF_BIT) != 0 {
                     let p_idx = (ch & !LEAF_BIT) as usize;
@@ -373,6 +390,351 @@ impl RayBvh {
             }
         }
         true
+    }
+
+    /// Collects all triangle indices whose BVH8 leaf packet overlaps AABB `[min, max]` in O(log N + k).
+    /// Returns `false` if the BVH is not built/valid so callers can fall back cleanly.
+    pub fn query_aabb(&self, min: [f32; 3], max: [f32; 3], out_tris: &mut Vec<u32>) -> bool {
+        out_tris.clear();
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return false;
+        }
+        if (self.root & LEAF_BIT) != 0 {
+            let p_idx = (self.root & !LEAF_BIT) as usize;
+            if let Some(pkt) = self.packets.get(p_idx) {
+                for &tid in &pkt.tri_id {
+                    if tid != ZIG_NO_HIT {
+                        out_tris.push(tid);
+                    }
+                }
+            }
+            return true;
+        }
+
+        let mut stack = [0u32; 256];
+        let mut sp = 1usize;
+        stack[0] = self.root;
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n_idx = if let Some(v) = overflow.pop() {
+                v as usize
+            } else {
+                sp -= 1;
+                stack[sp] as usize
+            };
+            let Some(node) = self.nodes.get(n_idx) else { continue; };
+            let (rmin_x, rmax_x) = (min[0] - node.origin_x, max[0] - node.origin_x);
+            let (rmin_y, rmax_y) = (min[1] - node.origin_y, max[1] - node.origin_y);
+            let (rmin_z, rmax_z) = (min[2] - node.origin_z, max[2] - node.origin_z);
+            let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
+            for lane in 0..8 {
+                let ch = node.child[lane];
+                if ch == ZIG_NO_HIT { continue; }
+                let min_x = node.qmin_x[lane] as f32 * sx;
+                let max_x = node.qmax_x[lane] as f32 * sx;
+                if max_x < rmin_x || min_x > rmax_x { continue; }
+                let min_y = node.qmin_y[lane] as f32 * sy;
+                let max_y = node.qmax_y[lane] as f32 * sy;
+                if max_y < rmin_y || min_y > rmax_y { continue; }
+                let min_z = node.qmin_z[lane] as f32 * sz;
+                let max_z = node.qmax_z[lane] as f32 * sz;
+                if max_z < rmin_z || min_z > rmax_z { continue; }
+
+                if (ch & LEAF_BIT) != 0 {
+                    let p_idx = (ch & !LEAF_BIT) as usize;
+                    if let Some(pkt) = self.packets.get(p_idx) {
+                        for &tid in &pkt.tri_id {
+                            if tid != ZIG_NO_HIT {
+                                out_tris.push(tid);
+                            }
+                        }
+                    }
+                } else if sp < stack.len() {
+                    stack[sp] = ch;
+                    sp += 1;
+                } else {
+                    overflow.push(ch);
+                }
+            }
+        }
+        true
+    }
+
+    /// Counts all ray-triangle intersections (`t > 0.0`) along `origin + t * dir` in a single `f64` BVH traversal.
+    /// Reads triangle data directly from L1-resident `TriPacket8` lanes and hoists per-node slab terms out of the 8-lane loop.
+    pub(crate) fn count_ray_hits_f64(&self, origin: [f64; 3], dir: [f64; 3]) -> u32 {
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return 0;
+        }
+        let inv = [
+            if dir[0].abs() > 1e-30 { 1.0 / dir[0] } else { 1e30_f64.copysign(dir[0]) },
+            if dir[1].abs() > 1e-30 { 1.0 / dir[1] } else { 1e30_f64.copysign(dir[1]) },
+            if dir[2].abs() > 1e-30 { 1.0 / dir[2] } else { 1e30_f64.copysign(dir[2]) },
+        ];
+        let abs_inv = [inv[0].abs(), inv[1].abs(), inv[2].abs()];
+        let mut hits = 0u32;
+        let test_packet = |p_idx: usize, hits: &mut u32| {
+            let Some(pkt) = self.packets.get(p_idx) else { return; };
+            for lane in 0..8 {
+                if pkt.tri_id[lane] == ZIG_NO_HIT {
+                    continue;
+                }
+                let ax = pkt.ax[lane] as f64;
+                let ay = pkt.ay[lane] as f64;
+                let az = pkt.az[lane] as f64;
+                let e1x = pkt.e1x[lane] as f64;
+                let e1y = pkt.e1y[lane] as f64;
+                let e1z = pkt.e1z[lane] as f64;
+                let e2x = pkt.e2x[lane] as f64;
+                let e2y = pkt.e2y[lane] as f64;
+                let e2z = pkt.e2z[lane] as f64;
+                let hx = dir[1] * e2z - dir[2] * e2y;
+                let hy = dir[2] * e2x - dir[0] * e2z;
+                let hz = dir[0] * e2y - dir[1] * e2x;
+                let det = e1x * hx + e1y * hy + e1z * hz;
+                if det.abs() < 1e-15 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let sx = origin[0] - ax;
+                let sy = origin[1] - ay;
+                let sz = origin[2] - az;
+                let u = (sx * hx + sy * hy + sz * hz) * inv_det;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let qx = sy * e1z - sz * e1y;
+                let qy = sz * e1x - sx * e1z;
+                let qz = sx * e1y - sy * e1x;
+                let v = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
+                if t > 0.0 {
+                    *hits += 1;
+                }
+            }
+        };
+        if (self.root & LEAF_BIT) != 0 {
+            test_packet((self.root & !LEAF_BIT) as usize, &mut hits);
+            return hits;
+        }
+        let mut stack = [0u32; 256];
+        let mut sp = 1usize;
+        stack[0] = self.root;
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let n_idx = if let Some(v) = overflow.pop() {
+                v as usize
+            } else {
+                sp -= 1;
+                stack[sp] as usize
+            };
+            let Some(node) = self.nodes.get(n_idx) else { continue; };
+            let sx = node.scale_x as f64;
+            let sy = node.scale_y as f64;
+            let sz = node.scale_z as f64;
+            let base_x = (node.origin_x as f64 - origin[0]) * inv[0];
+            let base_y = (node.origin_y as f64 - origin[1]) * inv[1];
+            let base_z = (node.origin_z as f64 - origin[2]) * inv[2];
+            let step_x = sx * inv[0];
+            let step_y = sy * inv[1];
+            let step_z = sz * inv[2];
+            let pad_tx = (sx * 1e-3 + 1e-5) * abs_inv[0];
+            let pad_ty = (sy * 1e-3 + 1e-5) * abs_inv[1];
+            let pad_tz = (sz * 1e-3 + 1e-5) * abs_inv[2];
+            for lane in 0..8 {
+                let ch = node.child[lane];
+                if ch == ZIG_NO_HIT {
+                    continue;
+                }
+                let tx0 = base_x + node.qmin_x[lane] as f64 * step_x;
+                let tx1 = base_x + node.qmax_x[lane] as f64 * step_x;
+                let mut tmin = (tx0.min(tx1) - pad_tx).max(0.0);
+                let mut tmax = tx0.max(tx1) + pad_tx;
+                if tmax < tmin {
+                    continue;
+                }
+
+                let ty0 = base_y + node.qmin_y[lane] as f64 * step_y;
+                let ty1 = base_y + node.qmax_y[lane] as f64 * step_y;
+                tmin = tmin.max(ty0.min(ty1) - pad_ty);
+                tmax = tmax.min(ty0.max(ty1) + pad_ty);
+                if tmax < tmin {
+                    continue;
+                }
+
+                let tz0 = base_z + node.qmin_z[lane] as f64 * step_z;
+                let tz1 = base_z + node.qmax_z[lane] as f64 * step_z;
+                tmin = tmin.max(tz0.min(tz1) - pad_tz);
+                tmax = tmax.min(tz0.max(tz1) + pad_tz);
+
+                if tmax < tmin {
+                    continue;
+                }
+                if (ch & LEAF_BIT) != 0 {
+                    test_packet((ch & !LEAF_BIT) as usize, &mut hits);
+                } else if sp < stack.len() {
+                    stack[sp] = ch;
+                    sp += 1;
+                } else {
+                    overflow.push(ch);
+                }
+            }
+        }
+        hits
+    }
+
+    /// Exact O(log T) branch-and-bound nearest-triangle query over the quantized BVH8.
+    /// Returns `(tri_index, dist_sq, bary)` for the closest triangle strictly within `max_dist`.
+    pub fn nearest_triangle(&self, p: [f32; 3], max_dist: Option<f32>) -> Option<(usize, f32, [f32; 3])> {
+        self.nearest_triangle_counted(p, max_dist).0
+    }
+
+    fn nearest_triangle_counted(
+        &self,
+        p: [f32; 3],
+        max_dist: Option<f32>,
+    ) -> (Option<(usize, f32, [f32; 3])>, usize) {
+        if !self.valid || self.packets.is_empty() || self.root == ZIG_NO_HIT {
+            return (None, 0);
+        }
+        let mut best_d2 = match max_dist {
+            Some(d) if d < 0.0 => return (None, 0),
+            Some(d) => d * d,
+            None => f32::INFINITY,
+        };
+        let mut best_tri = usize::MAX;
+        let mut best_bary = [1.0f32, 0.0, 0.0];
+        let mut tested = 0usize;
+
+        let eval_packet = |pkt: &TriPacket8,
+                           best_d2: &mut f32,
+                           best_tri: &mut usize,
+                           best_bary: &mut [f32; 3],
+                           tested: &mut usize| {
+            for lane in 0..8 {
+                let tid = pkt.tri_id[lane];
+                if tid == ZIG_NO_HIT {
+                    continue;
+                }
+                *tested += 1;
+                let a = [pkt.ax[lane], pkt.ay[lane], pkt.az[lane]];
+                let b = [a[0] + pkt.e1x[lane], a[1] + pkt.e1y[lane], a[2] + pkt.e1z[lane]];
+                let c = [a[0] + pkt.e2x[lane], a[1] + pkt.e2y[lane], a[2] + pkt.e2z[lane]];
+                let (d2, bary) = crate::data_transfer::closest_point_on_triangle(p, a, b, c);
+                if d2 < *best_d2 {
+                    *best_d2 = d2;
+                    *best_tri = tid as usize;
+                    *best_bary = bary;
+                }
+            }
+        };
+
+        if (self.root & LEAF_BIT) != 0 {
+            let p_idx = (self.root & !LEAF_BIT) as usize;
+            if let Some(pkt) = self.packets.get(p_idx) {
+                eval_packet(pkt, &mut best_d2, &mut best_tri, &mut best_bary, &mut tested);
+            }
+            let hit = (best_tri != usize::MAX).then_some((best_tri, best_d2, best_bary));
+            return (hit, tested);
+        }
+
+        let mut stack = [(0u32, 0.0f32); 256];
+        let mut overflow: Vec<(u32, f32)> = Vec::new();
+        let mut sp = 1usize;
+        stack[0] = (self.root, 0.0);
+
+        while sp > 0 || !overflow.is_empty() {
+            let (n_idx_u32, lb_d2) = if let Some(entry) = overflow.pop() {
+                entry
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if lb_d2 >= best_d2 {
+                continue;
+            }
+            let Some(node) = self.nodes.get(n_idx_u32 as usize) else {
+                continue;
+            };
+            let (px, py, pz) = (p[0] - node.origin_x, p[1] - node.origin_y, p[2] - node.origin_z);
+            let (sx, sy, sz) = (node.scale_x, node.scale_y, node.scale_z);
+
+            let mut lanes = [(0u32, 0.0f32); 8];
+            let mut n_lanes = 0usize;
+            for lane in 0..8 {
+                let ch = node.child[lane];
+                if ch == ZIG_NO_HIT {
+                    continue;
+                }
+                let min_x = node.qmin_x[lane] as f32 * sx;
+                let max_x = node.qmax_x[lane] as f32 * sx;
+                let dx = if px < min_x { min_x - px } else if px > max_x { px - max_x } else { 0.0 };
+                let dx2 = dx * dx;
+                if dx2 >= best_d2 { continue; }
+                let min_y = node.qmin_y[lane] as f32 * sy;
+                let max_y = node.qmax_y[lane] as f32 * sy;
+                let dy = if py < min_y { min_y - py } else if py > max_y { py - max_y } else { 0.0 };
+                let dxy2 = dx2 + dy * dy;
+                if dxy2 >= best_d2 { continue; }
+                let min_z = node.qmin_z[lane] as f32 * sz;
+                let max_z = node.qmax_z[lane] as f32 * sz;
+                let dz = if pz < min_z { min_z - pz } else if pz > max_z { pz - max_z } else { 0.0 };
+                let d2 = dxy2 + dz * dz;
+                if d2 < best_d2 {
+                    lanes[n_lanes] = (ch, d2);
+                    n_lanes += 1;
+                }
+            }
+
+            // Insertion-sort up to 8 children by ascending lower-bound distance.
+            for i in 1..n_lanes {
+                let key = lanes[i];
+                let mut j = i;
+                while j > 0 && lanes[j - 1].1 > key.1 {
+                    lanes[j] = lanes[j - 1];
+                    j -= 1;
+                }
+                lanes[j] = key;
+            }
+
+            // Evaluate closer leaf packets immediately to tighten `best_d2` before pushing internal nodes.
+            let mut internal = [(0u32, 0.0f32); 8];
+            let mut n_internal = 0usize;
+            for &(ch, d2) in &lanes[..n_lanes] {
+                if d2 >= best_d2 {
+                    break;
+                }
+                if (ch & LEAF_BIT) != 0 {
+                    let p_idx = (ch & !LEAF_BIT) as usize;
+                    if let Some(pkt) = self.packets.get(p_idx) {
+                        eval_packet(pkt, &mut best_d2, &mut best_tri, &mut best_bary, &mut tested);
+                    }
+                } else {
+                    internal[n_internal] = (ch, d2);
+                    n_internal += 1;
+                }
+            }
+
+            // Push internal children farthest-first so the closest is popped next.
+            for i in (0..n_internal).rev() {
+                let (ch, d2) = internal[i];
+                if d2 >= best_d2 {
+                    continue;
+                }
+                if sp < stack.len() && overflow.is_empty() {
+                    stack[sp] = (ch, d2);
+                    sp += 1;
+                } else {
+                    overflow.push((ch, d2));
+                }
+            }
+        }
+
+        let hit = (best_tri != usize::MAX).then_some((best_tri, best_d2, best_bary));
+        (hit, tested)
     }
 
     #[inline]
@@ -947,6 +1309,83 @@ mod tests {
                     cand.contains(&(t as u32)),
                     "BVH query_sphere missed intersecting triangle {t}"
                 );
+            }
+        }
+        assert!(brute_hits > 0);
+    }
+
+    #[test]
+    fn nearest_triangle_prunes_and_matches_bruteforce_at_near_and_far_distances() {
+        let mut mesh = make_icosphere(1.0, 5); // 20,480 triangles
+        mesh.ensure_ray_bvh();
+        let g = &mesh.geom;
+        let queries = [
+            [0.02f32, 0.03, 1.05],
+            [-0.7, 0.6, -0.4],
+            [25.0, -40.0, 15.0],
+        ];
+        for &q in &queries {
+            let (hit, tested) = mesh.ray_bvh.nearest_triangle_counted(q, None);
+            let (tri, d2, _) = hit.expect("nearest triangle must exist");
+            assert!(
+                tested < g.tri_count() / 25,
+                "BVH8 nearest_triangle must prune >96% of triangles for {q:?}, tested {tested} of {}",
+                g.tri_count()
+            );
+            let mut brute_d2 = f32::INFINITY;
+            for t in 0..g.tri_count() {
+                let a = g.vertex_pos(g.tri_indices[t * 3]);
+                let b = g.vertex_pos(g.tri_indices[t * 3 + 1]);
+                let c = g.vertex_pos(g.tri_indices[t * 3 + 2]);
+                let (td2, _) = crate::data_transfer::closest_point_on_triangle(q, a, b, c);
+                if td2 < brute_d2 {
+                    brute_d2 = td2;
+                }
+            }
+            assert!(
+                (d2 - brute_d2).abs() <= 1e-4 * brute_d2.max(1.0),
+                "BVH8 nearest_triangle d2={d2} (tri={tri}) drifted from brute_d2={brute_d2} for {q:?}"
+            );
+        }
+        // Tight max_dist cutoff must reject out-of-range queries.
+        assert!(mesh.ray_bvh.nearest_triangle([25.0, -40.0, 15.0], Some(1.0)).is_none());
+    }
+
+    #[test]
+    fn query_aabb_prunes_and_matches_bruteforce() {
+        let mut mesh = make_icosphere(1.0, 5); // 20,480 triangles
+        mesh.ensure_ray_bvh();
+        let qmin = [-0.08f32, -0.08, 0.92];
+        let qmax = [0.08f32, 0.08, 1.08];
+        let mut cand = Vec::new();
+        assert!(mesh.ray_bvh.query_aabb(qmin, qmax, &mut cand));
+        assert!(
+            cand.len() < mesh.geom.tri_count() / 20,
+            "BVH query_aabb must prune >95% of triangles, got {} of {}",
+            cand.len(),
+            mesh.geom.tri_count()
+        );
+        let g = &mesh.geom;
+        let mut brute_hits = 0usize;
+        for t in 0..g.tri_count() {
+            let tb = t * 3;
+            let (a, b, c) = (
+                g.tri_indices[tb] as usize,
+                g.tri_indices[tb + 1] as usize,
+                g.tri_indices[tb + 2] as usize,
+            );
+            let minx = g.px[a].min(g.px[b]).min(g.px[c]);
+            let maxx = g.px[a].max(g.px[b]).max(g.px[c]);
+            let miny = g.py[a].min(g.py[b]).min(g.py[c]);
+            let maxy = g.py[a].max(g.py[b]).max(g.py[c]);
+            let minz = g.pz[a].min(g.pz[b]).min(g.pz[c]);
+            let maxz = g.pz[a].max(g.pz[b]).max(g.pz[c]);
+            if maxx >= qmin[0] && minx <= qmax[0]
+                && maxy >= qmin[1] && miny <= qmax[1]
+                && maxz >= qmin[2] && minz <= qmax[2]
+            {
+                brute_hits += 1;
+                assert!(cand.contains(&(t as u32)), "BVH query_aabb missed overlapping triangle {t}");
             }
         }
         assert!(brute_hits > 0);

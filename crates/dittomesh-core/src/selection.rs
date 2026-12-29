@@ -17,12 +17,13 @@
 //!   and **Select by Trait** (Non-Manifold, Boundary Rim, Loose, Interior Faces, Poles, Sharp, Seams, N-Gons/Tris/Quads).
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::bitset::BitSet;
 use crate::geometry::GeometryStore;
 use crate::topology::{HalfEdgeMesh, NONE};
+use crate::weight_paint::VertexKdTree;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +306,70 @@ fn for_each_face_he(topo: &HalfEdgeMesh, face: usize, mut f: impl FnMut(u32)) {
 }
 
 #[inline]
+fn face_centroid(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> [f32; 3] {
+    let (mut cx, mut cy, mut cz) = (0.0f32, 0.0f32, 0.0f32);
+    let mut n = 0u32;
+    for_each_face_he(topo, face, |he| {
+        if n < 16 {
+            let a = topo.he_origin[he as usize] as usize;
+            cx += geom.px[a];
+            cy += geom.py[a];
+            cz += geom.pz[a];
+            n += 1;
+        }
+    });
+    if n < 3 {
+        return [0.0; 3];
+    }
+    let inv_n = 1.0 / n as f32;
+    [cx * inv_n, cy * inv_n, cz * inv_n]
+}
+
+#[inline]
+fn face_normal_centroid_area(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> ([f32; 3], [f32; 3], f32) {
+    let mut verts = [0u32; 16];
+    let mut n = 0usize;
+    for_each_face_he(topo, face, |he| {
+        if n < 16 {
+            verts[n] = topo.he_origin[he as usize];
+            n += 1;
+        }
+    });
+    if n < 3 {
+        return ([0.0, 1.0, 0.0], [0.0; 3], 0.0);
+    }
+    let (mut cx, mut cy, mut cz) = (0.0f32, 0.0f32, 0.0f32);
+    for &v in &verts[..n] {
+        let a = v as usize;
+        cx += geom.px[a];
+        cy += geom.py[a];
+        cz += geom.pz[a];
+    }
+    let inv_n = 1.0 / n as f32;
+    let centroid = [cx * inv_n, cy * inv_n, cz * inv_n];
+    let a0 = verts[0] as usize;
+    let (px0, py0, pz0) = (geom.px[a0], geom.py[a0], geom.pz[a0]);
+    let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 1..(n - 1) {
+        let b = verts[i] as usize;
+        let c = verts[i + 1] as usize;
+        let e1 = [geom.px[b] - px0, geom.py[b] - py0, geom.pz[b] - pz0];
+        let e2 = [geom.px[c] - px0, geom.py[c] - py0, geom.pz[c] - pz0];
+        nx += e1[1] * e2[2] - e1[2] * e2[1];
+        ny += e1[2] * e2[0] - e1[0] * e2[2];
+        nz += e1[0] * e2[1] - e1[1] * e2[0];
+    }
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    let normal = if len > 1e-12 {
+        let inv = 1.0 / len;
+        [nx * inv, ny * inv, nz * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    (normal, centroid, 0.5 * len)
+}
+
+#[inline]
 fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> ([f32; 3], [f32; 3], f32, f32) {
     let mut verts = [0u32; 16];
     let mut n = 0usize;
@@ -321,7 +386,7 @@ fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize
     let mut perim = 0.0f32;
     for i in 0..n {
         let a = verts[i] as usize;
-        let b = verts[(i + 1) % n] as usize;
+        let b = verts[if i + 1 == n { 0 } else { i + 1 }] as usize;
         cx += geom.px[a];
         cy += geom.py[a];
         cz += geom.pz[a];
@@ -333,18 +398,24 @@ fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize
     let inv_n = 1.0 / n as f32;
     let centroid = [cx * inv_n, cy * inv_n, cz * inv_n];
     let a0 = verts[0] as usize;
+    let (px0, py0, pz0) = (geom.px[a0], geom.py[a0], geom.pz[a0]);
     let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
     for i in 1..(n - 1) {
         let b = verts[i] as usize;
         let c = verts[i + 1] as usize;
-        let e1 = [geom.px[b] - geom.px[a0], geom.py[b] - geom.py[a0], geom.pz[b] - geom.pz[a0]];
-        let e2 = [geom.px[c] - geom.px[a0], geom.py[c] - geom.py[a0], geom.pz[c] - geom.pz[a0]];
+        let e1 = [geom.px[b] - px0, geom.py[b] - py0, geom.pz[b] - pz0];
+        let e2 = [geom.px[c] - px0, geom.py[c] - py0, geom.pz[c] - pz0];
         nx += e1[1] * e2[2] - e1[2] * e2[1];
         ny += e1[2] * e2[0] - e1[0] * e2[2];
         nz += e1[0] * e2[1] - e1[1] * e2[0];
     }
     let len = (nx * nx + ny * ny + nz * nz).sqrt();
-    let normal = if len > 1e-12 { [nx / len, ny / len, nz / len] } else { [0.0, 1.0, 0.0] };
+    let normal = if len > 1e-12 {
+        let inv = 1.0 / len;
+        [nx * inv, ny * inv, nz * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
     (normal, centroid, 0.5 * len, perim)
 }
 
@@ -356,7 +427,12 @@ fn edge_dir_len(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> ([f32; 3
     let dy = geom.py[b] - geom.py[a];
     let dz = geom.pz[b] - geom.pz[a];
     let l = (dx * dx + dy * dy + dz * dz).sqrt();
-    if l > 1e-12 { ([dx / l, dy / l, dz / l], l) } else { ([1.0, 0.0, 0.0], 0.0) }
+    if l > 1e-12 {
+        let inv = 1.0 / l;
+        ([dx * inv, dy * inv, dz * inv], l)
+    } else {
+        ([1.0, 0.0, 0.0], 0.0)
+    }
 }
 
 #[inline]
@@ -369,8 +445,8 @@ fn edge_dihedral_angle(geom: &GeometryStore, topo: &HalfEdgeMesh, e: usize) -> f
     if f0 == NONE || f1 == NONE {
         return std::f32::consts::PI;
     }
-    let (n0, _, _, _) = face_normal_area_perim(geom, topo, f0 as usize);
-    let (n1, _, _, _) = face_normal_area_perim(geom, topo, f1 as usize);
+    let (n0, _, _) = face_normal_centroid_area(geom, topo, f0 as usize);
+    let (n1, _, _) = face_normal_centroid_area(geom, topo, f1 as usize);
     let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
     d.acos()
 }
@@ -948,7 +1024,7 @@ pub fn select_linked_flat_faces(
         return 0;
     }
     let cos_lim = max_angle_rad.cos();
-    let (seed_n, seed_c, _, _) = face_normal_area_perim(geom, topo, seed_face as usize);
+    let (seed_n, seed_c, _) = face_normal_centroid_area(geom, topo, seed_face as usize);
     let mut visited = vec![false; fc];
     let mut q = vec![(seed_face, seed_n)];
     visited[seed_face as usize] = true;
@@ -966,7 +1042,7 @@ pub fn select_linked_flat_faces(
             for_each_edge_face(topo, e, |nf| {
                 let nfu = nf as usize;
                 if visited[nfu] { return; }
-                let (nn, nc, _, _) = face_normal_area_perim(geom, topo, nfu);
+                let (nn, nc, _) = face_normal_centroid_area(geom, topo, nfu);
                 let dot = nn[0] * ref_n[0] + nn[1] * ref_n[1] + nn[2] * ref_n[2];
                 if dot < cos_lim { return; }
                 if coplanar_only {
@@ -1017,12 +1093,21 @@ pub fn select_linked_delimited(
         return 0;
     }
 
-    let mat_col = match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) { Some(AttrColumn::U32(v)) => Some(v.clone()), _ => None };
-    let fs_col = match attrs.get(AttrDomain::Face, semantic::FACE_SET) {
-        Some(AttrColumn::I32(v)) => Some(v.clone()),
-        _ => None,
+    let mat_col = if delimit.contains(LinkedDelimitFlags::MATERIAL) {
+        match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) { Some(AttrColumn::U32(v)) => Some(v.as_slice()), _ => None }
+    } else {
+        None
     };
-    let isl_col = match attrs.get(AttrDomain::Vertex, semantic::UV_ISLAND) { Some(AttrColumn::U32(v)) => Some(v.clone()), _ => None };
+    let fs_col = if delimit.contains(LinkedDelimitFlags::FACE_SET) {
+        match attrs.get(AttrDomain::Face, semantic::FACE_SET) { Some(AttrColumn::I32(v)) => Some(v.as_slice()), _ => None }
+    } else {
+        None
+    };
+    let isl_col = if delimit.contains(LinkedDelimitFlags::UV_ISLAND) {
+        match attrs.get(AttrDomain::Vertex, semantic::UV_ISLAND) { Some(AttrColumn::U32(v)) => Some(v.as_slice()), _ => None }
+    } else {
+        None
+    };
     let cos_lim = normal_angle_rad.cos();
 
     let mut visited = vec![false; fc];
@@ -1033,14 +1118,14 @@ pub fn select_linked_delimited(
     while head < q.len() {
         let f = q[head] as usize;
         head += 1;
-        let f_mat = mat_col.as_ref().and_then(|c| c.get(f).copied()).unwrap_or(0);
-        let f_fs = fs_col.as_ref().and_then(|c| c.get(f).copied()).unwrap_or(0);
-        let f_isl = isl_col.as_ref().and_then(|c| {
+        let f_mat = mat_col.and_then(|c| c.get(f).copied()).unwrap_or(0);
+        let f_fs = fs_col.and_then(|c| c.get(f).copied()).unwrap_or(0);
+        let f_isl = isl_col.and_then(|c| {
             let he = topo.face_first_he[f];
             c.get(topo.he_origin[he as usize] as usize).copied()
         }).unwrap_or(0);
         let f_nrm = if delimit.contains(LinkedDelimitFlags::NORMAL_ANGLE) {
-            face_normal_area_perim(geom, topo, f).0
+            face_normal_centroid_area(geom, topo, f).0
         } else {
             [0.0, 1.0, 0.0]
         };
@@ -1053,20 +1138,20 @@ pub fn select_linked_delimited(
                 let nfu = nf as usize;
                 if visited[nfu] { return; }
                 if delimit.contains(LinkedDelimitFlags::MATERIAL) {
-                    if mat_col.as_ref().and_then(|c| c.get(nfu).copied()).unwrap_or(0) != f_mat { return; }
+                    if mat_col.and_then(|c| c.get(nfu).copied()).unwrap_or(0) != f_mat { return; }
                 }
                 if delimit.contains(LinkedDelimitFlags::FACE_SET) {
-                    if fs_col.as_ref().and_then(|c| c.get(nfu).copied()).unwrap_or(0) != f_fs { return; }
+                    if fs_col.and_then(|c| c.get(nfu).copied()).unwrap_or(0) != f_fs { return; }
                 }
                 if delimit.contains(LinkedDelimitFlags::UV_ISLAND) {
-                    let n_isl = isl_col.as_ref().and_then(|c| {
+                    let n_isl = isl_col.and_then(|c| {
                         let nhe = topo.face_first_he[nfu];
                         c.get(topo.he_origin[nhe as usize] as usize).copied()
                     }).unwrap_or(0);
                     if n_isl != f_isl { return; }
                 }
                 if delimit.contains(LinkedDelimitFlags::NORMAL_ANGLE) {
-                    let nn = face_normal_area_perim(geom, topo, nfu).0;
+                    let nn = face_normal_centroid_area(geom, topo, nfu).0;
                     if nn[0] * f_nrm[0] + nn[1] * f_nrm[1] + nn[2] * f_nrm[2] < cos_lim { return; }
                 }
                 visited[nfu] = true;
@@ -1199,7 +1284,7 @@ pub fn select_shortest_path_face(
         return vec![start_face];
     }
     let centroids: Vec<[f32; 3]> = (0..fc)
-        .map(|f| if topo.face_alive.get(f) { face_normal_area_perim(geom, topo, f).1 } else { [0.0; 3] })
+        .map(|f| if topo.face_alive.get(f) { face_centroid(geom, topo, f) } else { [0.0; 3] })
         .collect();
 
     let run_dijkstra = |src: u32, stop_at: Option<u32>| -> (Vec<f32>, Vec<u32>) {
@@ -1553,7 +1638,7 @@ pub fn select_random(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Se
     }
 }
 
-/// **O(N) Spatial-Hash Select Mirror** across X (`0`), Y (`1`), or Z (`2`) on Vertex, Edge, or Face!
+/// **O((N + S) log N) KD-Tree Select Mirror** across X (`0`), Y (`1`), or Z (`2`) on Vertex, Edge, or Face.
 pub fn select_mirror(
     geom: &GeometryStore,
     topo: &HalfEdgeMesh,
@@ -1564,62 +1649,79 @@ pub fn select_mirror(
 ) -> u32 {
     ensure_select_bitsets(topo, attrs);
     let ax = (axis as usize).min(2);
-    let inv_eps = 1.0 / 1e-3f32;
-    let key_of = |p: [f32; 3]| -> (i32, i32, i32) {
-        ((p[0] * inv_eps).round() as i32, (p[1] * inv_eps).round() as i32, (p[2] * inv_eps).round() as i32)
-    };
+    let max_d2 = 1.0001e-6f32; // exact 1e-3 Euclidean radius without grid-boundary misses
     let mirror_pt = |mut p: [f32; 3]| -> [f32; 3] { p[ax] = -p[ax]; p };
 
     match domain {
         SelectionDomain::Vertex => {
-            let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(topo.vert_count);
+            let mut items = Vec::with_capacity(topo.vert_count);
             for v in 0..topo.vert_count {
                 if topo.vert_alive.get(v) {
-                    map.insert(key_of([geom.px[v], geom.py[v], geom.pz[v]]), v as u32);
+                    items.push(([geom.px[v], geom.py[v], geom.pz[v]], v as u32));
                 }
             }
+            let tree = VertexKdTree::from_points(items);
             let src: Vec<u32> = attrs.vert_select.iter_ones().collect();
             if !extend { attrs.vert_select.clear_all(); }
             for v in src {
                 let mp = mirror_pt([geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
-                if let Some(&mv) = map.get(&key_of(mp)) { attrs.vert_select.set(mv as usize, true); }
+                if let Some((mv, _)) = tree.nearest_filtered(mp, max_d2, |_| true) {
+                    attrs.vert_select.set(mv as usize, true);
+                }
             }
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
-            let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(topo.edge_v0.len());
-            for e in 0..topo.edge_v0.len() {
+            let ec = topo.edge_v0.len();
+            let mut items = Vec::with_capacity(ec);
+            for e in 0..ec {
                 if topo.edge_alive.get(e) {
                     let (a, b) = (topo.edge_v0[e] as usize, topo.edge_v1[e] as usize);
-                    let mid = [0.5 * (geom.px[a] + geom.px[b]), 0.5 * (geom.py[a] + geom.py[b]), 0.5 * (geom.pz[a] + geom.pz[b])];
-                    map.insert(key_of(mid), e as u32);
+                    items.push((
+                        [
+                            0.5 * (geom.px[a] + geom.px[b]),
+                            0.5 * (geom.py[a] + geom.py[b]),
+                            0.5 * (geom.pz[a] + geom.pz[b]),
+                        ],
+                        e as u32,
+                    ));
                 }
             }
+            let tree = VertexKdTree::from_points(items);
             let src: Vec<u32> = attrs.edge_select.iter_ones().collect();
             if !extend { attrs.edge_select.clear_all(); }
             for e in src {
                 let (a, b) = (topo.edge_v0[e as usize] as usize, topo.edge_v1[e as usize] as usize);
-                let mid = mirror_pt([0.5 * (geom.px[a] + geom.px[b]), 0.5 * (geom.py[a] + geom.py[b]), 0.5 * (geom.pz[a] + geom.pz[b])]);
-                if let Some(&me) = map.get(&key_of(mid)) { attrs.edge_select.set(me as usize, true); }
+                let mid = mirror_pt([
+                    0.5 * (geom.px[a] + geom.px[b]),
+                    0.5 * (geom.py[a] + geom.py[b]),
+                    0.5 * (geom.pz[a] + geom.pz[b]),
+                ]);
+                if let Some((me, _)) = tree.nearest_filtered(mid, max_d2, |_| true) {
+                    attrs.edge_select.set(me as usize, true);
+                }
             }
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
             let fc = topo.face_first_he.len();
-            let mut map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(fc);
+            let mut items = Vec::with_capacity(fc);
             let mut centroids = vec![[0.0f32; 3]; fc];
             for f in 0..fc {
                 if topo.face_alive.get(f) {
-                    let c = face_normal_area_perim(geom, topo, f).1;
+                    let c = face_centroid(geom, topo, f);
                     centroids[f] = c;
-                    map.insert(key_of(c), f as u32);
+                    items.push((c, f as u32));
                 }
             }
+            let tree = VertexKdTree::from_points(items);
             let src: Vec<u32> = attrs.face_select.iter_ones().collect();
             if !extend { attrs.face_select.clear_all(); }
             for f in src {
                 let mc = mirror_pt(centroids[f as usize]);
-                if let Some(&mf) = map.get(&key_of(mc)) { attrs.face_select.set(mf as usize, true); }
+                if let Some((mf, _)) = tree.nearest_filtered(mc, max_d2, |_| true) {
+                    attrs.face_select.set(mf as usize, true);
+                }
             }
             attrs.face_select.count_ones() as u32
         }
@@ -1841,20 +1943,20 @@ pub fn select_similar(
                     }
                 }
                 SelectSimilarKind::FaceNormal => {
-                    let targets: Vec<[f32; 3]> = seeds.iter().map(|&sf| face_normal_area_perim(geom, topo, sf as usize).0).collect();
+                    let targets: Vec<[f32; 3]> = seeds.iter().map(|&sf| face_normal_centroid_area(geom, topo, sf as usize).0).collect();
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        let n = face_normal_area_perim(geom, topo, f).0;
+                        let n = face_normal_centroid_area(geom, topo, f).0;
                         if targets.iter().any(|&sn| n[0] * sn[0] + n[1] * sn[1] + n[2] * sn[2] >= dot_lim) {
                             attrs.face_select.set(f, true);
                         }
                     }
                 }
                 SelectSimilarKind::FaceArea => {
-                    let targets: Vec<f32> = seeds.iter().map(|&sf| face_normal_area_perim(geom, topo, sf as usize).2).collect();
+                    let targets: Vec<f32> = seeds.iter().map(|&sf| face_normal_centroid_area(geom, topo, sf as usize).2).collect();
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        let ar = face_normal_area_perim(geom, topo, f).2;
+                        let ar = face_normal_centroid_area(geom, topo, f).2;
                         if targets.iter().any(|&t| compare.matches(ar, t, tol)) { attrs.face_select.set(f, true); }
                     }
                 }
@@ -1868,12 +1970,12 @@ pub fn select_similar(
                 }
                 SelectSimilarKind::FaceCoplanar => {
                     let targets: Vec<([f32; 3], [f32; 3])> = seeds.iter().map(|&sf| {
-                        let (n, c, _, _) = face_normal_area_perim(geom, topo, sf as usize);
+                        let (n, c, _) = face_normal_centroid_area(geom, topo, sf as usize);
                         (n, c)
                     }).collect();
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        let (n, c, _, _) = face_normal_area_perim(geom, topo, f);
+                        let (n, c, _) = face_normal_centroid_area(geom, topo, f);
                         if targets.iter().any(|&(sn, sc)| {
                             let nd = n[0] * sn[0] + n[1] * sn[1] + n[2] * sn[2];
                             let pd = ((c[0] - sc[0]) * sn[0] + (c[1] - sc[1]) * sn[1] + (c[2] - sc[2]) * sn[2]).abs();
@@ -2009,5 +2111,33 @@ pub fn select_by_trait(
             }
             attrs.vert_select.count_ones() as u32
         }
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::primitives;
+
+    #[test]
+    fn select_mirror_matches_across_rounding_cell_boundary() {
+        let mut cube = primitives::make_cube(2.0);
+        cube.ensure_topology();
+        // Shift a symmetric pair by 1e-4 so the mirror straddles a 0.0005 rounding boundary.
+        let left = (0..cube.geom.vertex_count())
+            .find(|&v| cube.geom.px[v] < -0.5 && cube.geom.py[v] > 0.5 && cube.geom.pz[v] > 0.5)
+            .unwrap();
+        let right = (0..cube.geom.vertex_count())
+            .find(|&v| cube.geom.px[v] > 0.5 && cube.geom.py[v] > 0.5 && cube.geom.pz[v] > 0.5)
+            .unwrap();
+        cube.geom.px[left] = -1.00049;
+        cube.geom.px[right] = 1.00051;
+
+        cube.select_all(SelectionDomain::Vertex, false);
+        cube.attrs.vert_select.set(left, true);
+        let n = cube.select_mirror(SelectionDomain::Vertex, 0, false);
+        assert_eq!(n, 1);
+        assert!(cube.attrs.vert_select.get(right), "KD-tree select_mirror must not miss across cell boundary");
+        assert!(!cube.attrs.vert_select.get(left));
     }
 }

@@ -1,7 +1,8 @@
 //! Procedural primitive mesh generators (Box, Grid, UV Sphere, Icosphere, Cylinder, Torus).
 
-use std::collections::HashMap;
 use std::f32::consts::TAU;
+
+use crate::det_hash::DetHashMap;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::geometry::GeometryStore;
@@ -154,7 +155,7 @@ pub fn make_icosphere(radius: f32, subdivisions: u32) -> Mesh {
         [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
     ];
 
-    let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut mid_cache: DetHashMap<u64, u32> = DetHashMap::default();
     for _ in 0..subdivisions {
         mid_cache.clear();
         mid_cache.reserve(tris.len() * 3 / 2);
@@ -191,7 +192,9 @@ pub fn make_icosphere(radius: f32, subdivisions: u32) -> Mesh {
     } else {
         None
     };
-    Mesh::from_parts("Icosphere", geom, topo)
+    let mut mesh = Mesh::from_parts("Icosphere", geom, topo);
+    set_mesh_smooth(&mut mesh);
+    mesh
 }
 
 /// Builds a quad torus centered at the origin in the XZ plane.
@@ -220,12 +223,14 @@ pub fn make_torus(major_radius: f32, minor_radius: f32, major_segs: u32, minor_s
             let b = (ni * minor + j) as u32;
             let c = (ni * minor + nj) as u32;
             let d = (i * minor + nj) as u32;
-            flat.extend_from_slice(&[a, b, c, d]);
+            flat.extend_from_slice(&[a, d, c, b]);
             offsets.push(flat.len() as u32);
         }
     }
     let _ = AttributeStore::default();
-    Mesh::from_polygons("Torus", &verts, &offsets, &flat)
+    let mut mesh = Mesh::from_polygons("Torus", &verts, &offsets, &flat);
+    set_mesh_smooth(&mut mesh);
+    mesh
 }
 
 /// Builds a quad plane in the XZ plane with clean UV0.
@@ -334,6 +339,7 @@ pub fn make_uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
         *col = uvs.clone();
     }
     assign_unwrapped_corner_uvs(&mut mesh, &uvs);
+    set_mesh_smooth(&mut mesh);
     mesh
 }
 
@@ -598,6 +604,22 @@ fn assign_unwrapped_corner_uvs(mesh: &mut Mesh, vert_uvs: &[[f32; 2]]) {
 }
 
 #[inline]
+fn set_mesh_smooth(mesh: &mut Mesh) {
+    if let AttrColumn::F32(col) = mesh.attrs.ensure_column(
+        AttrDomain::Mesh,
+        "auto_smooth_cos",
+        AttrType::F32,
+        1,
+    ) {
+        if col.is_empty() {
+            col.push(-1.1);
+        } else {
+            col[0] = -1.1;
+        }
+    }
+}
+
+#[inline]
 fn normalize_scaled(p: [f32; 3], radius: f32) -> [f32; 3] {
     let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt().max(1e-12);
     let s = radius / len;
@@ -606,12 +628,12 @@ fn normalize_scaled(p: [f32; 3], radius: f32) -> [f32; 3] {
 
 fn get_mid(
     verts: &mut Vec<[f32; 3]>,
-    cache: &mut HashMap<(u32, u32), u32>,
+    cache: &mut DetHashMap<u64, u32>,
     a: u32,
     b: u32,
     radius: f32,
 ) -> u32 {
-    let key = if a < b { (a, b) } else { (b, a) };
+    let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
     if let Some(&id) = cache.get(&key) {
         return id;
     }
@@ -645,7 +667,7 @@ pub fn make_quad_sphere(radius: f32, subdivisions: u32) -> Mesh {
         ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0, -0.25), // -Y Bottom
     ];
 
-    let mut vert_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(6 * n * n + 2);
+    let mut vert_map: DetHashMap<(i32, i32, i32), u32> = DetHashMap::with_capacity_and_hasher(6 * n * n + 2, Default::default());
     let mut verts: Vec<[f32; 3]> = Vec::with_capacity(6 * n * n + 2);
     let mut vert_uvs: Vec<[f32; 2]> = Vec::with_capacity(6 * n * n + 2);
     let mut offsets: Vec<u32> = Vec::with_capacity(6 * n * n + 1);
@@ -735,6 +757,7 @@ pub fn make_quad_sphere(radius: f32, subdivisions: u32) -> Mesh {
     {
         *col = tri_corner_uvs;
     }
+    set_mesh_smooth(&mut mesh);
     mesh
 }
 
@@ -816,5 +839,41 @@ mod sphere_uv_tests {
         // Pole vertex 0 has 48 split UV corners on a lat-long UV sphere — confirming why Material Preview needs QuadSphere!
         let pole0_splits = sc2.source_verts.iter().filter(|&&sv| sv == 0).count();
         assert_eq!(pole0_splits, 48);
+    }
+
+    #[test]
+    fn all_closed_primitives_are_watertight_with_positive_volume() {
+        let meshes = [
+            ("cube", make_cube(2.0)),
+            ("uv_sphere", make_uv_sphere(1.0, 24, 12)),
+            ("icosphere", make_icosphere(1.0, 2)),
+            ("quad_sphere", make_quad_sphere(1.0, 8)),
+            ("torus", make_torus(1.0, 0.35, 48, 24)),
+            ("cylinder", make_cylinder(0.6, 2.0, 24, true)),
+            ("cone_pointed", make_cone(0.8, 0.0, 2.0, 24, true)),
+            ("cone_inverted", make_cone(0.0, 0.8, 2.0, 24, true)),
+            ("cone_frustum", make_cone(0.8, 0.4, 2.0, 24, true)),
+            ("capsule", make_capsule(0.5, 1.2, 24, 6)),
+        ];
+        for (name, m) in &meshes {
+            let g = &m.geom;
+            let mut dir_edges: DetHashMap<(u32, u32), i32> = DetHashMap::default();
+            let mut vol6 = 0.0f64;
+            for tri in g.tri_indices.chunks_exact(3) {
+                for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    *dir_edges.entry((u, v)).or_insert(0) += 1;
+                }
+                let p = |i: u32| [g.px[i as usize] as f64, g.py[i as usize] as f64, g.pz[i as usize] as f64];
+                let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+                let cr = [b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0]];
+                vol6 += a[0] * cr[0] + a[1] * cr[1] + a[2] * cr[2];
+            }
+            let open = dir_edges.iter().filter(|&(&(u, v), &c)| dir_edges.get(&(v, u)).copied().unwrap_or(0) != c).count();
+            let non_man = dir_edges.values().filter(|&&c| c > 1).count();
+            let vol = vol6 / 6.0;
+            assert_eq!(open, 0, "{name}: expected 0 open edges, got {open}");
+            assert_eq!(non_man, 0, "{name}: expected 0 non-manifold edges, got {non_man}");
+            assert!(vol > 0.0, "{name}: expected positive signed volume, got {vol}");
+        }
     }
 }

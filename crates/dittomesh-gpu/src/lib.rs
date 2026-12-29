@@ -1,20 +1,40 @@
 //! Cross-platform Vulkan (Windows/Linux) + Metal (macOS/iOS) hardware 3D viewport renderer
 //! for `dittomesh` and `ditto3D`, built on `wgpu` with zero OpenGL / LWJGL / GLFW dependencies.
 
+mod bloom;
 mod pipelines;
 mod resources;
 mod shaders;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::sync::mpsc;
 
 use dittomesh_core::Scene;
+use dittomesh_core::hidden_backs::HiddenBacks;
+use bloom::Bloom;
 use pipelines::GpuPipelines;
 use resources::{
-    BackdropUniforms, BlurUniforms, COLOR_FORMAT, DefaultTextures, EmissiveUniforms, FrameTargets,
+    BackdropUniforms, COLOR_FORMAT, DefaultTextures, EmissiveUniforms, FrameTargets,
     GpuMeshBuffers, GpuTextureEntry, GridUniforms, MeshUniforms, OutlineCompUniforms,
-    OutlineMaskUniforms, OverlayUniforms, READBACK_RING_LEN, ReadbackState,
+    OverlayUniforms, READBACK_RING_LEN, ReadbackState,
 };
+
+/// Packs shading mode (`0..=5` in low 8 bits) and unsigned fixed-point live height displacement
+/// scale (`round(scale * 10_000)` in bits `8..=23`, `0` = disabled) into `GpuFrameDesc::shading_mode`
+/// without altering the C ABI layout of `GpuFrameDesc`.
+pub fn pack_shading_and_displacement(shading_mode: i32, disp_scale: f32) -> i32 {
+    let mode = shading_mode & 0xFF;
+    let fixed = (disp_scale.max(0.0) * 10_000.0).round().min(65_535.0) as i32;
+    mode | (fixed << 8)
+}
+
+#[inline]
+fn unpack_shading_and_displacement(packed: i32) -> (i32, i32) {
+    let mode = packed & 0xFF;
+    let disp_fixed = (((packed as u32) >> 8) & 0xFFFF) as i32;
+    (mode, disp_fixed)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -211,13 +231,11 @@ impl DynamicVertexBuffer {
 
 struct TargetBindGroups {
     outline_comp_bg: wgpu::BindGroup,
-    blur_h_bg: wgpu::BindGroup,
-    blur_v_bg: wgpu::BindGroup,
-    bloom_comp_bg: wgpu::BindGroup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MeshBgKey {
+    repeats: bool,
     base: (u64, u64),
     aorm: (u64, u64),
     emissive: (u64, u64),
@@ -227,6 +245,7 @@ struct MeshBgKey {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct EmissiveBgKey {
+    repeats: bool,
     emissive: (u64, u64),
 }
 
@@ -241,21 +260,18 @@ pub struct GpuViewport {
     target_bgs: Option<TargetBindGroups>,
     meshes: HashMap<u64, GpuMeshBuffers>,
     textures: HashMap<u64, GpuTextureEntry>,
+    /// Textures that hold sRGB colour, whose smaller levels are averaged as light.
+    colour_textures: HashSet<u64>,
     next_tex_alloc_gen: u64,
 
     backdrop_ubo: wgpu::Buffer,
     grid_ubo: wgpu::Buffer,
-    outline_mask_ubo: wgpu::Buffer,
     outline_comp_ubo: wgpu::Buffer,
     overlay_depth_ubo: wgpu::Buffer,
     overlay_top_ubo: wgpu::Buffer,
-    blur_h_ubo: wgpu::Buffer,
-    blur_v_ubo: wgpu::Buffer,
-    bloom_comp_ubo: wgpu::Buffer,
 
     backdrop_bg: wgpu::BindGroup,
     grid_bg: wgpu::BindGroup,
-    outline_mask_bg: wgpu::BindGroup,
     overlay_depth_bg: wgpu::BindGroup,
     overlay_top_bg: wgpu::BindGroup,
 
@@ -273,8 +289,20 @@ pub struct GpuViewport {
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
     mip_upload_scratch: Vec<u32>,
+    /// Of each run: mesh, first index, number of indices, bind group, whether it is selected, and which of a pair of pipelines draws it.
+    draw_batches_scratch: Vec<(u64, u32, u32, usize, bool, usize)>,
+    emissive_batches_scratch: Vec<(u64, u32, u32, usize, usize)>,
+    /// The material slots of the meshes that show only the fronts of their faces.
+    hidden_backs: HashMap<u64, HiddenBacks>,
     stats: GpuViewportStats,
     next_frame_seq: u64,
+    /// Goes up whenever vertex or index data of any mesh is uploaded or a mesh is dropped.
+    geometry_epoch: u64,
+    /// What the selection outline mask on the GPU was drawn from. A frame whose mask would be drawn
+    /// from the same things keeps the texture and skips the pass. Empty when there is no usable mask.
+    outline_mask_key: Vec<u64>,
+    outline_mask_key_scratch: Vec<u64>,
+    outline_mask_passes: u64,
     #[cfg(test)]
     defer_async_poll_for_test: bool,
 }
@@ -310,11 +338,14 @@ impl GpuViewport {
         };
         let backend_name = format!("{backend_label} ({})", info.name);
 
+        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // The default of 256 MiB is less than the vertices of a large sculpt.
+        limits.max_buffer_size = adapter.limits().max_buffer_size;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("dittomesh_gpu_device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -351,17 +382,12 @@ impl GpuViewport {
 
         let backdrop_ubo = create_uniform_buf(&device, "ubo_backdrop", std::mem::size_of::<BackdropUniforms>());
         let grid_ubo = create_uniform_buf(&device, "ubo_grid", std::mem::size_of::<GridUniforms>());
-        let outline_mask_ubo = create_uniform_buf(&device, "ubo_outline_mask", std::mem::size_of::<OutlineMaskUniforms>());
         let outline_comp_ubo = create_uniform_buf(&device, "ubo_outline_comp", std::mem::size_of::<OutlineCompUniforms>());
         let overlay_depth_ubo = create_uniform_buf(&device, "ubo_overlay_depth", std::mem::size_of::<OverlayUniforms>());
         let overlay_top_ubo = create_uniform_buf(&device, "ubo_overlay_top", std::mem::size_of::<OverlayUniforms>());
-        let blur_h_ubo = create_uniform_buf(&device, "ubo_blur_h", std::mem::size_of::<BlurUniforms>());
-        let blur_v_ubo = create_uniform_buf(&device, "ubo_blur_v", std::mem::size_of::<BlurUniforms>());
-        let bloom_comp_ubo = create_uniform_buf(&device, "ubo_bloom_comp", std::mem::size_of::<BlurUniforms>());
 
         let backdrop_bg = single_ubo_bg(&device, &pipelines.backdrop_bgl, &backdrop_ubo);
         let grid_bg = single_ubo_bg(&device, &pipelines.grid_bgl, &grid_ubo);
-        let outline_mask_bg = single_ubo_bg(&device, &pipelines.outline_mask_bgl, &outline_mask_ubo);
         let overlay_depth_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_depth_ubo);
         let overlay_top_bg = single_ubo_bg(&device, &pipelines.overlay_bgl, &overlay_top_ubo);
 
@@ -376,19 +402,15 @@ impl GpuViewport {
             target_bgs: None,
             meshes: HashMap::new(),
             textures: HashMap::new(),
+            colour_textures: HashSet::new(),
             next_tex_alloc_gen: 1,
             backdrop_ubo,
             grid_ubo,
-            outline_mask_ubo,
             outline_comp_ubo,
             overlay_depth_ubo,
             overlay_top_ubo,
-            blur_h_ubo,
-            blur_v_ubo,
-            bloom_comp_ubo,
             backdrop_bg,
             grid_bg,
-            outline_mask_bg,
             overlay_depth_bg,
             overlay_top_bg,
             mesh_ubos: Vec::new(),
@@ -404,8 +426,15 @@ impl GpuViewport {
             depth_tris_vbo: DynamicVertexBuffer::new(),
             overlay_gens: GpuOverlayGenerations::default(),
             mip_upload_scratch: Vec::new(),
+            draw_batches_scratch: Vec::new(),
+            emissive_batches_scratch: Vec::new(),
+            hidden_backs: HashMap::new(),
             stats: GpuViewportStats::default(),
             next_frame_seq: 1,
+            geometry_epoch: 0,
+            outline_mask_key: Vec::new(),
+            outline_mask_key_scratch: Vec::new(),
+            outline_mask_passes: 0,
             #[cfg(test)]
             defer_async_poll_for_test: false,
         })
@@ -446,16 +475,25 @@ impl GpuViewport {
     }
 
     pub fn sync_mesh(&mut self, scene: &mut Scene, mesh_id: u64) -> bool {
+        scene.refresh_modifier_targets(mesh_id, false);
         let Some(mesh) = scene.get_mut(mesh_id) else {
             self.meshes.remove(&mesh_id);
+            self.hidden_backs.remove(&mesh_id);
             return false;
         };
         let sync_stats = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, mesh_id, mesh);
+        if self.hidden_backs.get(&mesh_id) != Some(&mesh.hidden_backs) {
+            self.hidden_backs.insert(mesh_id, mesh.hidden_backs.clone());
+            self.geometry_epoch += 1;
+        }
         self.record_mesh_sync_stats(sync_stats);
         self.meshes.contains_key(&mesh_id)
     }
 
     fn record_mesh_sync_stats(&mut self, s: resources::GpuMeshSyncStats) {
+        if s.vbo_bytes > 0 || s.ibo_bytes > 0 || s.partial_vbo_upload || s.full_vbo_upload || s.ibo_upload || s.patched {
+            self.geometry_epoch += 1;
+        }
         self.stats.vbo_bytes_uploaded += s.vbo_bytes;
         if s.partial_vbo_upload {
             self.stats.vbo_partial_uploads += 1;
@@ -470,6 +508,15 @@ impl GpuViewport {
 
     pub fn remove_mesh(&mut self, mesh_id: u64) {
         self.meshes.remove(&mesh_id);
+        self.hidden_backs.remove(&mesh_id);
+        self.geometry_epoch += 1;
+    }
+
+    /// Says that a texture holds sRGB colour and not plain numbers. Call it before the texture's first upload.
+    pub fn mark_colour_texture(&mut self, tex_key: u64) {
+        if self.colour_textures.insert(tex_key) {
+            self.textures.remove(&tex_key);
+        }
     }
 
     /// Uploads a full BGRA8 texture directly from little-endian `0xAARRGGBB` `u32` pixels (zero CPU swizzle).
@@ -499,7 +546,7 @@ impl GpuViewport {
                 mip_level_count: mip_levels,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: COLOR_FORMAT,
+                format: if self.colour_textures.contains(&tex_key) { COLOR_FORMAT.add_srgb_suffix() } else { COLOR_FORMAT },
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -519,6 +566,7 @@ impl GpuViewport {
                 },
             );
         }
+        let average = averaging(self.colour_textures.contains(&tex_key));
         if let Some(entry) = self.textures.get_mut(&tex_key) {
             let byte_len = (width as usize) * (height as usize) * 4;
             let raw = &bytemuck::cast_slice::<u32, u8>(pixels_argb)[..byte_len];
@@ -537,17 +585,36 @@ impl GpuViewport {
                 },
                 extent,
             );
-            entry.mip_levels_cpu.clear();
-            entry.mip_levels_cpu.reserve((mip_levels as usize).saturating_sub(1));
+            let expected_mips = (mip_levels as usize).saturating_sub(1);
+            let can_reuse_mips = entry.mip_levels_cpu.len() == expected_mips;
+            if !can_reuse_mips {
+                entry.mip_levels_cpu.clear();
+                entry.mip_levels_cpu.reserve(expected_mips);
+            }
             let (mut pw, mut ph) = (width, height);
+            let base_slice = &pixels_argb[..(width as usize) * (height as usize)];
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
-                let src: &[u32] = if level == 1 {
-                    &pixels_argb[..(width as usize) * (height as usize)]
+                let dst_idx = (level - 1) as usize;
+                let needed = (nw as usize) * (nh as usize);
+                if can_reuse_mips {
+                    if entry.mip_levels_cpu[dst_idx].len() != needed {
+                        entry.mip_levels_cpu[dst_idx].resize(needed, 0);
+                    }
+                    if level == 1 {
+                        downsample_box_into_argb(base_slice, pw, ph, &mut entry.mip_levels_cpu[0], nw, nh, average);
+                    } else {
+                        let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
+                        downsample_box_into_argb(&head[dst_idx - 1], pw, ph, &mut tail[0], nw, nh, average);
+                    }
                 } else {
-                    &entry.mip_levels_cpu[(level - 2) as usize]
-                };
-                let next = downsample_box_argb(src, pw, ph, nw, nh);
+                    let src: &[u32] = if level == 1 {
+                        base_slice
+                    } else {
+                        &entry.mip_levels_cpu[dst_idx - 1]
+                    };
+                    entry.mip_levels_cpu.push(downsample_box_argb(src, pw, ph, nw, nh, average));
+                }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &entry.texture,
@@ -555,7 +622,7 @@ impl GpuViewport {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    bytemuck::cast_slice::<u32, u8>(&next),
+                    bytemuck::cast_slice::<u32, u8>(&entry.mip_levels_cpu[dst_idx]),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(nw * 4),
@@ -563,7 +630,6 @@ impl GpuViewport {
                     },
                     wgpu::Extent3d { width: nw, height: nh, depth_or_array_layers: 1 },
                 );
-                entry.mip_levels_cpu.push(next);
                 pw = nw;
                 ph = nh;
             }
@@ -572,7 +638,8 @@ impl GpuViewport {
         true
     }
 
-    /// Uploads a sparse rectangular sub-region `(x, y, rw, rh)` into an existing resident BGRA8 texture.
+    /// Uploads a sparse rectangular sub-region `(x, y, rw, rh)` into an existing resident BGRA8 texture,
+    /// tightly packing sub-rows when `rw < full_width` so staging copies stay O(rw * rh).
     #[allow(clippy::too_many_arguments)]
     pub fn upload_texture_rect_bgra(
         &mut self,
@@ -586,56 +653,122 @@ impl GpuViewport {
         full_pixels_argb: &[u32],
         revision: u64,
     ) -> bool {
+        self.upload_texture_rects_bgra(
+            tex_key,
+            full_width,
+            full_height,
+            &[[x, y, rw, rh]],
+            full_pixels_argb,
+            revision,
+        )
+    }
+
+    /// Batched sparse sub-rect upload: tightly packs every dirty mip-0 `[x, y, rw, rh]` sub-rect
+    /// (`bytes_per_row = rw * 4` when `rw < full_width`) and updates CPU/GPU mip levels `1..N` ONCE
+    /// per level across coalesced dirty regions instead of `11 × rect_count` separate `write_texture` calls.
+    pub fn upload_texture_rects_bgra(
+        &mut self,
+        tex_key: u64,
+        full_width: u32,
+        full_height: u32,
+        rects_xywh: &[[u32; 4]],
+        full_pixels_argb: &[u32],
+        revision: u64,
+    ) -> bool {
+        if rects_xywh.is_empty() {
+            return true;
+        }
         let Some(entry) = self.textures.get_mut(&tex_key) else {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         };
         if entry.width != full_width || entry.height != full_height {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         }
-        if rw == 0 || rh == 0 || x + rw > full_width || y + rh > full_height {
-            return false;
-        }
         if full_pixels_argb.len() < (full_width as usize) * (full_height as usize) {
             return false;
         }
-        let fw = full_width as usize;
-        let first_px = (y as usize) * fw + (x as usize);
-        let last_px = ((y + rh - 1) as usize) * fw + ((x + rw) as usize);
-        let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            raw,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: if rh > 1 { Some(full_width * 4) } else { None },
-                rows_per_image: Some(rh),
-            },
-            wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
-        );
+        let average = averaging(self.colour_textures.contains(&tex_key));
         let mip_levels = entry.texture.mip_level_count();
         let expected_cpu_mips = (mip_levels as usize).saturating_sub(1);
         if entry.mip_levels_cpu.len() != expected_cpu_mips {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         }
-        let (mut pw, mut ph) = (full_width, full_height);
-        let (mut rx0, mut ry0, mut rx1, mut ry1) = (x, y, x + rw, y + rh);
+        let mut level_rects: Vec<[u32; 4]> = Vec::with_capacity(rects_xywh.len());
+        for &[x, y, rw, rh] in rects_xywh {
+            if rw == 0 || rh == 0 || x + rw > full_width || y + rh > full_height {
+                return false;
+            }
+            level_rects.push([x, y, x + rw, y + rh]);
+        }
+
+        let fw = full_width as usize;
         let mut upload_scratch = std::mem::take(&mut self.mip_upload_scratch);
+
+        // 1. Mip 0: tightly pack sub-rects so `queue.write_texture` never stages full-row stride!
+        for &[x0, y0, x1, y1] in &level_rects {
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            if rw == full_width {
+                let first_px = (y0 as usize) * fw;
+                let last_px = (y1 as usize) * fw;
+                let raw = bytemuck::cast_slice::<u32, u8>(&full_pixels_argb[first_px..last_px]);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    raw,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if rh > 1 { Some(full_width * 4) } else { None },
+                        rows_per_image: Some(rh),
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+            } else {
+                let rw_u = rw as usize;
+                let rh_u = rh as usize;
+                let total_px = rw_u * rh_u;
+                upload_scratch.resize(total_px, 0);
+                for row in 0..rh_u {
+                    let src_off = ((y0 as usize) + row) * fw + (x0 as usize);
+                    let dst_off = row * rw_u;
+                    upload_scratch[dst_off..dst_off + rw_u]
+                        .copy_from_slice(&full_pixels_argb[src_off..src_off + rw_u]);
+                }
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice::<u32, u8>(&upload_scratch[..total_px]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if rh > 1 { Some(rw * 4) } else { None },
+                        rows_per_image: Some(rh),
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+            }
+        }
+
+        // 2. Mip levels 1..mip_levels: coalesce dirty rects ONCE per level before downsampling & uploading.
+        let (mut pw, mut ph) = (full_width, full_height);
         for level in 1..mip_levels {
             let lw = (pw / 2).max(1);
             let lh = (ph / 2).max(1);
-            let lx0 = (rx0 / 2).min(lw - 1);
-            let ly0 = (ry0 / 2).min(lh - 1);
-            let lx1 = ((rx1.saturating_sub(1)) / 2).min(lw - 1) + 1;
-            let ly1 = ((ry1.saturating_sub(1)) / 2).min(lh - 1) + 1;
+            for r in &mut level_rects {
+                let lx0 = (r[0] / 2).min(lw - 1);
+                let ly0 = (r[1] / 2).min(lh - 1);
+                let lx1 = (r[2].saturating_sub(1) / 2).min(lw - 1) + 1;
+                let ly1 = (r[3].saturating_sub(1) / 2).min(lh - 1) + 1;
+                *r = [lx0, ly0, lx1, ly1];
+            }
+            coalesce_mip_rects(&mut level_rects);
             let dst_idx = (level - 1) as usize;
             let (src_slice, dst_slice): (&[u32], &mut [u32]) = if level == 1 {
                 (full_pixels_argb, entry.mip_levels_cpu[0].as_mut_slice())
@@ -643,37 +776,39 @@ impl GpuViewport {
                 let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
                 (head[dst_idx - 1].as_slice(), tail[0].as_mut_slice())
             };
-            downsample_box_region_argb(
-                src_slice,
-                pw,
-                ph,
-                dst_slice,
-                lw,
-                lh,
-                [lx0, ly0, lx1, ly1],
-                &mut upload_scratch,
-            );
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &entry.texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice::<u32, u8>(&upload_scratch),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some((lx1 - lx0) * 4),
-                    rows_per_image: Some(ly1 - ly0),
-                },
-                wgpu::Extent3d { width: lx1 - lx0, height: ly1 - ly0, depth_or_array_layers: 1 },
-            );
+            for &[lx0, ly0, lx1, ly1] in &level_rects {
+                let lr_w = lx1 - lx0;
+                let lr_h = ly1 - ly0;
+                downsample_box_region_argb(
+                    src_slice,
+                    pw,
+                    ph,
+                    dst_slice,
+                    lw,
+                    lh,
+                    [lx0, ly0, lx1, ly1],
+                    &mut upload_scratch,
+                    average,
+                );
+                let px_len = (lr_w as usize) * (lr_h as usize);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &entry.texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice::<u32, u8>(&upload_scratch[..px_len]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: if lr_h > 1 { Some(lr_w * 4) } else { None },
+                        rows_per_image: Some(lr_h),
+                    },
+                    wgpu::Extent3d { width: lr_w, height: lr_h, depth_or_array_layers: 1 },
+                );
+            }
             pw = lw;
             ph = lh;
-            rx0 = lx0;
-            ry0 = ly0;
-            rx1 = lx1;
-            ry1 = ly1;
         }
         self.mip_upload_scratch = upload_scratch;
         entry.revision = revision;
@@ -682,6 +817,7 @@ impl GpuViewport {
 
     pub fn remove_texture(&mut self, tex_key: u64) {
         self.textures.remove(&tex_key);
+        self.colour_textures.remove(&tex_key);
     }
 
     /// Renders a full frame synchronously into `out_bgra` (length >= `width * height * 4`).
@@ -849,6 +985,49 @@ impl GpuViewport {
         Ok(written)
     }
 
+    /// Copies a frame that finished drawing since the last harvest into `out_bgra`, without waiting
+    /// and without drawing a new one. Returns the bytes written, or `0` while no newer frame is ready.
+    ///
+    /// A pipelined frame otherwise stays unseen until the next frame is drawn. A stroke calls this
+    /// between its steps, so what it drew a step ago is on screen before the next step's work starts.
+    pub fn take_ready_frame(&mut self, out_bgra: &mut [u8]) -> Result<usize, String> {
+        let Some(targets) = self.targets.as_ref() else {
+            return Ok(0);
+        };
+        let expected_bytes = (targets.width as usize) * (targets.height as usize) * 4;
+        if out_bgra.len() < expected_bytes {
+            return Err(format!("Output buffer too small: need {expected_bytes}, got {}", out_bgra.len()));
+        }
+        if targets.readback_slots.iter().all(|s| s.is_idle()) {
+            return Ok(0);
+        }
+
+        #[cfg(test)]
+        let skip_poll = self.defer_async_poll_for_test;
+        #[cfg(not(test))]
+        let skip_poll = false;
+        if !skip_poll {
+            self.device.poll(wgpu::Maintain::Poll);
+            self.advance_pending_slots()?;
+        }
+
+        let targets = self.targets.as_mut().expect("FrameTargets initialized");
+        let newest_ready = (0..READBACK_RING_LEN)
+            .filter(|&i| targets.readback_slots[i].is_ready())
+            .max_by_key(|&i| targets.readback_slots[i].frame_seq);
+        let Some(idx) = newest_ready else {
+            return Ok(0);
+        };
+        let written = targets.copy_ready_slot_to_bgra(idx, out_bgra);
+        self.stats.frames_read_back += 1;
+        for i in 0..READBACK_RING_LEN {
+            if i != idx {
+                targets.readback_slots[i].discard_if_ready();
+            }
+        }
+        Ok(written)
+    }
+
     fn advance_pending_slots(&mut self) -> Result<(), String> {
         if let Some(targets) = self.targets.as_mut() {
             for slot in &mut targets.readback_slots {
@@ -944,30 +1123,10 @@ impl GpuViewport {
                 &self.defaults.linear_sampler,
                 &new_targets.outline_mask_view,
             ),
-            blur_h_bg: tex_sample_bg(
-                &self.device,
-                &self.pipelines.tex_sample_bgl,
-                &self.blur_h_ubo,
-                &self.defaults.linear_sampler,
-                &new_targets.bloom_a_view,
-            ),
-            blur_v_bg: tex_sample_bg(
-                &self.device,
-                &self.pipelines.tex_sample_bgl,
-                &self.blur_v_ubo,
-                &self.defaults.linear_sampler,
-                &new_targets.bloom_b_view,
-            ),
-            bloom_comp_bg: tex_sample_bg(
-                &self.device,
-                &self.pipelines.tex_sample_bgl,
-                &self.bloom_comp_ubo,
-                &self.defaults.linear_sampler,
-                &new_targets.bloom_a_view,
-            ),
         };
         self.targets = Some(new_targets);
         self.target_bgs = Some(new_bgs);
+        self.outline_mask_key.clear();
     }
 
     fn encode_and_submit_to_slot(
@@ -983,21 +1142,22 @@ impl GpuViewport {
 
         // 2. Sync all referenced meshes from Scene into resident GPU VBOs/IBOs.
         for d in draws {
-            if let Some(mesh) = scene.get_mut(d.mesh_id) {
-                let s = GpuMeshBuffers::sync_from_mesh(&mut self.meshes, &self.device, &self.queue, d.mesh_id, mesh);
-                self.record_mesh_sync_stats(s);
-            }
+            self.sync_mesh(scene, d.mesh_id);
         }
 
         // 3. Gather per-draw-call mesh bind group indices (cached by UBO slot + texture view generations).
-        let mut draw_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
-        let mut emissive_batches: Vec<(u64, u32, u32, usize)> = Vec::new();
+        let mut draw_batches = std::mem::take(&mut self.draw_batches_scratch);
+        let mut emissive_batches = std::mem::take(&mut self.emissive_batches_scratch);
+        draw_batches.clear();
+        emissive_batches.clear();
         let mut any_selected = false;
         let mut any_emissive = false;
 
+        let (shading_mode, disp_scale_fixed) = unpack_shading_and_displacement(desc.shading_mode);
+
         let want_bloom = desc.bloom != 0
             && desc.channel_solo == 0
-            && matches!(desc.shading_mode, 0 | 4 | 5);
+            && matches!(shading_mode, 0 | 4 | 5);
 
         let mut ubo_idx = 0usize;
         let mut em_ubo_idx = 0usize;
@@ -1048,7 +1208,7 @@ impl GpuViewport {
                         desc.camera_right[0],
                         desc.camera_right[1],
                         desc.camera_right[2],
-                        desc.shading_mode as f32,
+                        shading_mode as f32,
                     ],
                     camera_up_solo: [
                         desc.camera_up[0],
@@ -1063,21 +1223,24 @@ impl GpuViewport {
                         d.opacity.clamp(0.0, 1.0),
                     ],
                     tex_flags: [
-                        i32::from(base_entry.is_some()),
+                        colour_flag(base_entry),
                         i32::from(aorm_entry.is_some()),
-                        i32::from(em_entry.is_some()),
+                        colour_flag(em_entry),
                         i32::from(norm_entry.is_some()),
                     ],
                     udim_grid: [
                         slot_cfg.udim_cols.max(1),
                         slot_cfg.udim_rows.max(1),
                         i32::from(openpbr_entry.is_some()),
-                        0,
+                        disp_scale_fixed,
                     ],
                 };
                 self.queue.write_buffer(&self.mesh_ubos[ubo_idx], 0, bytemuck::bytes_of(&mesh_u));
 
+                let repeats = slot_cfg.udim_cols <= 1 && slot_cfg.udim_rows <= 1;
+                let sampler = self.defaults.material_sampler(repeats);
                 let bg_key = MeshBgKey {
+                    repeats,
                     base: base_entry.map_or((0, 0), |e| (slot_cfg.base_tex_key, e.alloc_gen)),
                     aorm: aorm_entry.map_or((0, 0), |e| (slot_cfg.aorm_tex_key, e.alloc_gen)),
                     emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
@@ -1095,7 +1258,7 @@ impl GpuViewport {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                                resource: wgpu::BindingResource::Sampler(sampler),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -1132,7 +1295,8 @@ impl GpuViewport {
                     self.mesh_bgs[ubo_idx] = Some((bg_key, bg));
                     self.mesh_bg_create_count += 1;
                 }
-                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx));
+                let front = usize::from(self.hidden_backs.get(&d.mesh_id).is_some_and(|hidden| hidden.contains(run.slot)));
+                draw_batches.push((d.mesh_id, run.first_index, run.index_count, ubo_idx, d.selected != 0, front));
                 ubo_idx += 1;
 
                 if want_bloom {
@@ -1149,7 +1313,7 @@ impl GpuViewport {
                     let em_u = EmissiveUniforms {
                         view_proj: desc.view_proj,
                         flags: [
-                            i32::from(em_entry.is_some()),
+                            colour_flag(em_entry),
                             slot_cfg.udim_cols.max(1),
                             slot_cfg.udim_rows.max(1),
                             0,
@@ -1157,6 +1321,7 @@ impl GpuViewport {
                     };
                     self.queue.write_buffer(&self.emissive_ubos[em_ubo_idx], 0, bytemuck::bytes_of(&em_u));
                     let em_key = EmissiveBgKey {
+                        repeats,
                         emissive: em_entry.map_or((0, 0), |e| (slot_cfg.emissive_tex_key, e.alloc_gen)),
                     };
                     if !matches!(self.emissive_bgs[em_ubo_idx], Some((k, _)) if k == em_key) {
@@ -1170,7 +1335,7 @@ impl GpuViewport {
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler),
+                                    resource: wgpu::BindingResource::Sampler(sampler),
                                 },
                                 wgpu::BindGroupEntry {
                                     binding: 2,
@@ -1183,14 +1348,21 @@ impl GpuViewport {
                         self.emissive_bgs[em_ubo_idx] = Some((em_key, em_bg));
                         self.mesh_bg_create_count += 1;
                     }
-                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_ubo_idx));
+                    emissive_batches.push((d.mesh_id, run.first_index, run.index_count, em_ubo_idx, front));
                     em_ubo_idx += 1;
                 }
             }
         }
 
         // 4. Upload frame-level uniforms and overlay vertex buffers (static bind groups are cached).
+        let do_bloom = want_bloom && any_emissive && !emissive_batches.is_empty();
+        let targets = self.targets.as_mut().expect("FrameTargets initialized");
+        if do_bloom && targets.bloom.is_none() {
+            let bloom = Bloom::new(&self.device, &self.queue, &self.pipelines, &self.defaults.linear_sampler, w, h);
+            targets.bloom = Some(bloom);
+        }
         let targets = self.targets.as_ref().expect("FrameTargets initialized");
+        let bloom = targets.bloom.as_ref().filter(|_| do_bloom);
         let target_bgs = self.target_bgs.as_ref().expect("TargetBindGroups initialized");
 
         let backdrop_u = BackdropUniforms {
@@ -1199,7 +1371,7 @@ impl GpuViewport {
         };
         self.queue.write_buffer(&self.backdrop_ubo, 0, bytemuck::bytes_of(&backdrop_u));
 
-        let draw_grid = desc.show_grid != 0;
+        let draw_grid = desc.show_grid != 0 && desc.grid_line_color[3] > 0.0;
         if draw_grid {
             let fwd = [
                 -desc.camera_view_dir[0],
@@ -1241,10 +1413,6 @@ impl GpuViewport {
         }
 
         if any_selected {
-            let om_u = OutlineMaskUniforms {
-                view_proj: desc.view_proj,
-            };
-            self.queue.write_buffer(&self.outline_mask_ubo, 0, bytemuck::bytes_of(&om_u));
             let oc_u = OutlineCompUniforms {
                 outline_color: desc.outline_color,
                 texel_size: [1.0 / (w as f32), 1.0 / (h as f32), 0.0, 0.0],
@@ -1252,32 +1420,27 @@ impl GpuViewport {
             self.queue.write_buffer(&self.outline_comp_ubo, 0, bytemuck::bytes_of(&oc_u));
         }
 
-        let do_bloom = want_bloom && any_emissive && !emissive_batches.is_empty();
-        if do_bloom {
-            let step_x = 1.0 / (targets.bloom_w as f32);
-            let step_y = 1.0 / (targets.bloom_h as f32);
-            self.queue.write_buffer(
-                &self.blur_h_ubo,
-                0,
-                bytemuck::bytes_of(&BlurUniforms {
-                    step_intensity: [step_x, 0.0, 0.0, 0.0],
-                }),
-            );
-            self.queue.write_buffer(
-                &self.blur_v_ubo,
-                0,
-                bytemuck::bytes_of(&BlurUniforms {
-                    step_intensity: [0.0, step_y, 0.0, 0.0],
-                }),
-            );
-            self.queue.write_buffer(
-                &self.bloom_comp_ubo,
-                0,
-                bytemuck::bytes_of(&BlurUniforms {
-                    step_intensity: [0.0, 0.0, 0.65, 0.0],
-                }),
-            );
+        // The outline mask is every selected mesh drawn flat with no depth test: a second pass over
+        // all their triangles. It only depends on the camera, the selected index ranges and the
+        // vertex data, so while those stand still (a paint stroke, an idle viewport) last frame's
+        // mask is still right. Height displacement moves vertices by a texture, so it always redraws.
+        let mut mask_key = std::mem::take(&mut self.outline_mask_key_scratch);
+        mask_key.clear();
+        if any_selected && disp_scale_fixed == 0 {
+            mask_key.push(self.geometry_epoch);
+            mask_key.extend(desc.view_proj.iter().map(|f| u64::from(f.to_bits())));
+            for &(mesh_id, first_index, index_count, _, selected, _) in &draw_batches {
+                if selected {
+                    mask_key.extend([mesh_id, u64::from(first_index), u64::from(index_count)]);
+                }
+            }
         }
+        let draw_outline_mask = any_selected && (mask_key.is_empty() || mask_key != self.outline_mask_key);
+        if draw_outline_mask {
+            std::mem::swap(&mut self.outline_mask_key, &mut mask_key);
+            self.outline_mask_passes += 1;
+        }
+        self.outline_mask_key_scratch = mask_key;
 
         let ov_depth_u = OverlayUniforms {
             view_proj: desc.view_proj,
@@ -1322,7 +1485,7 @@ impl GpuViewport {
         });
 
         // Pass 1: Selection outline mask.
-        if any_selected {
+        if draw_outline_mask {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pass_outline_mask"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1336,45 +1499,25 @@ impl GpuViewport {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipelines.outline_mask);
-            pass.set_bind_group(0, &self.outline_mask_bg, &[]);
-            for d in draws {
-                if d.selected == 0 {
+            for &(mesh_id, first_index, index_count, bg_idx, selected, front) in &draw_batches {
+                if !selected {
                     continue;
                 }
-                if let Some(mb) = self.meshes.get(&d.mesh_id) {
+                pass.set_pipeline(&self.pipelines.outline_mask[front]);
+                if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
+                    pass.set_bind_group(0, bg, &[]);
                     pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
                     pass.set_index_buffer(mb.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..(mb.tri_count * 3), 0, 0..1);
+                    pass.draw_indexed(first_index..(first_index + index_count), 0, 0..1);
                 }
             }
         }
 
-        // Pass 2: Quarter-res HDR emissive bloom + 2 ping-pong separable blur iterations.
-        if do_bloom {
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pass_bloom_emissive"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &targets.bloom_a_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &targets.bloom_depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                pass.set_pipeline(&self.pipelines.bloom_emissive);
-                for &(mesh_id, first_index, index_count, bg_idx) in &emissive_batches {
+        // Pass 2: The light around what glows.
+        if let Some(bloom) = bloom {
+            bloom.encode(&mut encoder, &self.pipelines, |pass| {
+                for &(mesh_id, first_index, index_count, bg_idx, front) in &emissive_batches {
+                    pass.set_pipeline(&self.pipelines.bloom_emissive[front]);
                     if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.emissive_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -1382,82 +1525,48 @@ impl GpuViewport {
                         pass.draw_indexed(first_index..(first_index + index_count), 0, 0..1);
                     }
                 }
-            }
-            for _ in 0..2 {
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pass_bloom_blur_h"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &targets.bloom_b_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        ..Default::default()
-                    });
-                    pass.set_pipeline(&self.pipelines.bloom_blur);
-                    pass.set_bind_group(0, &target_bgs.blur_h_bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pass_bloom_blur_v"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &targets.bloom_a_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        ..Default::default()
-                    });
-                    pass.set_pipeline(&self.pipelines.bloom_blur);
-                    pass.set_bind_group(0, &target_bgs.blur_v_bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-            }
+            });
         }
 
-        // Pass 3: Main MSAA color + depth pass (resolving directly to resolve_color).
+        // Pass 3: Main MSAA color + depth pass (resolving directly to resolve_color). The glow is added to a finished
+        // picture, so with one, what lies over the meshes waits for a second pass on the same depths.
         {
-            let (color_view, resolve_target) = match &targets.msaa_color_view {
-                Some(msaa_view) => (msaa_view, Some(&targets.resolve_color_view)),
-                None => (&targets.resolve_color_view, None),
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pass_viewport_main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_view,
-                    resolve_target,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: desc.top_color[0] as f64,
-                            g: desc.top_color[1] as f64,
-                            b: desc.top_color[2] as f64,
-                            a: 1.0,
-                        }),
-                        store: if resolve_target.is_some() {
-                            wgpu::StoreOp::Discard
-                        } else {
-                            wgpu::StoreOp::Store
+            let begin = |encoder: &mut wgpu::CommandEncoder, label: &str, into: &wgpu::TextureView, depth: wgpu::Operations<f32>| {
+                let (color_view, resolve_target) = match &targets.msaa_color_view {
+                    Some(msaa_view) => (msaa_view, Some(into)),
+                    None => (into, None),
+                };
+                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_view,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: desc.top_color[0] as f64,
+                                g: desc.top_color[1] as f64,
+                                b: desc.top_color[2] as f64,
+                                a: 1.0,
+                            }),
+                            store: if resolve_target.is_some() {
+                                wgpu::StoreOp::Discard
+                            } else {
+                                wgpu::StoreOp::Store
+                            },
                         },
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth_view,
+                        depth_ops: Some(depth),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+                    ..Default::default()
+                })
+                .forget_lifetime()
+            };
+            let store = if bloom.is_some() { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
+            let into = bloom.map_or(&targets.resolve_color_view, |bloom| &bloom.behind);
+            let mut pass = begin(&mut encoder, "pass_viewport_main", into, wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store });
 
             // 3a. Backdrop gradient.
             pass.set_pipeline(&self.pipelines.backdrop);
@@ -1465,14 +1574,11 @@ impl GpuViewport {
             pass.draw(0..3, 0..1);
 
             // 3b. Meshes (unless pure Wireframe mode = 2).
-            if desc.shading_mode != 2 {
-                let mesh_pipe = if desc.shading_mode == 3 {
-                    &self.pipelines.mesh_xray
-                } else {
-                    &self.pipelines.mesh_opaque
-                };
-                pass.set_pipeline(mesh_pipe);
-                for &(mesh_id, first_index, index_count, bg_idx) in &draw_batches {
+            if shading_mode != 2 {
+                for &(mesh_id, first_index, index_count, bg_idx, _, front) in &draw_batches {
+                    // X-ray shows what lies behind a surface, so it leaves no side out.
+                    let xray = shading_mode == 3;
+                    pass.set_pipeline(if xray { &self.pipelines.mesh_xray } else { &self.pipelines.mesh_opaque[front] });
                     if let (Some(mb), Some((_, bg))) = (self.meshes.get(&mesh_id), self.mesh_bgs[bg_idx].as_ref()) {
                         pass.set_bind_group(0, bg, &[]);
                         pass.set_vertex_buffer(0, mb.vertex_buf.slice(..));
@@ -1489,10 +1595,13 @@ impl GpuViewport {
                 pass.draw(0..3, 0..1);
             }
 
-            // 3d. Additive HDR emissive bloom composite.
-            if do_bloom {
-                pass.set_pipeline(&self.pipelines.bloom_comp);
-                pass.set_bind_group(0, &target_bgs.bloom_comp_bg, &[]);
+            // 3d. The glow, over the whole picture so far.
+            if let Some(bloom) = bloom {
+                drop(pass);
+                let kept = wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard };
+                pass = begin(&mut encoder, "pass_viewport_over", &targets.resolve_color_view, kept);
+                pass.set_pipeline(&self.pipelines.bloom_shine);
+                pass.set_bind_group(0, &bloom.shine_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
 
@@ -1594,6 +1703,8 @@ impl GpuViewport {
         slot.state = ReadbackState::Pending(rx);
         slot.frame_seq = seq;
 
+        self.draw_batches_scratch = draw_batches;
+        self.emissive_batches_scratch = emissive_batches;
         Ok(())
     }
 }
@@ -1682,42 +1793,185 @@ fn float_slice_bytes<'a>(ptr: *const f32, vert_count: u32, floats_per_vert: usiz
     bytemuck::cast_slice(floats)
 }
 
+/// How a shader reads a colour texture: `0` there is none, `1` it returns sRGB numbers, `2` it returns linear light.
+fn colour_flag(entry: Option<&GpuTextureEntry>) -> i32 {
+    entry.map_or(0, |e| if e.texture.format().is_srgb() { 2 } else { 1 })
+}
+
 /// Full mip chain length down to 1x1.
 fn mip_level_count_for(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
 }
 
-#[inline]
-fn unpack_argb(p: u32) -> [u32; 4] {
-    [(p >> 24) & 0xFF, (p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF]
+#[inline(always)]
+fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    let a = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
+    let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF) + 2) >> 2;
+    let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF) + 2) >> 2;
+    let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF) + 2) >> 2;
+    (a << 24) | (r << 16) | (g << 8) | b
 }
 
-#[inline]
-fn pack_avg_argb(sum: [u32; 4], n: u32) -> u32 {
-    let half = n / 2;
-    ((sum[0] + half) / n) << 24 | ((sum[1] + half) / n) << 16 | ((sum[2] + half) / n) << 8 | ((sum[3] + half) / n)
+const LIGHT_STEPS: usize = 4096;
+
+/// sRGB byte to linear light in 16 bits, and the way back from a 12 bit mean.
+struct LightTables {
+    to_linear: [u16; 256],
+    to_srgb: [u8; LIGHT_STEPS],
+}
+
+fn light_tables() -> &'static LightTables {
+    static TABLES: LazyLock<LightTables> = LazyLock::new(|| {
+        let to_linear = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let to_srgb = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        LightTables {
+            to_linear: std::array::from_fn(|i| (to_linear(i as f32 / 255.0) * 65535.0).round() as u16),
+            to_srgb: std::array::from_fn(|i| (to_srgb((i as f32 + 0.5) / LIGHT_STEPS as f32) * 255.0).round() as u8),
+        }
+    });
+    &TABLES
+}
+
+/// The mean of four sRGB colours as light. Averaging the stored numbers would darken fine contrast at a distance.
+#[inline(always)]
+fn avg4_srgb(t: &LightTables, p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
+    if p0 == p1 && p0 == p2 && p0 == p3 {
+        return p0;
+    }
+    let light = |shift: u32| {
+        let lin = |p: u32| u32::from(t.to_linear[((p >> shift) & 0xFF) as usize]);
+        u32::from(t.to_srgb[((lin(p0) + lin(p1) + lin(p2) + lin(p3)) >> 6) as usize]) << shift
+    };
+    let alpha = ((p0 >> 24) + (p1 >> 24) + (p2 >> 24) + (p3 >> 24) + 2) >> 2;
+    (alpha << 24) | light(16) | light(8) | light(0)
+}
+
+/// How four texels become one in the next smaller level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Averaging {
+    /// The mean of the stored numbers, for data such as roughness or normals.
+    Plain,
+    /// The mean as light, for sRGB colour.
+    Light,
+}
+
+fn averaging(colour: bool) -> Averaging {
+    if colour { Averaging::Light } else { Averaging::Plain }
+}
+
+/// Rows of fewer texels than this are not worth handing to other threads.
+const PARALLEL_MIP_TEXELS: usize = 1 << 16;
+
+/// A pointer several threads write through, each to its own rows.
+#[derive(Clone, Copy)]
+struct RowsPtr(*mut u32);
+unsafe impl Send for RowsPtr {}
+unsafe impl Sync for RowsPtr {}
+
+/// 2x2 box filter from a `(sw, sh)` level into an existing `(dw, dh)` buffer (odd edges clamp).
+fn downsample_box_into_argb(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: Averaging) {
+    match average {
+        Averaging::Plain => downsample_rows(src, sw, sh, out, dw, dh, avg4_argb),
+        Averaging::Light => {
+            let t = light_tables();
+            downsample_rows(src, sw, sh, out, dw, dh, |a, b, c, d| avg4_srgb(t, a, b, c, d));
+        }
+    }
+}
+
+#[inline(always)]
+fn downsample_rows<F>(src: &[u32], sw: u32, sh: u32, out: &mut [u32], dw: u32, dh: u32, average: F)
+where
+    F: Fn(u32, u32, u32, u32) -> u32 + Sync,
+{
+    let sw_u = sw as usize;
+    let dw_u = dw as usize;
+    assert!(out.len() >= dw_u * dh as usize && src.len() >= sw_u * sh as usize);
+    let out_ptr = RowsPtr(out.as_mut_ptr());
+    let rows_per_chunk = (PARALLEL_MIP_TEXELS / dw_u.max(1)).max(1);
+    dittomesh_core::pool::parallel_for(dh as usize, rows_per_chunk, |row_start, row_end| {
+        let out_ptr = out_ptr;
+        for y in row_start as u32..row_end as u32 {
+            let r0 = ((y * 2).min(sh - 1) as usize) * sw_u;
+            let r1 = ((y * 2 + 1).min(sh - 1) as usize) * sw_u;
+            // Each thread gets its own rows, so the row slices never overlap.
+            let row = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add((y as usize) * dw_u), dw_u) };
+            if dw_u * 2 <= sw_u {
+                // Whole pairs: no clamping, and the compiler drops the bounds checks.
+                let (top, bottom) = (&src[r0..r0 + dw_u * 2], &src[r1..r1 + dw_u * 2]);
+                for (texel, (a, b)) in row.iter_mut().zip(top.chunks_exact(2).zip(bottom.chunks_exact(2))) {
+                    *texel = average(a[0], a[1], b[0], b[1]);
+                }
+                continue;
+            }
+            for (x, texel) in row.iter_mut().enumerate() {
+                let x0 = (x * 2).min(sw_u - 1);
+                let x1 = (x * 2 + 1).min(sw_u - 1);
+                *texel = average(src[r0 + x0], src[r0 + x1], src[r1 + x0], src[r1 + x1]);
+            }
+        }
+    });
 }
 
 /// 2x2 box filter from a `(sw, sh)` level into the next `(dw, dh)` level (odd edges clamp).
-fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
+fn downsample_box_argb(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32, average: Averaging) -> Vec<u32> {
     let mut out = vec![0u32; (dw as usize) * (dh as usize)];
-    for y in 0..dh {
-        let y0 = (y * 2).min(sh - 1);
-        let y1 = (y * 2 + 1).min(sh - 1);
-        for x in 0..dw {
-            let x0 = (x * 2).min(sw - 1);
-            let x1 = (x * 2 + 1).min(sw - 1);
-            let mut sum = [0u32; 4];
-            for (sx, sy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-                let c = unpack_argb(src[(sy * sw + sx) as usize]);
-                for k in 0..4 {
-                    sum[k] += c[k];
+    downsample_box_into_argb(src, sw, sh, &mut out, dw, dh, average);
+    out
+}
+
+/// Coalesces `[x0, y0, x1, y1]` mip-level dirty rects: collapses small or tightly clustered sets
+/// into a single bbox (`<= 4096` px or `bbox_area <= 1.5 * sum_area`) and merges overlapping/adjacent pairs.
+fn coalesce_mip_rects(rects: &mut Vec<[u32; 4]>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    let mut bx0 = u32::MAX;
+    let mut by0 = u32::MAX;
+    let mut bx1 = 0u32;
+    let mut by1 = 0u32;
+    let mut area_sum = 0u64;
+    for &[x0, y0, x1, y1] in rects.iter() {
+        bx0 = bx0.min(x0);
+        by0 = by0.min(y0);
+        bx1 = bx1.max(x1);
+        by1 = by1.max(y1);
+        area_sum += (x1 - x0) as u64 * (y1 - y0) as u64;
+    }
+    let bbox_area = (bx1 - bx0) as u64 * (by1 - by0) as u64;
+    if bbox_area <= 4096 || bbox_area * 2 <= area_sum * 3 {
+        rects.clear();
+        rects.push([bx0, by0, bx1, by1]);
+        return;
+    }
+    // Fixed-point merge of overlapping or edge-touching rects so mip texels are never uploaded twice.
+    let mut changed = true;
+    while changed && rects.len() > 1 {
+        changed = false;
+        let mut i = 0usize;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                let overlap_or_touch = a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+                if overlap_or_touch {
+                    let u = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    let ua = (u[2] - u[0]) as u64 * (u[3] - u[1]) as u64;
+                    let aa = (a[2] - a[0]) as u64 * (a[3] - a[1]) as u64;
+                    let ba = (b[2] - b[0]) as u64 * (b[3] - b[1]) as u64;
+                    if ua <= (aa + ba) * 3 / 2 {
+                        rects[i] = u;
+                        rects.swap_remove(j);
+                        changed = true;
+                        continue;
+                    }
                 }
+                j += 1;
             }
-            out[(y * dw + x) as usize] = pack_avg_argb(sum, 4);
+            i += 1;
         }
     }
-    out
 }
 
 /// Incrementally updates `rect` of mip `(dw, dh)` from the previous mip `(sw, sh)` using a 2x2 box filter
@@ -1729,36 +1983,80 @@ fn downsample_box_region_argb(
     sh: u32,
     dst: &mut [u32],
     dw: u32,
-    _dh: u32,
+    dh: u32,
     rect: [u32; 4],
     packed_out: &mut Vec<u32>,
+    average: Averaging,
 ) -> usize {
-    let [x0, y0, x1, y1] = rect;
-    let out_len = ((x1 - x0) * (y1 - y0)) as usize;
-    packed_out.clear();
-    packed_out.reserve(out_len);
-    let mut reads = 0usize;
-    for y in y0..y1 {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = (y * 2 + 1).min(sh - 1);
-        let dst_row = (y * dw) as usize;
-        for x in x0..x1 {
-            let sx0 = (x * 2).min(sw - 1);
-            let sx1 = (x * 2 + 1).min(sw - 1);
-            let mut sum = [0u32; 4];
-            for (sx, sy) in [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
-                let c = unpack_argb(src[(sy * sw + sx) as usize]);
-                for k in 0..4 {
-                    sum[k] += c[k];
-                }
-                reads += 1;
-            }
-            let px = pack_avg_argb(sum, 4);
-            dst[dst_row + x as usize] = px;
-            packed_out.push(px);
+    match average {
+        Averaging::Plain => downsample_region_rows(src, sw, sh, dst, dw, dh, rect, packed_out, avg4_argb),
+        Averaging::Light => {
+            let t = light_tables();
+            downsample_region_rows(src, sw, sh, dst, dw, dh, rect, packed_out, |a, b, c, d| avg4_srgb(t, a, b, c, d))
         }
     }
-    reads
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn downsample_region_rows<F>(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dw: u32,
+    dh: u32,
+    rect: [u32; 4],
+    packed_out: &mut Vec<u32>,
+    average: F,
+) -> usize
+where
+    F: Fn(u32, u32, u32, u32) -> u32 + Sync,
+{
+    let [x0, y0, x1, y1] = rect;
+    let (rect_w, rect_h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let out_len = rect_w * rect_h;
+    packed_out.resize(out_len, 0);
+    let (sw_u, dw_u) = (sw as usize, dw as usize);
+    assert!(x1 <= dw && y1 <= dh && dst.len() >= dw_u * dh as usize && src.len() >= sw_u * sh as usize);
+    let (dst_ptr, packed_ptr) = (RowsPtr(dst.as_mut_ptr()), RowsPtr(packed_out.as_mut_ptr()));
+    let rows_per_chunk = (PARALLEL_MIP_TEXELS / rect_w.max(1)).max(1);
+    dittomesh_core::pool::parallel_for(rect_h, rows_per_chunk, |row_start, row_end| {
+        let (dst_ptr, packed_ptr) = (dst_ptr, packed_ptr);
+        for row in row_start..row_end {
+            let y = y0 as usize + row;
+            let r0 = (y * 2).min(sh as usize - 1) * sw_u;
+            let r1 = (y * 2 + 1).min(sh as usize - 1) * sw_u;
+            // Each thread gets its own rows of the level and of the packed copy.
+            let (level_row, packed_row) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(dst_ptr.0.add(y * dw_u + x0 as usize), rect_w),
+                    std::slice::from_raw_parts_mut(packed_ptr.0.add(row * rect_w), rect_w),
+                )
+            };
+            if x1 as usize * 2 <= sw_u {
+                // Whole pairs: no clamping, and the compiler drops the bounds checks.
+                let first = x0 as usize * 2;
+                let (top, bottom) = (&src[r0 + first..r0 + first + rect_w * 2], &src[r1 + first..r1 + first + rect_w * 2]);
+                let pairs = top.chunks_exact(2).zip(bottom.chunks_exact(2));
+                for ((level_texel, packed_texel), (a, b)) in level_row.iter_mut().zip(packed_row.iter_mut()).zip(pairs) {
+                    let px = average(a[0], a[1], b[0], b[1]);
+                    *level_texel = px;
+                    *packed_texel = px;
+                }
+                continue;
+            }
+            for (i, (level_texel, packed_texel)) in level_row.iter_mut().zip(packed_row.iter_mut()).enumerate() {
+                let x = x0 as usize + i;
+                let sx0 = (x * 2).min(sw_u - 1);
+                let sx1 = (x * 2 + 1).min(sw_u - 1);
+                let px = average(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
+                *level_texel = px;
+                *packed_texel = px;
+            }
+        }
+    });
+    out_len * 4
 }
 
 #[cfg(test)]
@@ -1767,18 +2065,48 @@ mod tests {
     use std::mem::size_of;
 
     #[test]
+    fn mip_levels_built_across_threads_match_a_plain_loop_for_odd_and_even_sizes() {
+        let t = light_tables();
+        for (sw, sh) in [(601u32, 523u32), (1024, 512), (3, 1), (1, 1)] {
+            let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 7)).collect();
+            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+            for average in [Averaging::Plain, Averaging::Light] {
+                let mut expected = vec![0u32; (dw * dh) as usize];
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let at = |dx: u32, dy: u32| src[(((y * 2 + dy).min(sh - 1)) * sw + (x * 2 + dx).min(sw - 1)) as usize];
+                        let four = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+                        expected[(y * dw + x) as usize] = match average {
+                            Averaging::Plain => avg4_argb(four.0, four.1, four.2, four.3),
+                            Averaging::Light => avg4_srgb(t, four.0, four.1, four.2, four.3),
+                        };
+                    }
+                }
+                assert_eq!(downsample_box_argb(&src, sw, sh, dw, dh, average), expected, "{sw}x{sh} {average:?}");
+
+                let mut level = vec![0u32; (dw * dh) as usize];
+                let mut packed = Vec::new();
+                let bytes = downsample_box_region_argb(&src, sw, sh, &mut level, dw, dh, [0, 0, dw, dh], &mut packed, average);
+                assert_eq!(bytes, (dw * dh * 4) as usize);
+                assert_eq!(level, expected, "region {sw}x{sh} {average:?}");
+                assert_eq!(packed, expected, "packed {sw}x{sh} {average:?}");
+            }
+        }
+    }
+
+    #[test]
     fn mip_chain_box_filters_and_partial_region_matches_full_chain() {
         assert_eq!(mip_level_count_for(1, 1), 1);
         assert_eq!(mip_level_count_for(2048, 2048), 12);
         assert_eq!(mip_level_count_for(1024, 256), 11);
         let (w, h) = (16u32, 16u32);
         let mut px: Vec<u32> = (0..w * h).map(|i| if (i % w) < w / 2 { 0xFF00_0000 } else { 0xFFFF_FFFF }).collect();
-        let mut l1 = downsample_box_argb(&px, w, h, 8, 8);
+        let mut l1 = downsample_box_argb(&px, w, h, 8, 8, Averaging::Plain);
         assert_eq!(l1[3] & 0xFF, 0x00);
         assert_eq!(l1[4] & 0xFF, 0xFF);
-        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4);
-        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2);
-        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1);
+        let mut l2 = downsample_box_argb(&l1, 8, 8, 4, 4, Averaging::Plain);
+        let mut l3 = downsample_box_argb(&l2, 4, 4, 2, 2, Averaging::Plain);
+        let mut l4 = downsample_box_argb(&l3, 2, 2, 1, 1, Averaging::Plain);
 
         // Mutate a 4x4 sub-rect and verify incremental cascading matches a fresh full-chain downsample bit-for-bit.
         for y in 4..8 {
@@ -1787,15 +2115,15 @@ mod tests {
             }
         }
         let mut scratch = Vec::new();
-        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch);
-        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch);
-        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch);
-        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch);
+        downsample_box_region_argb(&px, w, h, &mut l1, 8, 8, [2, 2, 4, 4], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l1, 8, 8, &mut l2, 4, 4, [1, 1, 2, 2], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l2, 4, 4, &mut l3, 2, 2, [0, 0, 1, 1], &mut scratch, Averaging::Plain);
+        downsample_box_region_argb(&l3, 2, 2, &mut l4, 1, 1, [0, 0, 1, 1], &mut scratch, Averaging::Plain);
 
-        let f1 = downsample_box_argb(&px, w, h, 8, 8);
-        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4);
-        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2);
-        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1);
+        let f1 = downsample_box_argb(&px, w, h, 8, 8, Averaging::Plain);
+        let f2 = downsample_box_argb(&f1, 8, 8, 4, 4, Averaging::Plain);
+        let f3 = downsample_box_argb(&f2, 4, 4, 2, 2, Averaging::Plain);
+        let f4 = downsample_box_argb(&f3, 2, 2, 1, 1, Averaging::Plain);
         assert_eq!(l1, f1);
         assert_eq!(l2, f2);
         assert_eq!(l3, f3);
@@ -1829,7 +2157,7 @@ mod tests {
                 let (h_part, t_part) = mips.split_at_mut(dst_idx);
                 (&h_part[dst_idx - 1], &mut t_part[0])
             };
-            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch);
+            total_reads += downsample_box_region_argb(s, cw, ch, d, lw, lh, [lx0, ly0, lx1, ly1], &mut scratch, Averaging::Plain);
             cw = lw;
             ch = lh;
             rx0 = lx0;
@@ -1856,6 +2184,187 @@ mod tests {
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, h - 1, 1, 1, &px, 4));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, 0, h - 1, w, 1, &px, 5));
         assert!(gpu.upload_texture_rect_bgra(9001, w, h, w - 1, 0, 1, h, &px, 6));
+    }
+
+    /// Renders a plane at `size`, or at `size * scale` and averaged down as light.
+    fn render_plane(gpu: &mut GpuViewport, slot: &GpuMaterialSlot, size: u32, scale: u32) -> Vec<[f32; 3]> {
+        let mut scene = Scene::new();
+        let pos = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0f32];
+        let mut plane = dittomesh_core::Mesh::from_triangles("Plane", &pos, &[0, 1, 2, 0, 2, 3]);
+        let uvs = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0f32]];
+        let key = (dittomesh_core::attr::AttrDomain::Vertex, dittomesh_core::attr::semantic::UV0.to_string());
+        plane.attrs.columns.insert(key, dittomesh_core::attr::AttrColumn::Vec2(uvs));
+        let id = scene.add_mesh(plane);
+        let side = size * scale;
+        let desc = test_frame_desc(side, side, [0.25, 0.35, 1.1]);
+        let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: slot, slot_count: 1, _pad: 0 }];
+        let mut out = vec![0u8; (side * side * 4) as usize];
+        gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+        gpu.remove_mesh(id);
+        let linear = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let mut small = vec![[0.0f32; 3]; (size * size) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                let texel = ((y * side + x) * 4) as usize;
+                let sum = &mut small[((y / scale) * size + x / scale) as usize];
+                for k in 0..3 {
+                    sum[k] += linear(out[texel + k]) / (scale * scale) as f32;
+                }
+            }
+        }
+        small
+    }
+
+    /// Mean light of the middle of the picture, small and scaled down from a large one.
+    fn small_and_reference(gpu: &mut GpuViewport, slot: &GpuMaterialSlot) -> (f32, f32) {
+        let size = 48u32;
+        let middle = |image: Vec<[f32; 3]>| {
+            let (mut sum, mut count) = (0.0f32, 0.0f32);
+            for y in size / 4..size * 3 / 4 {
+                for x in size / 4..size * 3 / 4 {
+                    sum += image[(y * size + x) as usize].iter().sum::<f32>() / 3.0;
+                    count += 1.0;
+                }
+            }
+            sum / count
+        };
+        (middle(render_plane(gpu, slot, size, 1)), middle(render_plane(gpu, slot, size, 24)))
+    }
+
+    #[test]
+    fn fine_colour_contrast_keeps_its_brightness_at_a_distance() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 512u32;
+        let checks: Vec<u32> = (0..tex * tex).map(|i| if (i % tex + i / tex) % 2 == 0 { 0xFFE6_E6E6 } else { 0xFF10_1010 }).collect();
+        gpu.mark_colour_texture(301);
+        assert!(gpu.upload_texture_bgra(301, tex, tex, &checks, 1));
+        let slot = GpuMaterialSlot { base_tex_key: 301, udim_cols: 1, udim_rows: 1, ..Default::default() };
+        let (small, reference) = small_and_reference(&mut gpu, &slot);
+        assert!((small / reference - 1.0).abs() < 0.03, "small {small}, reference {reference}");
+    }
+
+    #[test]
+    fn fine_bumps_look_as_rough_at_a_distance_as_they_are() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 2048u32;
+        let bumps: Vec<u32> = (0..tex * tex)
+            .map(|i| {
+                let wave = |at: u32| 0.35 * (at as f32 * std::f32::consts::TAU / 8.0).sin();
+                let (x, y) = (wave(i % tex), wave(i / tex));
+                let z = (1.0 - x * x - y * y).sqrt();
+                let byte = |v: f32| ((v * 0.5 + 0.5) * 255.0).round() as u32;
+                0xFF00_0000 | (byte(x) << 16) | (byte(y) << 8) | byte(z)
+            })
+            .collect();
+        let metal = vec![0x80FF_40FFu32; (tex * tex) as usize]; // height 0.5, no occlusion, roughness 0.25, metal
+        gpu.mark_colour_texture(311);
+        assert!(gpu.upload_texture_bgra(311, tex, tex, &vec![0xFFC0_C0C0; (tex * tex) as usize], 1));
+        assert!(gpu.upload_texture_bgra(312, tex, tex, &metal, 1));
+        assert!(gpu.upload_texture_bgra(313, tex, tex, &bumps, 1));
+        let slot = GpuMaterialSlot {
+            base_tex_key: 311,
+            aorm_tex_key: 312,
+            normal_tex_key: 313,
+            udim_cols: 1,
+            udim_rows: 1,
+            ..Default::default()
+        };
+        let (small, reference) = small_and_reference(&mut gpu, &slot);
+        // A rough metal also reflects light that bounced between its bumps, which the large picture leaves out.
+        let ratio = small / reference;
+        assert!((0.97..1.12).contains(&ratio), "small {small}, reference {reference}");
+    }
+
+    #[test]
+    fn upload_texture_rects_bgra_matches_full_mip_chain_bit_for_bit() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let (w, h) = (512u32, 512u32);
+        let mut px: Vec<u32> = (0..(w * h))
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                0xFF00_0000 | ((x & 0xFF) << 16) | ((y & 0xFF) << 8) | (((x ^ y) & 0xFF))
+            })
+            .collect();
+        assert!(gpu.upload_texture_bgra(9101, w, h, &px, 1));
+
+        // Mutate 6 disjoint + adjacent 64x64 rects across the 512x512 atlas.
+        let rects = [
+            [0, 0, 64, 64],
+            [64, 0, 64, 64],
+            [192, 128, 128, 64],
+            [448, 0, 64, 64],
+            [0, 448, 64, 64],
+            [384, 384, 64, 128],
+        ];
+        for (ri, &[rx, ry, rw, rh]) in rects.iter().enumerate() {
+            let color = 0xFF00_0000
+                | (((40 + ri as u32 * 35) & 0xFF) << 16)
+                | (((210 - ri as u32 * 25) & 0xFF) << 8)
+                | ((90 + ri as u32 * 19) & 0xFF);
+            for y in ry..(ry + rh) {
+                for x in rx..(rx + rw) {
+                    px[(y * w + x) as usize] = color;
+                }
+            }
+        }
+        assert!(gpu.upload_texture_rects_bgra(9101, w, h, &rects, &px, 2));
+        // Upload exact same final image as a fresh full texture to compare every mip level bit-for-bit.
+        assert!(gpu.upload_texture_bgra(9102, w, h, &px, 1));
+
+        let batched = gpu.textures.get(&9101).expect("batched texture");
+        let full = gpu.textures.get(&9102).expect("full texture");
+        assert_eq!(batched.mip_levels_cpu.len(), full.mip_levels_cpu.len());
+        for (lvl, (a, b)) in batched.mip_levels_cpu.iter().zip(full.mip_levels_cpu.iter()).enumerate() {
+            assert_eq!(
+                a,
+                b,
+                "Batched upload_texture_rects_bgra mip level {} diverged from full upload_texture_bgra",
+                lvl + 1
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_sculpt_mode_draws_the_sculpted_mesh() {
+        use dittomesh_core::scene::MeshMode;
+        use dittomesh_core::{BrushKind, BrushParams};
+        let (w, h) = (160u32, 120u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.0]);
+        let draw = |gpu: &mut GpuViewport, scene: &mut Scene, mesh_id: u64| {
+            let draws =
+                [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(scene, &desc, &draws, &GpuOverlayDesc::default(), &mut out).unwrap();
+            out
+        };
+        let (Ok(mut gpu), Ok(mut fresh)) = (GpuViewport::new(), GpuViewport::new()) else {
+            return;
+        };
+        let mut scene = Scene::new();
+        // Without UVs, like an STL file.
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 4));
+        let mesh = scene.meshes.get_mut(&mesh_id).unwrap();
+        mesh.set_mode(MeshMode::Sculpt);
+        mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], BrushParams { radius: 0.4, strength: 0.5, ..Default::default() });
+        mesh.end_sculpt_stroke();
+        draw(&mut gpu, &mut scene, mesh_id);
+        for mode in [MeshMode::Object, MeshMode::Sculpt] {
+            scene.meshes.get_mut(&mesh_id).unwrap().set_mode(mode);
+            let picture = draw(&mut gpu, &mut scene, mesh_id);
+            fresh.meshes.clear();
+            assert!(picture == draw(&mut fresh, &mut scene, mesh_id), "after switching to {mode:?}");
+        }
     }
 
     #[test]
@@ -1903,11 +2412,10 @@ mod tests {
         assert_eq!(size_of::<BackdropUniforms>(), 32);
         assert_eq!(size_of::<MeshUniforms>(), 160);
         assert_eq!(size_of::<GridUniforms>(), 192);
-        assert_eq!(size_of::<OutlineMaskUniforms>(), 64);
         assert_eq!(size_of::<OutlineCompUniforms>(), 32);
         assert_eq!(size_of::<OverlayUniforms>(), 96);
         assert_eq!(size_of::<EmissiveUniforms>(), 80);
-        assert_eq!(size_of::<BlurUniforms>(), 16);
+        assert_eq!(size_of::<crate::resources::BlurUniforms>(), 160);
     }
 
     #[test]
@@ -2202,6 +2710,40 @@ mod tests {
     }
 
     #[test]
+    fn bloom_spreads_light_over_the_glowing_surface_and_far_around_it() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let id = scene.add_mesh(dittomesh_core::primitives::make_cube(1.0));
+        assert!(gpu.upload_texture_bgra(401, 4, 4, &[0xFF10_1010; 16], 1));
+        assert!(gpu.upload_texture_bgra(402, 4, 4, &[0xFFC0_6020; 16], 1));
+        let slot = GpuMaterialSlot { base_tex_key: 401, emissive_tex_key: 402, udim_cols: 1, udim_rows: 1, ..Default::default() };
+        let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot, slot_count: 1, _pad: 0 }];
+        let side = 160u32;
+        let mut render = |bloom: u32| {
+            let desc = GpuFrameDesc { bloom, ..test_frame_desc(side, side, [0.0, 0.0, 4.0]) };
+            let mut out = vec![0u8; (side * side * 4) as usize];
+            gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+            out
+        };
+        let (plain, bloomed) = (render(0), render(1));
+        let gain = |x: u32| {
+            let at = ((side / 2 * side + x) * 4 + 2) as usize;
+            bloomed[at] as i32 - plain[at] as i32
+        };
+        // The face adds a part of its own light to itself, as in a camera, but it keeps its colour.
+        let face = gain(side / 2);
+        assert!(face > 10, "the glowing face changed by {face}");
+        let at = ((side / 2 * side + side / 2) * 4) as usize;
+        assert!(bloomed[at + 2] > bloomed[at] + 40, "the face lost its colour: {:?}", &bloomed[at..at + 3]);
+        // The cube ends 32 pixels from the middle. Its light fades from there and still reaches the edge of the picture.
+        let row = [120, 130, 145, 159].map(gain);
+        assert!(row.windows(2).all(|two| two[0] > two[1]), "not fading: {row:?}");
+        assert!(row[0] > 25 && row[3] > 2, "too little light around it: {row:?}");
+    }
+
+    #[test]
     fn vulkan_or_metal_openpbr_secondary_lobes_coat_fuzz_sss_and_opacity() {
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
         let mut scene = Scene::new();
@@ -2314,7 +2856,7 @@ mod tests {
             bare_rim / rim_n as f32,
         );
 
-        // 3. Subsurface (R=0, G=0, B=0, A=255): shadow terminator (bottom-right) must receive warm wrapped light.
+        // 3. Subsurface (R=0, G=0, B=0, A=255): light reaches a little past the terminator (bottom-right), as in OpenPBR, without lighting up the shadow.
         let sss_px = vec![0xFF000000u32; 16];
         assert!(gpu.upload_texture_bgra(14, 4, 4, &sss_px, 1));
         let sss_img = render_with_lobes(&mut gpu, &mut scene, 10, 14);
@@ -2332,12 +2874,8 @@ mod tests {
             }
         }
         assert!(sh_n > 50);
-        assert!(
-            sss_shadow / sh_n as f32 > bare_shadow / sh_n as f32 + 3.0,
-            "OpenPBR subsurface must warmly wrap light into shadow terminator (sss={}, bare={})",
-            sss_shadow / sh_n as f32,
-            bare_shadow / sh_n as f32,
-        );
+        let gain = (sss_shadow - bare_shadow) / sh_n as f32;
+        assert!((0.3..4.0).contains(&gain), "OpenPBR subsurface must soften the terminator and no more (gain={gain})");
 
         // 4. Opacity cutout (alpha = 0 in base_color): center pixel must discard to dark backdrop!
         let cutout_px = vec![0x00B04433u32; 16];
@@ -2460,6 +2998,80 @@ mod tests {
         }
         assert!(energy > 1.0, "displaced geometry must change shading around the bump (energy={energy})");
         assert!(dot > 0.0, "height normal map must shade like the real raised surface, not inverted (correlation={dot})");
+    }
+
+    /// The viewport has to turn a baked map back into the high-poly normal, whatever the UVs do.
+    #[test]
+    fn baked_normal_map_shows_the_high_poly_normal_on_any_uv_layout() {
+        use dittomesh_core::attr::{AttrColumn, AttrDomain, semantic};
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let tex = 128u32;
+        let count = (tex * tex) as usize;
+        let (w, h) = (96u32, 96u32);
+        let tilt = [0.4f32, 0.25, 0.8818];
+        type UvMap = fn(f32, f32) -> [f32; 2];
+        let layouts: [(&str, UvMap); 6] = [
+            ("upright", |u, v| [u, v]),
+            ("mirrored in U", |u, v| [1.0 - u, v]),
+            ("mirrored in V", |u, v| [u, 1.0 - v]),
+            ("mirrored in both", |u, v| [1.0 - u, 1.0 - v]),
+            ("stretched", |u, v| [u * 0.25, v]),
+            ("sheared", |u, v| [u * 0.5 + v * 0.5, v]),
+        ];
+        for (case, (label, uv_of)) in layouts.into_iter().enumerate() {
+            let pos = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0f32];
+            let uvs = vec![uv_of(0.0, 0.0), uv_of(1.0, 0.0), uv_of(1.0, 1.0), uv_of(0.0, 1.0)];
+            let mut low = dittomesh_core::Mesh::from_triangles("Low", &pos, &[0, 1, 2, 0, 2, 3]);
+            low.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(uvs));
+            let mut high = low.clone();
+            for v in 0..4 {
+                (high.geom.nx[v], high.geom.ny[v], high.geom.nz[v]) = (tilt[0], tilt[1], tilt[2]);
+            }
+            high.geom.recompute_aabb();
+            high.ensure_ray_bvh();
+            let map = dittomesh_core::material_layers::bake_tangent_normal_from_highpoly(
+                &low, &high, tex, tex, 0.1, 8,
+            );
+            let mut stack = dittomesh_core::MaterialLayerStack::new(tex, tex);
+            stack.add_fill_layer("Base", [0.7, 0.7, 0.7, 1.0], 0.0, 0.5, 0.5);
+            stack.set_mesh_maps([(dittomesh_core::MeshMapKind::TangentNormal, map)].into_iter().collect());
+            stack.evaluate_full();
+            let (mut base, mut aorm, mut nrm) = (vec![0u32; count], vec![0u32; count], vec![0u32; count]);
+            stack.pack_dirty_pbr_argb_flipped(&mut base, &mut aorm, Some(&mut nrm), None, true);
+            let key = 700 + case as u64 * 3;
+            assert!(gpu.upload_texture_bgra(key, tex, tex, &base, 1));
+            assert!(gpu.upload_texture_bgra(key + 1, tex, tex, &aorm, 1));
+            assert!(gpu.upload_texture_bgra(key + 2, tex, tex, &nrm, 1));
+            let mut scene = Scene::new();
+            let id = scene.add_mesh(low);
+            let slot = GpuMaterialSlot {
+                base_tex_key: key,
+                aorm_tex_key: key + 1,
+                emissive_tex_key: 0,
+                normal_tex_key: key + 2,
+                openpbr_tex_key: 0,
+                udim_cols: 1,
+                udim_rows: 1,
+            };
+            let draw = [GpuMeshDraw { mesh_id: id, selected: 0, opacity: 1.0, slots_ptr: &slot, slot_count: 1, _pad: 0 }];
+            let mut desc = test_frame_desc(w, h, [0.0, 0.0, 2.8]);
+            desc.show_grid = 0;
+            desc.shading_mode = 0;
+            desc.channel_solo = 2; // the final normal, as a colour
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(&mut scene, &desc, &draw, &GpuOverlayDesc::default(), &mut out).unwrap();
+            for (x, y) in [(w / 2 + 9, h / 2 - 5), (w / 2 - 12, h / 2 + 7)] {
+                let i = ((y * w + x) * 4) as usize;
+                // Bytes are BGRA.
+                let n = [out[i + 2], out[i + 1], out[i]].map(|c| c as f32 / 127.5 - 1.0);
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let cos = (n[0] * tilt[0] + n[1] * tilt[1] + n[2] * tilt[2]) / len;
+                let off = cos.clamp(-1.0, 1.0).acos().to_degrees();
+                assert!(off < 1.5, "{label}: {off} degrees off, shown {n:?}, expected {tilt:?}");
+            }
+        }
     }
 
     #[test]
@@ -2599,6 +3211,153 @@ mod tests {
     }
 
     #[test]
+    fn dyntopo_steps_send_only_what_changed_and_draw_the_same_picture_as_a_whole_upload() {
+        dyntopo_steps_send_only_what_changed(false);
+    }
+
+    /// A mesh with UV seams draws some vertices more than once, so its render copy is not the mesh's
+    /// own vertex list: every painted or imported mesh is of this kind.
+    #[test]
+    fn dyntopo_steps_on_a_mesh_with_uv_seams_send_only_what_changed_and_draw_the_same_picture() {
+        dyntopo_steps_send_only_what_changed(true);
+    }
+
+    /// A stroke that keeps refining one place makes the kernel sort the vertices under the brush by
+    /// position, which renumbers them without changing the surface. The viewport follows that from
+    /// the marks the sort leaves: after each sort it draws what a viewport that sends the whole
+    /// mesh draws, with and without UV seams.
+    #[test]
+    fn a_stroke_that_sorts_the_vertices_under_the_brush_draws_the_same_picture_as_a_whole_upload() {
+        use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
+        for uv_seams in [false, true] {
+            let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+            let mut scene = Scene::new();
+            let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 6);
+            sphere.geom.recompute_normals_full();
+            if uv_seams {
+                sphere.uv_project_box(1.0);
+            }
+            sphere.set_mode(MeshMode::Sculpt);
+            sphere.ensure_pbvh(true);
+            let mesh_id = scene.add_mesh(sphere);
+
+            let desc = test_frame_desc(160, 160, [0.0, 0.0, 3.2]);
+            let draws = [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let ov = GpuOverlayDesc::default();
+            let mut shown = vec![0u8; 160 * 160 * 4];
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+
+            let brush = BrushParams { kind: BrushKind::Draw, falloff: FalloffCurve::Smooth, radius: 0.2, strength: 0.3, ..Default::default() };
+            let (mut sorts, mut compared) = (0, 0);
+            const STEPS: usize = 40;
+            for step in 0..STEPS {
+                let angle = step as f32 * 0.004;
+                let normal = [angle.sin(), 0.0, angle.cos()];
+                let sorted = {
+                    let m = scene.get_mut(mesh_id).unwrap();
+                    let center = m.raycast([normal[0] * 4.0, 0.013, normal[2] * 4.0], [-normal[0], 0.0, -normal[2]], 10.0).map_or(normal, |h| h.position);
+                    m.dyntopo_refine_in_sphere(center, 0.2, 0.012);
+                    if step == 0 {
+                        m.begin_sculpt_stroke(BrushKind::Draw, center);
+                    }
+                    m.sculpt_dab(center, normal, brush);
+                    std::mem::replace(&mut sorts, m.pbvh.position_sorts) != m.pbvh.position_sorts
+                };
+                gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+                if sorted || step == STEPS - 1 {
+                    let mut fresh = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+                    let mut expected = vec![0u8; shown.len()];
+                    fresh.render_frame(&mut scene, &desc, &draws, &ov, &mut expected).unwrap();
+                    let differing = shown.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                    assert_eq!(differing, 0, "UV seams {uv_seams}, step {step}: {differing} pixels differ from a whole upload of the mesh");
+                    assert!(expected.chunks_exact(4).any(|px| px != &expected[..4]), "step {step}: the picture must show the mesh");
+                    compared += 1;
+                }
+            }
+            assert!(sorts >= 2 && compared >= 3, "UV seams {uv_seams}: the stroke must sort more than once, got {sorts}");
+        }
+    }
+
+    fn dyntopo_steps_send_only_what_changed(uv_seams: bool) {
+        use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
+        let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+        let mut scene = Scene::new();
+        let mut sphere = dittomesh_core::primitives::make_icosphere(1.0, 5);
+        sphere.geom.recompute_normals_full();
+        if uv_seams {
+            sphere.uv_project_box(1.0);
+        }
+        sphere.set_mode(MeshMode::Sculpt);
+        sphere.ensure_pbvh(true);
+        let mesh_id = scene.add_mesh(sphere);
+
+        let desc = test_frame_desc(160, 160, [0.0, 0.0, 3.2]);
+        let draws = [GpuMeshDraw {
+            mesh_id,
+            selected: 0,
+            opacity: 1.0,
+            slots_ptr: std::ptr::null(),
+            slot_count: 0,
+            _pad: 0,
+        }];
+        let ov = GpuOverlayDesc::default();
+        let mut shown = vec![0u8; 160 * 160 * 4];
+        gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+        let whole_mesh_bytes = gpu.stats().vbo_bytes_uploaded;
+        gpu.reset_stats();
+
+        let brush = BrushParams { kind: BrushKind::Draw, falloff: FalloffCurve::Smooth, radius: 0.22, strength: 0.4, ..Default::default() };
+        let (mut grew, mut shrank) = (0, 0);
+        const STEPS: usize = 36;
+        for step in 0..STEPS {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            {
+                let m = scene.get_mut(mesh_id).unwrap();
+                let (tris_before, verts_before) = (m.geom.tri_count(), m.geom.vertex_count());
+                // Fine detail splits edges, coarse detail on the way back collapses what was split.
+                m.dyntopo_refine_in_sphere(center, 0.22, if step % 3 == 2 { 0.11 } else { 0.022 });
+                grew += usize::from(m.geom.tri_count() > tris_before);
+                shrank += usize::from(m.geom.vertex_count() < verts_before);
+                m.begin_sculpt_stroke(BrushKind::Draw, center);
+                m.sculpt_dab(center, center, brush);
+                m.end_sculpt_stroke();
+            }
+            gpu.render_frame(&mut scene, &desc, &draws, &ov, &mut shown).unwrap();
+
+            // A viewport that has never seen the mesh sends all of it: both must draw the same picture.
+            if step % 12 == 11 {
+                let mut fresh = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
+                let mut expected = vec![0u8; shown.len()];
+                fresh.render_frame(&mut scene, &desc, &draws, &ov, &mut expected).unwrap();
+                let differing = shown.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                assert_eq!(differing, 0, "step {step}: {differing} pixels differ from a whole upload of the mesh");
+                assert!(expected.chunks_exact(4).any(|px| px != &expected[..4]), "step {step}: the picture must show the mesh");
+            }
+        }
+        assert!(grew >= 8 && shrank >= 4, "the stroke must both split ({grew}) and collapse ({shrank})");
+        let stats = gpu.stats();
+        // The whole mesh is sent when its buffers must grow and when the kernel renumbers the mesh to
+        // rebuild its spatial index, which a mesh this small does every few steps: the index has 30
+        // leaves here and is rebuilt once 12 of them were patched, so one leaf more or less moves a
+        // rebuild by several steps. The thorough refine gives 6 whole uploads (7 with UV seams, where
+        // the first topology change also builds the copy that later ones are followed in). The
+        // focused one keeps the patched leaves in order itself and never rebuilds the index for
+        // them, so it stays below that.
+        let whole = 10;
+        assert!(stats.vbo_full_uploads <= whole && stats.ibo_uploads <= whole, "too many whole uploads: {} vertex, {} index", stats.vbo_full_uploads, stats.ibo_uploads);
+        assert!(stats.vbo_partial_uploads as usize >= STEPS - whole as usize, "most steps must send only what changed, got {}", stats.vbo_partial_uploads);
+        // The brush covers a large part of a mesh this small, and the mesh grows by half on the way:
+        // sending all of it in every step would be about 45 times `whole_mesh_bytes`, the ten whole
+        // uploads allowed above are 13 times, and the thorough refine sends 15 times in all.
+        assert!(
+            stats.vbo_bytes_uploaded < whole_mesh_bytes * STEPS as u64 * 2 / 3,
+            "{} bytes of vertices in {STEPS} steps, where the whole mesh is {whole_mesh_bytes}",
+            stats.vbo_bytes_uploaded
+        );
+    }
+
+    #[test]
     fn partial_vbo_streaming_sculpt_and_edit_drag_upload_only_dirty_ranges() {
         use dittomesh_core::{BrushKind, BrushParams, FalloffCurve, MeshMode};
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
@@ -2696,6 +3455,101 @@ mod tests {
     }
 
     #[test]
+    fn hidden_backs_are_not_drawn_and_give_no_outline() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        // The camera is inside, so it sees only backs.
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_cube(10.0));
+        let (w, h) = (32u32, 32u32);
+        let mut picture = |scene: &mut Scene, draws: &[GpuMeshDraw], shading: i32| {
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            let desc = GpuFrameDesc { shading_mode: shading, ..test_frame_desc(w, h, [0.0, 0.0, 1.0]) };
+            gpu.render_frame(scene, &desc, draws, &GpuOverlayDesc::default(), &mut out).unwrap();
+            out
+        };
+        for selected in [0, 1] {
+            let draws = [GpuMeshDraw { mesh_id, selected, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+            let nothing = picture(&mut scene, &[], 0);
+            assert!(picture(&mut scene, &draws, 0) != nothing);
+            let xray = picture(&mut scene, &draws, 3);
+            scene.get_mut(mesh_id).unwrap().hidden_backs.set(0, true);
+            assert!(picture(&mut scene, &draws, 0) == nothing);
+            assert!(picture(&mut scene, &draws, 3) != nothing);
+            scene.get_mut(mesh_id).unwrap().hidden_backs.set(0, false);
+            assert!(picture(&mut scene, &draws, 3) == xray);
+        }
+    }
+
+    #[test]
+    fn outline_mask_is_redrawn_only_when_the_camera_selection_or_shape_changes() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 3));
+        let other_id = scene.add_mesh(dittomesh_core::primitives::make_cube(0.5));
+        let draw = |mesh_id, selected| GpuMeshDraw { mesh_id, selected, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 };
+        let both = [draw(mesh_id, 1), draw(other_id, 0)];
+        let ov = GpuOverlayDesc::default();
+        let (w, h) = (128u32, 128u32);
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        let mut first = vec![0u8; (w * h * 4) as usize];
+        let mut again = vec![0u8; (w * h * 4) as usize];
+
+        gpu.render_frame(&mut scene, &desc, &both, &ov, &mut first).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 1, "The first frame draws the mask");
+        // A lit sphere with a purple rim: the outline must be there before it can be reused.
+        let rim = (0..w as usize).filter(|&x| {
+            let px = &first[((h as usize / 2) * w as usize + x) * 4..][..4];
+            px[2] > 100 && px[0] > 150 && px[1] < 140
+        });
+        assert!(rim.count() > 0, "The selected sphere must show its outline");
+
+        // Same camera, same shape: as during a paint stroke. The mask texture is kept.
+        for _ in 0..3 {
+            gpu.render_frame(&mut scene, &desc, &both, &ov, &mut again).unwrap();
+            assert_eq!(first, again, "A frame with the kept mask must match the frame that drew it");
+        }
+        assert_eq!(gpu.outline_mask_passes, 1, "An unchanged view must not redraw the mask");
+
+        // A texture upload is not a shape change.
+        let pixels = vec![0xff80_8080u32; 64 * 64];
+        assert!(gpu.upload_texture_bgra(77, 64, 64, &pixels, 1));
+        gpu.render_frame(&mut scene, &desc, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 1);
+
+        // Moving the camera redraws it.
+        let orbit = test_frame_desc(w, h, [1.2, 0.4, 3.0]);
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 2);
+
+        // Sculpting the selected mesh redraws it.
+        {
+            let mesh = scene.get_mut(mesh_id).unwrap();
+            mesh.set_mode(dittomesh_core::MeshMode::Sculpt);
+            mesh.begin_sculpt_stroke(dittomesh_core::BrushKind::Draw, [0.0, 0.0, 1.0]);
+            let dab = dittomesh_core::BrushParams { radius: 0.4, strength: 1.0, ..Default::default() };
+            assert!(mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], dab).modified_vertices > 0);
+            mesh.end_sculpt_stroke();
+        }
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 3);
+        gpu.render_frame(&mut scene, &orbit, &both, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 3);
+
+        // Selecting another mesh redraws it, and so does a new viewport size.
+        let swapped = [draw(mesh_id, 0), draw(other_id, 1)];
+        gpu.render_frame(&mut scene, &orbit, &swapped, &ov, &mut again).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 4);
+        let bigger = test_frame_desc(160, 120, [1.2, 0.4, 3.0]);
+        let mut big = vec![0u8; 160 * 120 * 4];
+        gpu.render_frame(&mut scene, &bigger, &swapped, &ov, &mut big).unwrap();
+        assert_eq!(gpu.outline_mask_passes, 5);
+    }
+
+    #[test]
     fn cached_overlay_generations_skip_cpu_hashing_and_uploads_on_orbit() {
         let mut gpu = GpuViewport::new().expect("Expected Vulkan or Metal GPU adapter");
         let mut scene = Scene::new();
@@ -2741,6 +3595,48 @@ mod tests {
         assert_eq!(st.overlay_upload_bytes, 0, "Cached overlay generation must upload 0 bytes");
         assert_eq!(st.overlay_upload_count, 0, "Cached overlay generation must perform 0 uploads");
         assert_eq!(st.mesh_bg_creates, 0, "Orbit must create 0 new bind groups");
+    }
+
+    #[test]
+    fn take_ready_frame_delivers_the_in_flight_frame_without_waiting_or_drawing() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mesh_id = scene.add_mesh(dittomesh_core::primitives::make_icosphere(1.0, 2));
+        let draws =
+            [GpuMeshDraw { mesh_id, selected: 0, opacity: 1.0, slots_ptr: std::ptr::null(), slot_count: 0, _pad: 0 }];
+        let ov = GpuOverlayDesc::default();
+        let (w, h) = (128u32, 128u32);
+        let expected = (w * h * 4) as usize;
+        let mut out = vec![0u8; expected];
+
+        assert_eq!(gpu.take_ready_frame(&mut out).unwrap(), 0, "Nothing was drawn yet");
+
+        let desc = test_frame_desc(w, h, [0.0, 0.0, 3.2]);
+        assert_eq!(gpu.render_frame_pipelined(&mut scene, &desc, &draws, &ov, &mut out).unwrap(), 0);
+        gpu.reset_stats();
+
+        // The frame above is in flight. Harvest it by polling alone: no second draw, no blocking wait.
+        let mut written = 0usize;
+        for _ in 0..2000 {
+            written = gpu.take_ready_frame(&mut out).unwrap();
+            if written != 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(written, expected, "The in-flight frame must arrive without another draw");
+        let center = ((h / 2) * w + (w / 2)) as usize * 4;
+        assert!(out[center] > 20 || out[center + 1] > 20 || out[center + 2] > 20, "Harvested frame shows the lit sphere");
+        let st = gpu.stats();
+        assert_eq!(st.blocking_wait_count, 0, "Harvesting never waits on the GPU");
+        assert_eq!(st.frames_read_back, 1);
+
+        assert_eq!(gpu.take_ready_frame(&mut out).unwrap(), 0, "A frame is handed out once");
+        assert_eq!(gpu.flush_readback(&mut out).unwrap(), 0, "Nothing is left in flight to flush");
+        let mut small = vec![0u8; 16];
+        assert!(gpu.take_ready_frame(&mut small).is_err(), "A buffer smaller than the frame is refused");
     }
 
     #[test]
@@ -3055,6 +3951,80 @@ mod tests {
         }
         assert!(dot_pos > 0.0, "Positive height must shade raised (dot_pos={dot_pos})");
         assert!(dot_neg < 0.0, "Negative height must shade sunken (dot_neg={dot_neg})");
+    }
+
+    #[test]
+    fn live_gpu_height_displacement_shifts_mesh_silhouette_and_respects_toggle() {
+        let Ok(mut gpu) = GpuViewport::new() else {
+            return;
+        };
+        let mut scene = Scene::new();
+        let mut sph = dittomesh_core::primitives::make_uv_sphere(1.0, 64, 48);
+        sph.ensure_ray_bvh();
+        let id = scene.add_mesh(sph);
+
+        let tex = 64u32;
+        let count = (tex * tex) as usize;
+        // Neutral 0.5 -> alpha = 128, raised 1.0 -> alpha = 255, sunken 0.0 -> alpha = 0.
+        let base = vec![0xFF_B0_B4_BCu32; count];
+        let aorm_neutral = vec![(128u32 << 24) | 0x00_FF_7A_00u32; count];
+        let aorm_raised = vec![(255u32 << 24) | 0x00_FF_7A_00u32; count];
+        let aorm_sunken = vec![(0u32 << 24) | 0x00_FF_7A_00u32; count];
+        assert!(gpu.upload_texture_bgra(501, tex, tex, &base, 1));
+        assert!(gpu.upload_texture_bgra(502, tex, tex, &aorm_neutral, 1));
+        assert!(gpu.upload_texture_bgra(503, tex, tex, &aorm_raised, 1));
+        assert!(gpu.upload_texture_bgra(504, tex, tex, &aorm_sunken, 1));
+
+        let (w, h) = (160u32, 160u32);
+        let ov = GpuOverlayDesc::default();
+        let bg = [0.02f32, 0.02, 0.02, 1.0];
+        let count_foreground = |aorm_key: u64, disp_scale: f32, gpu: &mut GpuViewport, scene: &mut Scene| -> usize {
+            let slot = GpuMaterialSlot {
+                base_tex_key: 501,
+                aorm_tex_key: aorm_key,
+                emissive_tex_key: 0,
+                normal_tex_key: 0,
+                openpbr_tex_key: 0,
+                udim_cols: 1,
+                udim_rows: 1,
+            };
+            let draws = [GpuMeshDraw {
+                mesh_id: id,
+                selected: 0,
+                opacity: 1.0,
+                slots_ptr: &slot,
+                slot_count: 1,
+                _pad: 0,
+            }];
+            let mut desc = test_frame_desc(w, h, [0.0, 0.0, 3.6]);
+            desc.show_grid = 0;
+            desc.top_color = bg;
+            desc.bottom_color = bg;
+            desc.shading_mode = pack_shading_and_displacement(0, disp_scale);
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            gpu.render_frame(scene, &desc, &draws, &ov, &mut out).unwrap();
+            (0..(w * h) as usize)
+                .filter(|&i| out[i * 4] > 20 || out[i * 4 + 1] > 20 || out[i * 4 + 2] > 20)
+                .count()
+        };
+
+        let px_off = count_foreground(503, 0.0, &mut gpu, &mut scene);
+        let px_neutral = count_foreground(502, 0.12, &mut gpu, &mut scene);
+        let px_raised = count_foreground(503, 0.12, &mut gpu, &mut scene);
+        let px_sunken = count_foreground(504, 0.12, &mut gpu, &mut scene);
+
+        assert_eq!(
+            px_neutral, px_off,
+            "Neutral 0.5 height with displacement ON must leave silhouette unchanged (neutral={px_neutral}, off={px_off})"
+        );
+        assert!(
+            px_raised > px_off + 300,
+            "Positive height (1.0) with displacement ON must expand silhouette outward (raised={px_raised}, off={px_off})"
+        );
+        assert!(
+            px_sunken + 300 < px_off,
+            "Negative height (0.0) with displacement ON must shrink silhouette inward (sunken={px_sunken}, off={px_off})"
+        );
     }
 
     fn look_at_persp(eye: [f32; 3], target: [f32; 3], up: [f32; 3], aspect: f32) -> [f32; 16] {

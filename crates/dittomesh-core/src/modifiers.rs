@@ -4,10 +4,14 @@
 //! Shrinkwrap (AVX2 RayBvh), SimpleDeform (Twist/Bend/Taper/Stretch), Lattice FFD (5.0),
 //! Skeleton (Zig SIMD LBS/DQS), Weld, Triangulate, EdgeSplit, Screw, CurveToTube (5.0), ScatterOnSurface (5.0).
 
+use crate::attr::{AttrColumn, AttrDomain, semantic};
+use crate::bitset::BitSet;
 use crate::boolean::BooleanOp;
+use crate::dynamesh::{DynaMeshError, DynaMeshParams, DynaMeshReport, DynaSize};
 use crate::edit_b5::{MiterMode, TriangulateMethod};
 use crate::geometry::GeometryStore;
-use crate::scene::Mesh;
+use crate::pool::parallel_for;
+use crate::scene::{Mesh, Scene};
 use crate::sculpt_filters::MeshFilterKind;
 use crate::zig_ffi::{BoneMat3x4, DualQuat};
 
@@ -18,6 +22,20 @@ pub enum SimpleDeformMode {
     Bend = 1,
     Taper = 2,
     Stretch = 3,
+}
+
+/// Where a modifier's copy of another mesh came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetSource {
+    pub mesh_id: u64,
+    /// The change counters of that mesh when it was copied.
+    generations: [u64; 2],
+}
+
+impl TargetSource {
+    pub fn of(mesh_id: u64, mesh: &Mesh) -> Self {
+        Self { mesh_id, generations: [mesh.dirty.geometry_generation, mesh.dirty.topology_generation] }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +102,8 @@ pub enum Modifier {
     /// Shrinkwrap projection onto target mesh via 16-core nearest-surface or bidirectional RayBvh.
     Shrinkwrap {
         target: GeometryStore,
+        /// The mesh of the scene that `target` was copied from, whose edits it follows.
+        source: Option<TargetSource>,
         offset: f32,
         mode: u32,
     },
@@ -159,11 +179,16 @@ pub struct ModifierStack {
     /// Monotonic revision bumped on every stack mutation so render caches detect modifier edits in O(1).
     pub revision: u64,
     /// Beyond-Blender per-slot incremental cache: editing modifier `k` only re-evaluates `k..N`!
-    cache_base_gen: u64,
+    cache_base_gens: [u64; 3],
     cached_slots: Vec<Option<(GeometryStore, crate::attr::AttributeStore)>>,
 }
 
 impl ModifierStack {
+    /// A copy without the meshes kept from the last evaluation.
+    pub fn clone_without_cache(&self) -> Self {
+        Self { entries: self.entries.clone(), revision: self.revision, cache_base_gens: [0; 3], cached_slots: vec![None; self.cached_slots.len()] }
+    }
+
     #[inline]
     pub fn has_enabled(&self) -> bool {
         self.entries.iter().any(|e| e.enabled)
@@ -249,9 +274,9 @@ impl ModifierStack {
     /// Incremental evaluation: reuses cached slot `k - 1` whenever base generation matches and
     /// only evaluates dirty trailing modifiers `k..N` (zero redundant Subsurf/Boolean/Remesh work!).
     pub fn evaluate_cached(&mut self, base: &Mesh) -> (Mesh, usize) {
-        let base_gen = base.dirty.geometry_generation ^ base.dirty.topology_generation.rotate_left(17);
-        if self.cache_base_gen != base_gen {
-            self.cache_base_gen = base_gen;
+        let base_gens = [base.dirty.geometry_generation, base.dirty.topology_generation, base.dirty.attribute_generation];
+        if self.cache_base_gens != base_gens {
+            self.cache_base_gens = base_gens;
             self.cached_slots.clear();
             self.cached_slots.resize(self.entries.len(), None);
         }
@@ -259,21 +284,24 @@ impl ModifierStack {
             self.cached_slots.resize(self.entries.len(), None);
         }
 
-        // Find highest valid cached slot.
-        let mut start_idx = 0usize;
-        let mut out = Mesh::from_parts(format!("{}_Eval", base.name), base.geom.clone(), base.topo.clone());
-        out.attrs = base.attrs.clone();
-        out.skin = base.skin.clone();
-
-        for i in (0..self.entries.len()).rev() {
-            if let Some((ref g, ref attrs)) = self.cached_slots[i] {
-                out = Mesh::from_parts(format!("{}_Eval", base.name), g.clone(), None);
-                out.attrs = attrs.clone();
-                out.skin = base.skin.clone();
-                start_idx = i + 1;
-                break;
+        // Find highest valid cached slot before cloning base mesh to avoid wasted clones on cache hits.
+        let cached = (0..self.entries.len())
+            .rev()
+            .find_map(|i| self.cached_slots[i].as_ref().map(|slot| (i, slot)));
+        let (start_idx, mut out) = match cached {
+            Some((i, (g, attrs))) => {
+                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), g.clone(), None);
+                m.attrs = attrs.clone();
+                m.skin = base.skin.clone();
+                (i + 1, m)
             }
-        }
+            None => {
+                let mut m = Mesh::from_parts(format!("{}_Eval", base.name), base.geom.clone(), base.topo.clone());
+                m.attrs = base.attrs.clone();
+                m.skin = base.skin.clone();
+                (0, m)
+            }
+        };
 
         let mut executed = 0usize;
         for i in start_idx..self.entries.len() {
@@ -285,16 +313,6 @@ impl ModifierStack {
             self.cached_slots[i] = Some((out.geom.clone(), out.attrs.clone()));
         }
         (out, executed)
-    }
-
-    /// Applies one modifier at `idx` directly onto `mesh` and removes that slot from the stack.
-    pub fn apply_entry_in_place(&mut self, idx: usize, mesh: &mut Mesh) -> bool {
-        let Some(entry) = self.remove(idx) else {
-            return false;
-        };
-        apply_single_modifier(&entry.modifier, mesh);
-        self.invalidate_from(0);
-        true
     }
 
     /// Evaluates the entire enabled modifier stack non-destructively, returning a new evaluated `Mesh`.
@@ -320,6 +338,99 @@ impl ModifierStack {
     }
 }
 
+impl Scene {
+    /// Gives the modifiers of a mesh new copies of the meshes they refer to, where those have changed. A mesh in the
+    /// middle of an edit or a stroke is left for the end of it, unless `now`: following every step would cost too much.
+    pub fn refresh_modifier_targets(&mut self, mesh_id: u64, now: bool) {
+        let Some(mesh) = self.get(mesh_id) else { return };
+        if !now && mesh.is_being_edited() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for (slot, entry) in mesh.modifiers.entries.iter().enumerate() {
+            let Modifier::Shrinkwrap { source: Some(source), .. } = &entry.modifier else { continue };
+            let Some(target) = self.get(source.mesh_id) else { continue };
+            let current = TargetSource::of(source.mesh_id, target);
+            if current != *source && (now || !(target.is_being_edited() || target.stroke.active)) {
+                changed.push((slot, target.geom.clone_for_undo(), current));
+            }
+        }
+        let Some(first) = changed.first().map(|(slot, ..)| *slot) else { return };
+        let Some(mesh) = self.get_mut(mesh_id) else { return };
+        for (slot, geom, current) in changed {
+            if let Modifier::Shrinkwrap { target, source, .. } = &mut mesh.modifiers.entries[slot].modifier {
+                (*target, *source) = (geom, Some(current));
+            }
+        }
+        mesh.modifiers.invalidate_from(first);
+    }
+}
+
+impl Mesh {
+    /// Applies the modifier at `only`, or every enabled one, to the mesh itself and takes them off it. One undo step.
+    /// A Voxel Remesh moves the layers of `paint` to a new UV layout, each time as one step of that stack's own history;
+    /// the report is that of the last one. On an error everything is as before.
+    pub fn apply_modifiers(
+        &mut self,
+        only: Option<usize>,
+        paint: &mut [crate::slot_part::SlotPaint],
+    ) -> Result<Option<DynaMeshReport>, DynaMeshError> {
+        let chosen = |i: usize, entry: &ModifierEntry| only.map_or(entry.enabled, |o| o == i);
+        let mut out = Mesh::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
+        out.attrs = self.attrs.clone();
+        out.skin = self.skin.clone();
+        let mut last = None;
+        // A later remesh can fail when an earlier one has already moved the layers.
+        let remeshes = |(i, entry): &(usize, &ModifierEntry)| chosen(*i, entry) && matches!(entry.modifier, Modifier::VoxelRemesh { .. });
+        let several = self.modifiers.entries.iter().enumerate().filter(remeshes).count() > 1;
+        let before: Vec<_> = paint.iter().filter(|_| several).map(|layers| layers.stack.clone()).collect();
+        for (i, entry) in self.modifiers.entries.iter().enumerate() {
+            if !chosen(i, entry) {
+                continue;
+            }
+            match (&entry.modifier, paint.is_empty()) {
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, false) => {
+                    let params = DynaMeshParams {
+                        size: DynaSize::EdgeLength(*voxel_size),
+                        smooth_iterations: *smooth_iterations,
+                        ..Default::default()
+                    };
+                    match out.dynamesh_with_stacks(&params, None, paint) {
+                        Ok(report) => last = Some(report),
+                        Err(error) => {
+                            for (layers, before) in paint.iter_mut().zip(before) {
+                                *layers.stack = before;
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                (Modifier::VoxelRemesh { voxel_size, smooth_iterations }, true) => {
+                    out.voxel_remesh(*voxel_size, *smooth_iterations);
+                }
+                (modifier, _) => apply_single_modifier(modifier, &mut out),
+            }
+        }
+        self.push_undo_snapshot("Apply Modifiers");
+        match only {
+            Some(i) => {
+                self.modifiers.remove(i);
+            }
+            None => self.modifiers.clear(),
+        }
+        self.modifiers.invalidate_from(0);
+        self.geom = out.geom;
+        self.topo = out.topo;
+        self.attrs = out.attrs;
+        self.dyna_state = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
+        Ok(last)
+    }
+}
+
+/// What a modifier does while it stays on the mesh.
 fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
     match modifier {
                 Modifier::Subsurf { levels } => {
@@ -386,7 +497,7 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     mesh.decimate_qem(*ratio, *preserve_boundaries);
                 }
                 Modifier::VoxelRemesh { voxel_size, smooth_iterations } => {
-                    mesh.voxel_remesh(*voxel_size, *smooth_iterations);
+                    mesh.voxel_remesh_following_uvs(*voxel_size, *smooth_iterations);
                 }
                 Modifier::Boolean { op, operand } => {
                     mesh.mesh_boolean(operand, *op);
@@ -398,7 +509,7 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                 Modifier::WeightedNormal { keep_sharp: _ } => {
                     mesh.compute_weighted_normals(crate::menu_ops::WeightedNormalMode::AreaAndAngle, 1.0);
                 }
-                Modifier::Shrinkwrap { target, offset, mode } => {
+                Modifier::Shrinkwrap { target, offset, mode, .. } => {
                     if offset.is_finite() && target.tri_count() > 0 {
                         crate::retopo::shrinkwrap_vertices(
                             mesh,
@@ -417,10 +528,10 @@ fn apply_single_modifier(modifier: &Modifier, mesh: &mut Mesh) {
                     apply_lattice_ffd(mesh, *dims, *min, *max, offsets);
                 }
                 Modifier::SkeletonLbs { bones } => {
-                    mesh.evaluate_skin_lbs(bones);
+                    mesh.skin.evaluate_lbs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, bones);
                 }
                 Modifier::SkeletonDqs { bones } => {
-                    mesh.evaluate_skin_dqs(bones);
+                    mesh.skin.evaluate_dqs(&mut mesh.geom, &mesh.attrs, &mut mesh.dirty, bones);
                 }
                 Modifier::Weld { threshold } => {
                     mesh.merge_vertices_by_distance(*threshold);
@@ -475,9 +586,21 @@ fn apply_array_modifier(
     if count <= 1 {
         return;
     }
-    let src = mesh.geom.clone();
-    let vc = src.vertex_count();
-    let tc = src.tri_count();
+    let edges = marked_edges(mesh);
+    repeat_attributes(mesh, count as usize);
+    let vc = mesh.geom.vertex_count();
+    let tc = mesh.geom.tri_count();
+    let face_span = mesh.geom.tri_to_face.iter().copied().max().map_or(tc as u32, |m| m + 1);
+    let extra_verts = (count as usize - 1) * vc;
+    let extra_tris = (count as usize - 1) * tc;
+    mesh.geom.px.reserve(extra_verts);
+    mesh.geom.py.reserve(extra_verts);
+    mesh.geom.pz.reserve(extra_verts);
+    mesh.geom.nx.reserve(extra_verts);
+    mesh.geom.ny.reserve(extra_verts);
+    mesh.geom.nz.reserve(extra_verts);
+    mesh.geom.tri_indices.reserve(extra_tris * 3);
+    mesh.geom.tri_to_face.reserve(extra_tris);
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut next_r = || -> f32 {
         s ^= s << 13;
@@ -486,45 +609,69 @@ fn apply_array_modifier(
         ((s & 0xFFFF) as f32 / 32767.5) - 1.0
     };
 
+    let axis_clamped = circular_axis.min(2);
+    let ang_step = circular_angle_rad / count as f32;
+    let has_ttf = mesh.geom.tri_to_face.len() >= tc;
+
     for i in 1..count {
-        let base_v = mesh.geom.vertex_count() as u32;
-        let base_f = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+        let base_v = (i as usize * vc) as u32;
+        let base_f = i * face_span;
         let jx = next_r() * randomize_pos;
         let jy = next_r() * randomize_pos;
         let jz = next_r() * randomize_pos;
+        let fi = i as f32;
 
         if circular {
-            let ang = circular_angle_rad * (i as f32 / count as f32);
-            let (sa, ca) = ang.sin_cos();
-            for v in 0..vc {
-                let (x, y, z) = (src.px[v], src.py[v], src.pz[v]);
-                let p = match circular_axis.min(2) {
-                    0 => [x + offset[0] * i as f32 + jx, y * ca - z * sa + jy, y * sa + z * ca + jz],
-                    1 => [x * ca + z * sa + jx, y + offset[1] * i as f32 + jy, -x * sa + z * ca + jz],
-                    _ => [x * ca - y * sa + jx, x * sa + y * ca + jy, z + offset[2] * i as f32 + jz],
-                };
-                mesh.geom.push_vertex(p);
+            let (sa, ca) = (ang_step * fi).sin_cos();
+            let ox = offset[0] * fi + jx;
+            let oy = offset[1] * fi + jy;
+            let oz = offset[2] * fi + jz;
+            match axis_clamped {
+                0 => {
+                    for v in 0..vc {
+                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+                        mesh.geom.push_vertex([x + ox, y * ca - z * sa + jy, y * sa + z * ca + jz]);
+                    }
+                }
+                1 => {
+                    for v in 0..vc {
+                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+                        mesh.geom.push_vertex([x * ca + z * sa + jx, y + oy, -x * sa + z * ca + jz]);
+                    }
+                }
+                _ => {
+                    for v in 0..vc {
+                        let (x, y, z) = (mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]);
+                        mesh.geom.push_vertex([x * ca - y * sa + jx, x * sa + y * ca + jy, z + oz]);
+                    }
+                }
             }
         } else {
-            let fi = i as f32;
+            let dx = offset[0] * fi + jx;
+            let dy = offset[1] * fi + jy;
+            let dz = offset[2] * fi + jz;
             for v in 0..vc {
-                mesh.geom.push_vertex([
-                    src.px[v] + offset[0] * fi + jx,
-                    src.py[v] + offset[1] * fi + jy,
-                    src.pz[v] + offset[2] * fi + jz,
-                ]);
+                mesh.geom.push_vertex([mesh.geom.px[v] + dx, mesh.geom.py[v] + dy, mesh.geom.pz[v] + dz]);
             }
         }
 
-        for t in 0..tc {
-            let tb = t * 3;
-            let f = src.tri_to_face.get(t).copied().unwrap_or(t as u32);
-            mesh.geom.push_triangle(
-                src.tri_indices[tb] + base_v,
-                src.tri_indices[tb + 1] + base_v,
-                src.tri_indices[tb + 2] + base_v,
-                base_f + f,
-            );
+        if has_ttf {
+            for t in 0..tc {
+                let tb = t * 3;
+                let a = mesh.geom.tri_indices[tb] + base_v;
+                let b = mesh.geom.tri_indices[tb + 1] + base_v;
+                let c = mesh.geom.tri_indices[tb + 2] + base_v;
+                let f = mesh.geom.tri_to_face[t];
+                mesh.geom.push_triangle(a, b, c, base_f + f);
+            }
+        } else {
+            for t in 0..tc {
+                let tb = t * 3;
+                let a = mesh.geom.tri_indices[tb] + base_v;
+                let b = mesh.geom.tri_indices[tb + 1] + base_v;
+                let c = mesh.geom.tri_indices[tb + 2] + base_v;
+                mesh.geom.push_triangle(a, b, c, base_f + t as u32);
+            }
         }
     }
     mesh.geom.recompute_normals_full();
@@ -532,62 +679,195 @@ fn apply_array_modifier(
     mesh.topo = None;
     mesh.pbvh.invalidate();
     mesh.ray_bvh.invalidate();
+    mark_edges(mesh, &edges, count, vc as u32);
     mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+/// What an edge has beside its vertices: seam, sharp, and its values in the columns of edges.
+struct MarkedEdges {
+    /// The two vertices of each, and its number before.
+    edges: Vec<([u32; 2], u32)>,
+    seam: BitSet,
+    sharp: BitSet,
+    columns: Vec<(String, AttrColumn)>,
+}
+
+/// Takes the marks of the edges off a mesh whose edges are about to get other numbers.
+fn marked_edges(mesh: &mut Mesh) -> MarkedEdges {
+    let attrs = &mut mesh.attrs;
+    let names: Vec<_> = attrs.columns.keys().filter(|(domain, _)| *domain == AttrDomain::Edge).cloned().collect();
+    let columns: Vec<_> = names.into_iter().filter_map(|key| attrs.columns.remove(&key).map(|column| (key.1, column))).collect();
+    let (seam, sharp) = (std::mem::take(&mut attrs.edge_seam), std::mem::take(&mut attrs.edge_sharp));
+    attrs.edge_select = BitSet::default();
+    let has_cols = !columns.is_empty();
+    let any = has_cols || seam.count_ones() + sharp.count_ones() > 0;
+    let edges = match &mesh.topo {
+        Some(topo) if any => topo
+            .edge_alive
+            .iter_ones()
+            .filter(|&e| has_cols || seam.get(e as usize) || sharp.get(e as usize))
+            .map(|e| ([topo.edge_v0[e as usize], topo.edge_v1[e as usize]], e))
+            .collect(),
+        _ => Vec::new(),
+    };
+    MarkedEdges { edges, seam, sharp, columns }
+}
+
+/// Puts the marks on the edges of `count` copies, each with `vc` vertices.
+fn mark_edges(mesh: &mut Mesh, marked: &MarkedEdges, count: u32, vc: u32) {
+    if marked.edges.is_empty() {
+        return;
+    }
+    let topo = mesh.ensure_topology();
+    let total_edges = topo.total_edge_slots();
+    if marked.columns.is_empty() {
+        let mut seam = BitSet::new(total_edges);
+        let mut sharp = BitSet::new(total_edges);
+        for copy in 0..count {
+            let base = copy * vc;
+            for &([a, b], old) in &marked.edges {
+                if let Some(e) = topo.find_edge(a + base, b + base) {
+                    if marked.seam.get(old as usize) {
+                        seam.set(e as usize, true);
+                    }
+                    if marked.sharp.get(old as usize) {
+                        sharp.set(e as usize, true);
+                    }
+                }
+            }
+        }
+        mesh.attrs.edge_seam = seam;
+        mesh.attrs.edge_sharp = sharp;
+        return;
+    }
+    let mut from = vec![crate::topology::NONE; total_edges];
+    for copy in 0..count {
+        let base = copy * vc;
+        for &([a, b], old) in &marked.edges {
+            if let Some(e) = topo.find_edge(a + base, b + base) {
+                from[e as usize] = old;
+            }
+        }
+    }
+    for (e, &old) in from.iter().enumerate() {
+        mesh.attrs.edge_seam.set(e, marked.seam.get(old as usize));
+        mesh.attrs.edge_sharp.set(e, marked.sharp.get(old as usize));
+    }
+    for (name, column) in &marked.columns {
+        let mut column = column.clone();
+        column.permute(&from);
+        mesh.attrs.set_column(AttrDomain::Edge, name, column);
+    }
+}
+
+/// Gives `count` copies of a mesh, one after the other, the values that its vertices, faces and corners have. Those of
+/// corners come out per corner of a triangle, because the copies have no topology.
+fn repeat_attributes(mesh: &mut Mesh, count: usize) {
+    let repeated = |len: usize| -> Vec<u32> { (0..count).flat_map(|_| 0..len as u32).collect() };
+    let corners = mesh.geom.tri_indices.len();
+    if mesh.attrs.uv0_corner().is_some() {
+        let uvs = mesh.extract_triangle_uvs();
+        mesh.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
+    }
+    // Other values per corner of a polygon have no place on a triangle.
+    mesh.attrs.columns.retain(|(domain, _), column| *domain != AttrDomain::Corner || column.len() == corners);
+    let order = repeated(corners);
+    for ((domain, _), column) in &mut mesh.attrs.columns {
+        if *domain == AttrDomain::Corner {
+            column.permute(&order);
+        }
+    }
+    let faces = mesh.geom.tri_to_face.iter().max().map_or(0, |&last| last as usize + 1);
+    mesh.attrs.permute_faces(&repeated(faces));
+    mesh.attrs.permute_vertices(&repeated(mesh.geom.vertex_count()));
+    mesh.attrs.uv_pinned = BitSet::new(corners * count);
 }
 
 fn apply_simple_deform(mesh: &mut Mesh, mode: SimpleDeformMode, factor: f32, axis: u32) {
     if !factor.is_finite() || mesh.geom.vertex_count() == 0 {
         return;
     }
+    if matches!(mode, SimpleDeformMode::Bend) && factor.abs() <= 1e-5 {
+        return;
+    }
     let bb = mesh.geom.recompute_aabb();
     let ax = axis.min(2) as usize;
     let span = (bb.max[ax] - bb.min[ax]).max(1e-6);
+    let inv_span = 1.0 / span;
     let mid = 0.5 * (bb.min[ax] + bb.max[ax]);
     let vc = mesh.geom.vertex_count();
 
-    for v in 0..vc {
-        let mut p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
-        let u = (p[ax] - mid) / span; // [-0.5, 0.5]
-        let (o1, o2) = match ax {
-            0 => (1, 2),
-            1 => (0, 2),
-            _ => (0, 1),
-        };
-        match mode {
-            SimpleDeformMode::Twist => {
-                let ang = factor * u;
-                let (s, c) = ang.sin_cos();
-                let a = p[o1];
-                let b = p[o2];
-                p[o1] = a * c - b * s;
-                p[o2] = a * s + b * c;
-            }
-            SimpleDeformMode::Bend => {
-                if factor.abs() > 1e-5 {
-                    let r = span / factor;
-                    let theta = (p[ax] - mid) / r;
-                    let (s, c) = theta.sin_cos();
-                    let rad = r - p[o1];
-                    p[ax] = mid + rad * s;
-                    p[o1] = r - rad * c;
+    let (o1, o2) = match ax {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let px_p = mesh.geom.px.as_mut_ptr() as usize;
+    let py_p = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+    match mode {
+        SimpleDeformMode::Twist => {
+            let factor_inv_span = factor * inv_span;
+            parallel_for(vc, 4096, |start, end| unsafe {
+                let ptrs = [px_p as *mut f32, py_p as *mut f32, pz_p as *mut f32];
+                let pax = ptrs[ax];
+                let po1 = ptrs[o1];
+                let po2 = ptrs[o2];
+                for v in start..end {
+                    let ang = (*pax.add(v) - mid) * factor_inv_span;
+                    let (s, c) = ang.sin_cos();
+                    let a = *po1.add(v);
+                    let b = *po2.add(v);
+                    *po1.add(v) = a * c - b * s;
+                    *po2.add(v) = a * s + b * c;
                 }
-            }
-            SimpleDeformMode::Taper => {
-                let scale = (1.0 + factor * u).max(0.0);
-                p[o1] *= scale;
-                p[o2] *= scale;
-            }
-            SimpleDeformMode::Stretch => {
-                let s_ax = (1.0 + factor * 0.5).max(0.05);
-                let s_lat = 1.0 / s_ax.sqrt();
-                p[ax] = mid + (p[ax] - mid) * s_ax;
-                p[o1] *= s_lat;
-                p[o2] *= s_lat;
-            }
+            });
         }
-        mesh.geom.px[v] = p[0];
-        mesh.geom.py[v] = p[1];
-        mesh.geom.pz[v] = p[2];
+        SimpleDeformMode::Bend => {
+            let r = span / factor;
+            let inv_r = 1.0 / r;
+            parallel_for(vc, 4096, |start, end| unsafe {
+                let ptrs = [px_p as *mut f32, py_p as *mut f32, pz_p as *mut f32];
+                let pax = ptrs[ax];
+                let po1 = ptrs[o1];
+                for v in start..end {
+                    let theta = (*pax.add(v) - mid) * inv_r;
+                    let (s, c) = theta.sin_cos();
+                    let rad = r - *po1.add(v);
+                    *pax.add(v) = mid + rad * s;
+                    *po1.add(v) = r - rad * c;
+                }
+            });
+        }
+        SimpleDeformMode::Taper => {
+            let factor_inv_span = factor * inv_span;
+            parallel_for(vc, 4096, |start, end| unsafe {
+                let ptrs = [px_p as *mut f32, py_p as *mut f32, pz_p as *mut f32];
+                let pax = ptrs[ax];
+                let po1 = ptrs[o1];
+                let po2 = ptrs[o2];
+                for v in start..end {
+                    let scale = (1.0 + (*pax.add(v) - mid) * factor_inv_span).max(0.0);
+                    *po1.add(v) *= scale;
+                    *po2.add(v) *= scale;
+                }
+            });
+        }
+        SimpleDeformMode::Stretch => {
+            let s_ax = (1.0 + factor * 0.5).max(0.05);
+            let s_lat = 1.0 / s_ax.sqrt();
+            parallel_for(vc, 4096, |start, end| unsafe {
+                let ptrs = [px_p as *mut f32, py_p as *mut f32, pz_p as *mut f32];
+                let pax = ptrs[ax];
+                let po1 = ptrs[o1];
+                let po2 = ptrs[o2];
+                for v in start..end {
+                    *pax.add(v) = mid + (*pax.add(v) - mid) * s_ax;
+                    *po1.add(v) *= s_lat;
+                    *po2.add(v) *= s_lat;
+                }
+            });
+        }
     }
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
@@ -603,45 +883,65 @@ fn apply_lattice_ffd(mesh: &mut Mesh, dims: [u32; 3], min: [f32; 3], max: [f32; 
     if offsets.len() != nx * ny * nz {
         return;
     }
-    let ext = [
-        (max[0] - min[0]).max(1e-6),
-        (max[1] - min[1]).max(1e-6),
-        (max[2] - min[2]).max(1e-6),
+    let inv_ext = [
+        1.0 / (max[0] - min[0]).max(1e-6),
+        1.0 / (max[1] - min[1]).max(1e-6),
+        1.0 / (max[2] - min[2]).max(1e-6),
     ];
+    let nx_m1 = (nx - 1) as f32;
+    let ny_m1 = (ny - 1) as f32;
+    let nz_m1 = (nz - 1) as f32;
+    let nx_m2 = nx - 2;
+    let ny_m2 = ny - 2;
+    let nz_m2 = nz - 2;
+    let plane_stride = nx * ny;
     let vc = mesh.geom.vertex_count();
-    let idx = |ix: usize, iy: usize, iz: usize| (iz * ny + iy) * nx + ix;
 
-    for v in 0..vc {
-        let u = ((mesh.geom.px[v] - min[0]) / ext[0]).clamp(0.0, 1.0) * (nx - 1) as f32;
-        let w = ((mesh.geom.py[v] - min[1]) / ext[1]).clamp(0.0, 1.0) * (ny - 1) as f32;
-        let t = ((mesh.geom.pz[v] - min[2]) / ext[2]).clamp(0.0, 1.0) * (nz - 1) as f32;
+    let px_p = mesh.geom.px.as_mut_ptr() as usize;
+    let py_p = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_p = mesh.geom.pz.as_mut_ptr() as usize;
+    parallel_for(vc, 4096, |start, end| unsafe {
+        let px = px_p as *mut f32;
+        let py = py_p as *mut f32;
+        let pz = pz_p as *mut f32;
+        for v in start..end {
+            let u = ((*px.add(v) - min[0]) * inv_ext[0]).clamp(0.0, 1.0) * nx_m1;
+            let w = ((*py.add(v) - min[1]) * inv_ext[1]).clamp(0.0, 1.0) * ny_m1;
+            let t = ((*pz.add(v) - min[2]) * inv_ext[2]).clamp(0.0, 1.0) * nz_m1;
 
-        let x0 = (u.floor() as usize).min(nx - 2);
-        let y0 = (w.floor() as usize).min(ny - 2);
-        let z0 = (t.floor() as usize).min(nz - 2);
-        let fx = u - x0 as f32;
-        let fy = w - y0 as f32;
-        let fz = t - z0 as f32;
+            let x0 = (u.floor() as usize).min(nx_m2);
+            let y0 = (w.floor() as usize).min(ny_m2);
+            let z0 = (t.floor() as usize).min(nz_m2);
+            let fx = u - x0 as f32;
+            let fy = w - y0 as f32;
+            let fz = t - z0 as f32;
 
-        let mut disp = [0.0f32; 3];
-        for dz in 0..2 {
-            let wz = if dz == 0 { 1.0 - fz } else { fz };
-            for dy in 0..2 {
-                let wy = if dy == 0 { 1.0 - fy } else { fy };
-                for dx in 0..2 {
-                    let wx = if dx == 0 { 1.0 - fx } else { fx };
-                    let weight = wx * wy * wz;
-                    let o = offsets[idx(x0 + dx, y0 + dy, z0 + dz)];
-                    disp[0] += o[0] * weight;
-                    disp[1] += o[1] * weight;
-                    disp[2] += o[2] * weight;
-                }
-            }
+            let b00 = (z0 * ny + y0) * nx + x0;
+            let b01 = b00 + nx;
+            let b10 = b00 + plane_stride;
+            let b11 = b01 + plane_stride;
+            let c000 = offsets[b00];
+            let c100 = offsets[b00 + 1];
+            let c010 = offsets[b01];
+            let c110 = offsets[b01 + 1];
+            let c001 = offsets[b10];
+            let c101 = offsets[b10 + 1];
+            let c011 = offsets[b11];
+            let c111 = offsets[b11 + 1];
+
+            let lx0 = [c000[0] + (c100[0] - c000[0]) * fx, c000[1] + (c100[1] - c000[1]) * fx, c000[2] + (c100[2] - c000[2]) * fx];
+            let lx1 = [c010[0] + (c110[0] - c010[0]) * fx, c010[1] + (c110[1] - c010[1]) * fx, c010[2] + (c110[2] - c010[2]) * fx];
+            let lx2 = [c001[0] + (c101[0] - c001[0]) * fx, c001[1] + (c101[1] - c001[1]) * fx, c001[2] + (c101[2] - c001[2]) * fx];
+            let lx3 = [c011[0] + (c111[0] - c011[0]) * fx, c011[1] + (c111[1] - c011[1]) * fx, c011[2] + (c111[2] - c011[2]) * fx];
+
+            let ly0 = [lx0[0] + (lx1[0] - lx0[0]) * fy, lx0[1] + (lx1[1] - lx0[1]) * fy, lx0[2] + (lx1[2] - lx0[2]) * fy];
+            let ly1 = [lx2[0] + (lx3[0] - lx2[0]) * fy, lx2[1] + (lx3[1] - lx2[1]) * fy, lx2[2] + (lx3[2] - lx2[2]) * fy];
+
+            *px.add(v) += ly0[0] + (ly1[0] - ly0[0]) * fz;
+            *py.add(v) += ly0[1] + (ly1[1] - ly0[1]) * fz;
+            *pz.add(v) += ly0[2] + (ly1[2] - ly0[2]) * fz;
         }
-        mesh.geom.px[v] += disp[0];
-        mesh.geom.py[v] += disp[1];
-        mesh.geom.pz[v] += disp[2];
-    }
+    });
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
     mesh.pbvh.invalidate();
@@ -657,18 +957,28 @@ fn apply_screw_modifier(mesh: &mut Mesh, angle_rad: f32, screw_offset: f32, step
     }
     let profile: Vec<[f32; 3]> = (0..vc).map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]).collect();
     let mut ng = GeometryStore::with_capacity(vc * (st + 1), (vc - 1) * st * 2);
+    let inv_st = 1.0 / st as f32;
+    let axis_clamped = axis.min(2);
     for s in 0..=st {
-        let frac = s as f32 / st as f32;
-        let ang = angle_rad * frac;
-        let (sa, ca) = ang.sin_cos();
+        let frac = s as f32 * inv_st;
+        let (sa, ca) = (angle_rad * frac).sin_cos();
         let shift = screw_offset * frac;
-        for &p in &profile {
-            let np = match axis.min(2) {
-                0 => [p[0] + shift, p[1] * ca - p[2] * sa, p[1] * sa + p[2] * ca],
-                1 => [p[0] * ca + p[2] * sa, p[1] + shift, -p[0] * sa + p[2] * ca],
-                _ => [p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca, p[2] + shift],
-            };
-            ng.push_vertex(np);
+        match axis_clamped {
+            0 => {
+                for &p in &profile {
+                    ng.push_vertex([p[0] + shift, p[1] * ca - p[2] * sa, p[1] * sa + p[2] * ca]);
+                }
+            }
+            1 => {
+                for &p in &profile {
+                    ng.push_vertex([p[0] * ca + p[2] * sa, p[1] + shift, -p[0] * sa + p[2] * ca]);
+                }
+            }
+            _ => {
+                for &p in &profile {
+                    ng.push_vertex([p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca, p[2] + shift]);
+                }
+            }
         }
     }
     let mut fid = 0u32;
@@ -698,6 +1008,13 @@ fn apply_curve_to_tube(mesh: &mut Mesh, points: &[[f32; 3]], radius: f32, segmen
     let npts = points.len();
     let mut ng = GeometryStore::with_capacity(npts * segs + 2, npts * segs * 2);
 
+    let ring: Vec<(f32, f32)> = (0..segs)
+        .map(|s| {
+            let (sa, ca) = (std::f32::consts::TAU * (s as f32 / segs as f32)).sin_cos();
+            (ca * radius, sa * radius)
+        })
+        .collect();
+
     // Build ring vertices using parallel-transport Frenet frames along the polyline.
     let mut prev_u = [1.0f32, 0.0, 0.0];
     for (i, &pt) in points.iter().enumerate() {
@@ -708,8 +1025,8 @@ fn apply_curve_to_tube(mesh: &mut Mesh, points: &[[f32; 3]], radius: f32, segmen
         } else {
             [points[i + 1][0] - points[i - 1][0], points[i + 1][1] - points[i - 1][1], points[i + 1][2] - points[i - 1][2]]
         };
-        let tl = (t_raw[0] * t_raw[0] + t_raw[1] * t_raw[1] + t_raw[2] * t_raw[2]).sqrt().max(1e-12);
-        let t = [t_raw[0] / tl, t_raw[1] / tl, t_raw[2] / tl];
+        let inv_tl = 1.0 / (t_raw[0] * t_raw[0] + t_raw[1] * t_raw[1] + t_raw[2] * t_raw[2]).sqrt().max(1e-12);
+        let t = [t_raw[0] * inv_tl, t_raw[1] * inv_tl, t_raw[2] * inv_tl];
 
         let u = if i == 0 {
             let ref_v = if t[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
@@ -718,13 +1035,13 @@ fn apply_curve_to_tube(mesh: &mut Mesh, points: &[[f32; 3]], radius: f32, segmen
                 t[2] * ref_v[0] - t[0] * ref_v[2],
                 t[0] * ref_v[1] - t[1] * ref_v[0],
             ];
-            let cl = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-12);
-            [c[0] / cl, c[1] / cl, c[2] / cl]
+            let inv_cl = 1.0 / (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-12);
+            [c[0] * inv_cl, c[1] * inv_cl, c[2] * inv_cl]
         } else {
             let dot_tu = prev_u[0] * t[0] + prev_u[1] * t[1] + prev_u[2] * t[2];
             let proj = [prev_u[0] - t[0] * dot_tu, prev_u[1] - t[1] * dot_tu, prev_u[2] - t[2] * dot_tu];
-            let pl = (proj[0] * proj[0] + proj[1] * proj[1] + proj[2] * proj[2]).sqrt().max(1e-12);
-            [proj[0] / pl, proj[1] / pl, proj[2] / pl]
+            let inv_pl = 1.0 / (proj[0] * proj[0] + proj[1] * proj[1] + proj[2] * proj[2]).sqrt().max(1e-12);
+            [proj[0] * inv_pl, proj[1] * inv_pl, proj[2] * inv_pl]
         };
         let v_ax = [
             t[1] * u[2] - t[2] * u[1],
@@ -733,13 +1050,11 @@ fn apply_curve_to_tube(mesh: &mut Mesh, points: &[[f32; 3]], radius: f32, segmen
         ];
         prev_u = u;
 
-        for s in 0..segs {
-            let ang = std::f32::consts::TAU * (s as f32 / segs as f32);
-            let (sa, ca) = ang.sin_cos();
+        for &(cr, sr) in &ring {
             ng.push_vertex([
-                pt[0] + (u[0] * ca + v_ax[0] * sa) * radius,
-                pt[1] + (u[1] * ca + v_ax[1] * sa) * radius,
-                pt[2] + (u[2] * ca + v_ax[2] * sa) * radius,
+                pt[0] + u[0] * cr + v_ax[0] * sr,
+                pt[1] + u[1] * cr + v_ax[1] * sr,
+                pt[2] + u[2] * cr + v_ax[2] * sr,
             ]);
         }
     }
@@ -820,17 +1135,30 @@ fn apply_scatter_on_surface(
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
-        (s & 0x00FF_FFFF) as f32 / 16_777_216.0
+        (s & 0x00FF_FFFF) as f32 * (1.0 / 16_777_216.0)
     };
 
-    let host_src = mesh.geom.clone();
+    let mut next_face = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
+    let inst_face_span = inst.tri_to_face.iter().copied().max().map_or(inst_tc as u32, |m| m + 1);
+    let inst_has_ttf = inst.tri_to_face.len() >= inst_tc;
+    let extra_verts = count as usize * inst_vc;
+    let extra_tris = count as usize * inst_tc;
+    mesh.geom.px.reserve(extra_verts);
+    mesh.geom.py.reserve(extra_verts);
+    mesh.geom.pz.reserve(extra_verts);
+    mesh.geom.nx.reserve(extra_verts);
+    mesh.geom.ny.reserve(extra_verts);
+    mesh.geom.nz.reserve(extra_verts);
+    mesh.geom.tri_indices.reserve(extra_tris * 3);
+    mesh.geom.tri_to_face.reserve(extra_tris);
+
     for _ in 0..count {
         let r = next_u01() * total_area;
         let ti = cdf.partition_point(|&x| x < r).min(host_tc - 1);
         let tb = ti * 3;
-        let a = host_src.tri_indices[tb] as usize;
-        let b = host_src.tri_indices[tb + 1] as usize;
-        let c = host_src.tri_indices[tb + 2] as usize;
+        let a = mesh.geom.tri_indices[tb] as usize;
+        let b = mesh.geom.tri_indices[tb + 1] as usize;
+        let c = mesh.geom.tri_indices[tb + 2] as usize;
 
         // Uniform barycentric sample on triangle `(a, b, c)`.
         let r1 = next_u01().sqrt();
@@ -839,51 +1167,77 @@ fn apply_scatter_on_surface(
         let wb = r1 * (1.0 - r2);
         let wc = r1 * r2;
         let pos = [
-            host_src.px[a] * wa + host_src.px[b] * wb + host_src.px[c] * wc,
-            host_src.py[a] * wa + host_src.py[b] * wb + host_src.py[c] * wc,
-            host_src.pz[a] * wa + host_src.pz[b] * wb + host_src.pz[c] * wc,
+            mesh.geom.px[a] * wa + mesh.geom.px[b] * wb + mesh.geom.px[c] * wc,
+            mesh.geom.py[a] * wa + mesh.geom.py[b] * wb + mesh.geom.py[c] * wc,
+            mesh.geom.pz[a] * wa + mesh.geom.pz[b] * wb + mesh.geom.pz[c] * wc,
         ];
         let scale = scale_min + (scale_max - scale_min) * next_u01();
 
         let (ux, uy, uz, vx, vy, vz, nx, ny, nz) = if align_normal {
             let n_raw = [
-                host_src.nx[a] * wa + host_src.nx[b] * wb + host_src.nx[c] * wc,
-                host_src.ny[a] * wa + host_src.ny[b] * wb + host_src.ny[c] * wc,
-                host_src.nz[a] * wa + host_src.nz[b] * wb + host_src.nz[c] * wc,
+                mesh.geom.nx[a] * wa + mesh.geom.nx[b] * wb + mesh.geom.nx[c] * wc,
+                mesh.geom.ny[a] * wa + mesh.geom.ny[b] * wb + mesh.geom.ny[c] * wc,
+                mesh.geom.nz[a] * wa + mesh.geom.nz[b] * wb + mesh.geom.nz[c] * wc,
             ];
-            let nl = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt().max(1e-12);
-            let n = [n_raw[0] / nl, n_raw[1] / nl, n_raw[2] / nl];
+            let inv_nl = 1.0 / (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt().max(1e-12);
+            let n = [n_raw[0] * inv_nl, n_raw[1] * inv_nl, n_raw[2] * inv_nl];
             let ref_v = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
             let t = [n[1] * ref_v[2] - n[2] * ref_v[1], n[2] * ref_v[0] - n[0] * ref_v[2], n[0] * ref_v[1] - n[1] * ref_v[0]];
-            let tl = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-12);
-            let u = [t[0] / tl, t[1] / tl, t[2] / tl];
+            let inv_tl = 1.0 / (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt().max(1e-12);
+            let u = [t[0] * inv_tl, t[1] * inv_tl, t[2] * inv_tl];
             let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
-            (u[0], u[1], u[2], n[0], n[1], n[2], v[0], v[1], v[2])
+            (
+                u[0] * scale, u[1] * scale, u[2] * scale,
+                n[0] * scale, n[1] * scale, n[2] * scale,
+                v[0] * scale, v[1] * scale, v[2] * scale,
+            )
         } else {
-            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            (scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale)
         };
 
         let base_v = mesh.geom.vertex_count() as u32;
-        let base_f = mesh.geom.tri_to_face.iter().copied().max().map_or(0, |m| m + 1);
-        for iv in 0..inst_vc {
-            let x = inst.px[iv] * scale;
-            let y = inst.py[iv] * scale;
-            let z = inst.pz[iv] * scale;
-            mesh.geom.push_vertex([
-                pos[0] + ux * x + vx * y + nx * z,
-                pos[1] + uy * x + vy * y + ny * z,
-                pos[2] + uz * x + vz * y + nz * z,
-            ]);
+        let base_f = next_face;
+        next_face += inst_face_span;
+        if align_normal {
+            for iv in 0..inst_vc {
+                let x = inst.px[iv];
+                let y = inst.py[iv];
+                let z = inst.pz[iv];
+                mesh.geom.push_vertex([
+                    pos[0] + ux * x + vx * y + nx * z,
+                    pos[1] + uy * x + vy * y + ny * z,
+                    pos[2] + uz * x + vz * y + nz * z,
+                ]);
+            }
+        } else {
+            for iv in 0..inst_vc {
+                mesh.geom.push_vertex([
+                    pos[0] + inst.px[iv] * scale,
+                    pos[1] + inst.py[iv] * scale,
+                    pos[2] + inst.pz[iv] * scale,
+                ]);
+            }
         }
-        for it in 0..inst_tc {
-            let itb = it * 3;
-            let f = inst.tri_to_face.get(it).copied().unwrap_or(it as u32);
-            mesh.geom.push_triangle(
-                inst.tri_indices[itb] + base_v,
-                inst.tri_indices[itb + 1] + base_v,
-                inst.tri_indices[itb + 2] + base_v,
-                base_f + f,
-            );
+        if inst_has_ttf {
+            for it in 0..inst_tc {
+                let itb = it * 3;
+                mesh.geom.push_triangle(
+                    inst.tri_indices[itb] + base_v,
+                    inst.tri_indices[itb + 1] + base_v,
+                    inst.tri_indices[itb + 2] + base_v,
+                    base_f + inst.tri_to_face[it],
+                );
+            }
+        } else {
+            for it in 0..inst_tc {
+                let itb = it * 3;
+                mesh.geom.push_triangle(
+                    inst.tri_indices[itb] + base_v,
+                    inst.tri_indices[itb + 1] + base_v,
+                    inst.tri_indices[itb + 2] + base_v,
+                    base_f + it as u32,
+                );
+            }
         }
     }
     mesh.geom.recompute_normals_full();
@@ -892,4 +1246,144 @@ fn apply_scatter_on_surface(
     mesh.pbvh.invalidate();
     mesh.ray_bvh.invalidate();
     mesh.dirty.mark_all_dirty(mesh.geom.vertex_count() as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mesh_moved_below_a_modifier_shows_where_it_is_once_the_modifier_is_hidden() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 2);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        mesh.modifiers.push("Subdivision", Modifier::Subsurf { levels: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.dirty.clear_gpu_dirty_ranges();
+        mesh.attrs.vert_select.set_all();
+        let mut to_the_right = [0.0; 16];
+        for diagonal in 0..4 {
+            to_the_right[diagonal * 5] = 1.0;
+        }
+        to_the_right[12] = 5.0;
+        assert!(mesh.transform_selected_mat4(&to_the_right) > 0);
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.dirty.clear_gpu_dirty_ranges();
+        mesh.modifiers.set_enabled(0, false);
+        shown.sync_with_modifiers(&mut mesh);
+        assert!(shown.vertices.iter().all(|vertex| vertex.px > 3.0));
+    }
+
+    #[test]
+    fn new_uvs_and_seams_below_a_modifier_show() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        mesh.ensure_topology();
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        mesh.modifiers.push("Twist", Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: 0.5, axis: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        mesh.uv_smart_project(0.95, 0.02);
+        shown.sync_with_modifiers(&mut mesh);
+        let uvs: Vec<[f32; 2]> = shown.tri_indices.iter().map(|&v| [shown.vertices[v as usize].uv0_u, shown.vertices[v as usize].uv0_v]).collect();
+        assert_eq!(uvs, mesh.extract_triangle_uvs());
+    }
+
+    #[test]
+    fn the_copies_of_an_array_have_everything_the_mesh_has() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        mesh.ensure_topology();
+        mesh.uv_smart_project(0.95, 0.02);
+        let (vertices, faces) = (mesh.geom.vertex_count(), mesh.topo.as_ref().unwrap().total_face_slots());
+        let uvs = mesh.extract_triangle_uvs();
+        let slots: Vec<u32> = (0..faces as u32).collect();
+        let colors: Vec<[f32; 4]> = (0..vertices).map(|v| [v as f32, 0.0, 0.0, 1.0]).collect();
+        mesh.attrs.set_column(AttrDomain::Face, semantic::MATERIAL_SLOT, AttrColumn::U32(slots.clone()));
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::COLOR0, AttrColumn::Vec4(colors.clone()));
+        mesh.attrs.edge_seam = BitSet::new(mesh.topo.as_ref().unwrap().total_edge_slots());
+        mesh.attrs.edge_seam.set(3, true);
+        let topo = mesh.topo.as_ref().unwrap();
+        let seam = [topo.edge_v0[3], topo.edge_v1[3]];
+        mesh.modifiers.push("Array", Modifier::Array {
+            count: 3,
+            offset: [2.0, 0.0, 0.0],
+            circular: false,
+            circular_axis: 0,
+            circular_angle_rad: 0.0,
+            randomize_pos: 0.0,
+            seed: 1,
+        });
+        for applied in [false, true] {
+            let mut out = if applied {
+                mesh.apply_modifiers(None, &mut []).unwrap();
+                mesh.clone()
+            } else {
+                mesh.evaluate_modifiers()
+            };
+            out.ensure_topology();
+            assert_eq!(out.extract_triangle_uvs(), uvs.repeat(3));
+            assert_eq!(out.attrs.get_u32(AttrDomain::Face, semantic::MATERIAL_SLOT).unwrap(), slots.repeat(3));
+            let Some(AttrColumn::Vec4(have)) = out.attrs.get(AttrDomain::Vertex, semantic::COLOR0) else { panic!("no colors") };
+            assert_eq!(*have, colors.repeat(3));
+            let topo = out.topo.as_ref().unwrap();
+            let mut seams: Vec<[u32; 2]> = out.attrs.edge_seam.iter_ones().map(|e| [topo.edge_v0[e as usize], topo.edge_v1[e as usize]]).collect();
+            seams.iter_mut().for_each(|edge| edge.sort_unstable());
+            seams.sort_unstable();
+            let mut want: Vec<[u32; 2]> = (0..3).map(|copy| seam.map(|v| v + copy * vertices as u32)).collect();
+            want.iter_mut().for_each(|edge| edge.sort_unstable());
+            assert_eq!(seams, want);
+        }
+    }
+
+    #[test]
+    fn a_shrinkwrap_follows_its_target_after_each_edit_of_it() {
+        let mut scene = Scene::new();
+        let target = scene.add_mesh(crate::primitives::make_icosphere(1.0, 4));
+        let mut wrapped = crate::primitives::make_icosphere(3.0, 2);
+        let source = Some(TargetSource::of(target, scene.get(target).unwrap()));
+        let geom = scene.get(target).unwrap().geom.clone();
+        wrapped.modifiers.push("Shrinkwrap", Modifier::Shrinkwrap { target: geom, source, offset: 0.0, mode: 0 });
+        let id = scene.add_mesh(wrapped);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        let mut size = |scene: &mut Scene| {
+            scene.refresh_modifier_targets(id, false);
+            shown.sync_with_modifiers(scene.get_mut(id).unwrap());
+            shown.vertices.iter().map(|v| v.px).fold(0.0, f32::max)
+        };
+        assert!((size(&mut scene) - 1.0).abs() < 0.02);
+        let revision = scene.get(id).unwrap().modifiers.revision;
+        size(&mut scene);
+        assert_eq!(scene.get(id).unwrap().modifiers.revision, revision, "nothing changed");
+
+        let mut twice = Mesh::IDENTITY_MAT4;
+        for k in [0, 5, 10] {
+            twice[k] = 2.0;
+        }
+        let mesh = scene.get_mut(target).unwrap();
+        mesh.begin_edit();
+        mesh.transform_selected_mat4(&twice);
+        assert!((size(&mut scene) - 1.0).abs() < 0.02, "not in the middle of the edit");
+        scene.get_mut(target).unwrap().end_edit();
+        assert!((size(&mut scene) - 2.0).abs() < 0.04);
+        scene.get_mut(target).unwrap().undo();
+        assert!((size(&mut scene) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn every_edit_below_a_modifier_shows_at_once_and_only_an_edit_evaluates_again() {
+        let mut mesh = crate::primitives::make_cube(1.0);
+        let mut shown = crate::viewport::SurfaceRenderCache::default();
+        // As in the app, the mesh was shown before it got its modifier.
+        mesh.sync_moonshine_render_buffer();
+        mesh.modifiers.push("Subdivision", Modifier::Subsurf { levels: 1 });
+        shown.sync_with_modifiers(&mut mesh);
+        for _ in 0..3 {
+            mesh.ensure_topology();
+            mesh.attrs.face_select.set_all();
+            mesh.extrude_individual_faces(0.1);
+            shown.sync_with_modifiers(&mut mesh);
+            assert_eq!(mesh.evaluate_modifiers().geom.tri_count() * 3, shown.tri_indices.len());
+
+            shown.vertices[0].px = 100.0;
+            shown.sync_with_modifiers(&mut mesh);
+            assert_eq!(100.0, shown.vertices[0].px, "nothing changed, so nothing is built again");
+        }
+    }
 }

@@ -10,10 +10,9 @@
 //! - **`apply_mesh_transform`**: bakes `mesh.transform` column-major 4×4 matrix into vertex positions &
 //!   exact cofactor (inverse-transpose) normals, resetting `mesh.transform` to identity.
 
-use std::collections::HashMap;
-
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::geometry::GeometryStore;
+use crate::own_normals;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
 use crate::topology::NONE;
@@ -37,103 +36,226 @@ pub(crate) struct ClosestTriHit {
     pub(crate) bary: [f32; 3],
 }
 
-/// Fast uniform spatial hash over source triangles for $O(1)$ local nearest-surface queries.
+#[derive(Clone, Copy)]
+struct TriBvhNode {
+    min: [f32; 3],
+    max: [f32; 3],
+    /// Leaf (`count > 0`): start index into `tri_ids`.
+    /// Internal (`count == 0`): right child node index (left child is always `node_idx + 1`).
+    right_or_first: u32,
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TriBuildEntry {
+    tri: u32,
+    min: [f32; 3],
+    max: [f32; 3],
+    centroid: [f32; 3],
+}
+
+#[inline]
+fn aabb_point_dist2(p: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
+    let dx = (min[0] - p[0]).max(p[0] - max[0]).max(0.0);
+    let dy = (min[1] - p[1]).max(p[1] - max[1]).max(0.0);
+    let dz = (min[2] - p[2]).max(p[2] - max[2]).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Flat DFS pre-order Binary AABB BVH over source triangles for exact O(log T) nearest-surface queries
+/// at any distance and across arbitrary mixes of large and small triangles.
 pub(crate) struct TriSpatialIndex<'a> {
     geom: &'a GeometryStore,
-    cell: f32,
-    grid: HashMap<(i32, i32, i32), Vec<u32>>,
-    all_tris: usize,
+    nodes: Vec<TriBvhNode>,
+    tri_ids: Vec<u32>,
 }
 
 impl<'a> TriSpatialIndex<'a> {
+    const LEAF_SIZE: usize = 4;
+
     pub(crate) fn build(geom: &'a GeometryStore) -> Self {
-        let tc = geom.tri_count();
-        let ext = geom.aabb.extent();
-        let diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
-        let target_cells = (tc as f32).cbrt().clamp(4.0, 48.0);
-        let cell = (diag / target_cells).max(1e-4);
-        let inv = 1.0 / cell;
-        let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(tc.min(65536));
-        for t in 0..tc {
-            let a = geom.tri_indices[t * 3] as usize;
-            let b = geom.tri_indices[t * 3 + 1] as usize;
-            let c = geom.tri_indices[t * 3 + 2] as usize;
-            let min_x = (geom.px[a].min(geom.px[b]).min(geom.px[c]) * inv).floor() as i32;
-            let max_x = (geom.px[a].max(geom.px[b]).max(geom.px[c]) * inv).floor() as i32;
-            let min_y = (geom.py[a].min(geom.py[b]).min(geom.py[c]) * inv).floor() as i32;
-            let max_y = (geom.py[a].max(geom.py[b]).max(geom.py[c]) * inv).floor() as i32;
-            let min_z = (geom.pz[a].min(geom.pz[b]).min(geom.pz[c]) * inv).floor() as i32;
-            let max_z = (geom.pz[a].max(geom.pz[b]).max(geom.pz[c]) * inv).floor() as i32;
-            // Clamp huge spanning triangles so cell insertion stays bounded
-            let span_x = (max_x - min_x).min(6);
-            let span_y = (max_y - min_y).min(6);
-            let span_z = (max_z - min_z).min(6);
-            for cz in min_z..=(min_z + span_z) {
-                for cy in min_y..=(min_y + span_y) {
-                    for cx in min_x..=(min_x + span_x) {
-                        grid.entry((cx, cy, cz)).or_default().push(t as u32);
-                    }
-                }
+        Self::build_from_iter(geom, 0..geom.tri_count())
+    }
+
+    pub(crate) fn build_subset(geom: &'a GeometryStore, tris: &[usize]) -> Self {
+        Self::build_from_iter(geom, tris.iter().copied())
+    }
+
+    fn build_from_iter(geom: &'a GeometryStore, tris: impl IntoIterator<Item = usize>) -> Self {
+        let mut entries: Vec<TriBuildEntry> = tris
+            .into_iter()
+            .map(|t| {
+                let a = geom.tri_indices[t * 3] as usize;
+                let b = geom.tri_indices[t * 3 + 1] as usize;
+                let c = geom.tri_indices[t * 3 + 2] as usize;
+                let min = [
+                    geom.px[a].min(geom.px[b]).min(geom.px[c]),
+                    geom.py[a].min(geom.py[b]).min(geom.py[c]),
+                    geom.pz[a].min(geom.pz[b]).min(geom.pz[c]),
+                ];
+                let max = [
+                    geom.px[a].max(geom.px[b]).max(geom.px[c]),
+                    geom.py[a].max(geom.py[b]).max(geom.py[c]),
+                    geom.pz[a].max(geom.pz[b]).max(geom.pz[c]),
+                ];
+                let centroid = [
+                    (min[0] + max[0]) * 0.5,
+                    (min[1] + max[1]) * 0.5,
+                    (min[2] + max[2]) * 0.5,
+                ];
+                TriBuildEntry { tri: t as u32, min, max, centroid }
+            })
+            .collect();
+
+        let tc = entries.len();
+        if tc == 0 {
+            return Self { geom, nodes: Vec::new(), tri_ids: Vec::new() };
+        }
+        let mut nodes = Vec::with_capacity(tc.div_ceil(2) + 1);
+        let mut tri_ids = Vec::with_capacity(tc);
+        Self::build_node(&mut entries, &mut nodes, &mut tri_ids);
+        Self { geom, nodes, tri_ids }
+    }
+
+    fn build_node(
+        slice: &mut [TriBuildEntry],
+        nodes: &mut Vec<TriBvhNode>,
+        tri_ids: &mut Vec<u32>,
+    ) -> ([f32; 3], [f32; 3]) {
+        let mut bmin = slice[0].min;
+        let mut bmax = slice[0].max;
+        let mut cmin = slice[0].centroid;
+        let mut cmax = slice[0].centroid;
+        for e in slice.iter().skip(1) {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(e.min[k]);
+                bmax[k] = bmax[k].max(e.max[k]);
+                cmin[k] = cmin[k].min(e.centroid[k]);
+                cmax[k] = cmax[k].max(e.centroid[k]);
             }
         }
-        Self { geom, cell, grid, all_tris: tc }
+        if slice.len() <= Self::LEAF_SIZE {
+            let first = tri_ids.len() as u32;
+            for e in slice.iter() {
+                tri_ids.push(e.tri);
+            }
+            nodes.push(TriBvhNode {
+                min: bmin,
+                max: bmax,
+                right_or_first: first,
+                count: slice.len() as u32,
+            });
+            return (bmin, bmax);
+        }
+
+        let ext = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
+            1usize
+        } else if ext[2] > ext[0] {
+            2usize
+        } else {
+            0usize
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.centroid[axis].total_cmp(&b.centroid[axis]));
+
+        let node_idx = nodes.len();
+        nodes.push(TriBvhNode { min: bmin, max: bmax, right_or_first: 0, count: 0 });
+        let (left_slice, right_slice) = slice.split_at_mut(mid);
+        Self::build_node(left_slice, nodes, tri_ids);
+        let right_idx = nodes.len() as u32;
+        nodes[node_idx].right_or_first = right_idx;
+        Self::build_node(right_slice, nodes, tri_ids);
+        (bmin, bmax)
     }
 
     pub(crate) fn nearest(&self, p: [f32; 3], max_dist: Option<f32>) -> Option<ClosestTriHit> {
-        if self.all_tris == 0 {
-            return None;
+        self.nearest_inner(p, max_dist).0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nearest_counted(&self, p: [f32; 3], max_dist: Option<f32>) -> (Option<ClosestTriHit>, usize) {
+        self.nearest_inner(p, max_dist)
+    }
+
+    fn nearest_inner(&self, p: [f32; 3], max_dist: Option<f32>) -> (Option<ClosestTriHit>, usize) {
+        if self.nodes.is_empty() {
+            return (None, 0);
         }
-        let inv = 1.0 / self.cell;
-        let cx = (p[0] * inv).floor() as i32;
-        let cy = (p[1] * inv).floor() as i32;
-        let cz = (p[2] * inv).floor() as i32;
-        let mut best_d2 = max_dist.map(|d| d * d).unwrap_or(f32::INFINITY);
+        let mut best_d2 = match max_dist {
+            Some(d) if d < 0.0 => return (None, 0),
+            Some(d) => d * d,
+            None => f32::INFINITY,
+        };
+        let root_lb = aabb_point_dist2(p, self.nodes[0].min, self.nodes[0].max);
+        if root_lb >= best_d2 {
+            return (None, 0);
+        }
         let mut best_tri = usize::MAX;
         let mut best_bary = [1.0, 0.0, 0.0];
+        let mut tested = 0usize;
 
-        // Expand concentric shells until a hit is found and proven closer than next shell!
-        for r in 0..=4i32 {
-            let min_shell_d = ((r - 1).max(0) as f32) * self.cell;
-            if best_tri != usize::MAX && min_shell_d * min_shell_d >= best_d2 {
-                break;
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut overflow: Vec<(u32, f32)> = Vec::new();
+        let mut sp = 1usize;
+        stack[0] = (0, root_lb);
+
+        while sp > 0 || !overflow.is_empty() {
+            let (idx, lb_d2) = if let Some(entry) = overflow.pop() {
+                entry
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if lb_d2 >= best_d2 {
+                continue;
             }
-            for dz in -r..=r {
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        if r > 0 && dx.abs() != r && dy.abs() != r && dz.abs() != r {
-                            continue;
-                        }
-                        if let Some(bucket) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &ti in bucket {
-                                let t = ti as usize;
-                                let (d2, bary) = self.tri_dist2(t, p);
-                                if d2 < best_d2 {
-                                    best_d2 = d2;
-                                    best_tri = t;
-                                    best_bary = bary;
-                                }
-                            }
-                        }
+            let node = self.nodes[idx as usize];
+            if node.count > 0 {
+                let first = node.right_or_first as usize;
+                let end = first + node.count as usize;
+                for &ti in &self.tri_ids[first..end] {
+                    tested += 1;
+                    let t = ti as usize;
+                    let (d2, bary) = self.tri_dist2(t, p);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_tri = t;
+                        best_bary = bary;
                     }
                 }
+                continue;
             }
-        }
-        // Fallback exact scan only if target lies far outside source grid bounds
-        if best_tri == usize::MAX {
-            for t in 0..self.all_tris {
-                let (d2, bary) = self.tri_dist2(t, p);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_tri = t;
-                    best_bary = bary;
+            let left_idx = idx + 1;
+            let right_idx = node.right_or_first;
+            let dl = aabb_point_dist2(p, self.nodes[left_idx as usize].min, self.nodes[left_idx as usize].max);
+            let dr = aabb_point_dist2(p, self.nodes[right_idx as usize].min, self.nodes[right_idx as usize].max);
+
+            let (near_idx, near_d2, far_idx, far_d2) = if dl <= dr {
+                (left_idx, dl, right_idx, dr)
+            } else {
+                (right_idx, dr, left_idx, dl)
+            };
+            if far_d2 < best_d2 {
+                if sp < stack.len() && overflow.is_empty() {
+                    stack[sp] = (far_idx, far_d2);
+                    sp += 1;
+                } else {
+                    overflow.push((far_idx, far_d2));
+                }
+            }
+            if near_d2 < best_d2 {
+                if sp < stack.len() && overflow.is_empty() {
+                    stack[sp] = (near_idx, near_d2);
+                    sp += 1;
+                } else {
+                    overflow.push((near_idx, near_d2));
                 }
             }
         }
-        if best_tri == usize::MAX {
-            None
-        } else {
-            Some(ClosestTriHit { tri: best_tri, bary: best_bary })
-        }
+
+        let hit = (best_tri != usize::MAX).then_some(ClosestTriHit { tri: best_tri, bary: best_bary });
+        (hit, tested)
     }
 
     #[inline]
@@ -147,6 +269,33 @@ impl<'a> TriSpatialIndex<'a> {
         let pc = [g.px[c], g.py[c], g.pz[c]];
         closest_point_on_triangle(p, pa, pb, pc)
     }
+}
+
+fn mix_uvs(corners: [[f32; 2]; 3], w: [f32; 3]) -> [f32; 2] {
+    [0, 1].map(|k| corners[0][k] * w[0] + corners[1][k] * w[1] + corners[2][k] * w[2])
+}
+
+/// Gives every triangle corner of `target` the UVs of the indexed surface below it, on the side of a
+/// seam that the triangle is on. `from` has the UVs of that surface per triangle corner. Corners further than `max_distance` keep theirs.
+fn transfer_corner_uvs(from: &[[f32; 2]], target: &mut Mesh, index: &TriSpatialIndex<'_>, max_distance: Option<f32>) {
+    let mut uvs = target.extract_triangle_uvs();
+    let geom = &target.geom;
+    let out = uvs.as_mut_ptr() as usize;
+    parallel_for(geom.tri_count(), 256, |begin, end| {
+        for t in begin..end {
+            let points = [0, 1, 2].map(|k| geom.vertex_pos(geom.tri_indices[t * 3 + k]));
+            let middle = [0, 1, 2].map(|k| (points[0][k] + points[1][k] + points[2][k]) / 3.0);
+            for (k, p) in points.into_iter().enumerate() {
+                let inward = [0, 1, 2].map(|k| p[k] + (middle[k] - p[k]) * 0.02);
+                let Some(hit) = index.nearest(inward, max_distance) else { continue };
+                let (_, weights) = index.tri_dist2(hit.tri, p);
+                let uv = mix_uvs([0, 1, 2].map(|k| from[hit.tri * 3 + k]), weights);
+                // SAFETY: every corner belongs to one triangle, and each triangle to one range.
+                unsafe { *(out as *mut [f32; 2]).add(t * 3 + k) = uv };
+            }
+        }
+    });
+    target.attrs.set_column(AttrDomain::Corner, semantic::UV0, AttrColumn::Vec2(uvs));
 }
 
 /// Transfers selected attributes from `source` onto `target` via exact nearest-surface barycentric projection.
@@ -182,100 +331,113 @@ pub fn transfer_mesh_data(
     let matched = hits.iter().filter(|h| h.is_some()).count() as u32;
     let sg = &source.geom;
 
-    // 1. Normals
+    // 1. Normals (parallel)
     if (flags.0 & DataTransferFlags::NORMALS) != 0 {
-        for (vi, h) in hits.iter().enumerate() {
-            let Some((t, w)) = *h else { continue; };
-            let a = sg.tri_indices[t * 3] as usize;
-            let b = sg.tri_indices[t * 3 + 1] as usize;
-            let c = sg.tri_indices[t * 3 + 2] as usize;
-            let nx = sg.nx[a] * w[0] + sg.nx[b] * w[1] + sg.nx[c] * w[2];
-            let ny = sg.ny[a] * w[0] + sg.ny[b] * w[1] + sg.ny[c] * w[2];
-            let nz = sg.nz[a] * w[0] + sg.nz[b] * w[1] + sg.nz[c] * w[2];
-            let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
-            target.geom.nx[vi] = nx / l;
-            target.geom.ny[vi] = ny / l;
-            target.geom.nz[vi] = nz / l;
-        }
+        let hits_ref = &hits;
+        let tnx = target.geom.nx.as_mut_ptr() as usize;
+        let tny = target.geom.ny.as_mut_ptr() as usize;
+        let tnz = target.geom.nz.as_mut_ptr() as usize;
+        parallel_for(tvc, 4096, |start, end| unsafe {
+            let nx_out = tnx as *mut f32;
+            let ny_out = tny as *mut f32;
+            let nz_out = tnz as *mut f32;
+            for vi in start..end {
+                let Some((t, w)) = hits_ref[vi] else { continue; };
+                let a = sg.tri_indices[t * 3] as usize;
+                let b = sg.tri_indices[t * 3 + 1] as usize;
+                let c = sg.tri_indices[t * 3 + 2] as usize;
+                let nx = sg.nx[a] * w[0] + sg.nx[b] * w[1] + sg.nx[c] * w[2];
+                let ny = sg.ny[a] * w[0] + sg.ny[b] * w[1] + sg.ny[c] * w[2];
+                let nz = sg.nz[a] * w[0] + sg.nz[b] * w[1] + sg.nz[c] * w[2];
+                let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+                *nx_out.add(vi) = nx * inv;
+                *ny_out.add(vi) = ny * inv;
+                *nz_out.add(vi) = nz * inv;
+            }
+        });
     }
 
-    // 2. UV0 (supports Vertex UV0 and Corner UV0 fallback with exact barycentric corner interpolation)
+    // 2. UV0. Seams need UVs per corner; so does a target that has them, as they come before those per vertex.
     if (flags.0 & DataTransferFlags::UV0) != 0 {
-        if let Some(src_uvs) = source.attrs.uv0_vertex().map(|s| s.to_vec()) {
-            if src_uvs.len() == svc {
-                if let AttrColumn::Vec2(dst) =
-                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc)
-                {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let a = sg.tri_indices[t * 3] as usize;
-                        let b = sg.tri_indices[t * 3 + 1] as usize;
-                        let c = sg.tri_indices[t * 3 + 2] as usize;
-                        dst[vi] = [
-                            src_uvs[a][0] * w[0] + src_uvs[b][0] * w[1] + src_uvs[c][0] * w[2],
-                            src_uvs[a][1] * w[0] + src_uvs[b][1] * w[1] + src_uvs[c][1] * w[2],
-                        ];
-                    }
-                }
+        let per_corner = source.attrs.uv0_corner().is_some();
+        if per_corner || source.attrs.uv0_vertex().is_some() {
+            let from = source.extract_triangle_uvs();
+            if per_corner || target.attrs.uv0_corner().is_some() {
+                transfer_corner_uvs(&from, target, &index, max_distance);
             }
-        } else if let Some(AttrColumn::Vec2(src_cuvs)) = source.attrs.get(AttrDomain::Corner, semantic::UV0) {
-            if src_cuvs.len() == stc * 3 {
-                let src_cuvs = src_cuvs.clone();
-                if let AttrColumn::Vec2(dst) =
-                    target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc)
-                {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let u0 = src_cuvs[t * 3];
-                        let u1 = src_cuvs[t * 3 + 1];
-                        let u2 = src_cuvs[t * 3 + 2];
-                        dst[vi] = [
-                            u0[0] * w[0] + u1[0] * w[1] + u2[0] * w[2],
-                            u0[1] * w[0] + u1[1] * w[1] + u2[1] * w[2],
-                        ];
+            if let AttrColumn::Vec2(dst) = target.attrs.ensure_column(AttrDomain::Vertex, semantic::UV0, AttrType::Vec2, tvc) {
+                let hits_ref = &hits;
+                let from_ref = &from;
+                let dst_ptr = dst.as_mut_ptr() as usize;
+                parallel_for(tvc, 4096, |start, end| unsafe {
+                    let out = dst_ptr as *mut [f32; 2];
+                    for vi in start..end {
+                        if let Some((t, w)) = hits_ref[vi] {
+                            let c0 = from_ref[t * 3];
+                            let c1 = from_ref[t * 3 + 1];
+                            let c2 = from_ref[t * 3 + 2];
+                            *out.add(vi) = [
+                                c0[0] * w[0] + c1[0] * w[1] + c2[0] * w[2],
+                                c0[1] * w[0] + c1[1] * w[1] + c2[1] * w[2],
+                            ];
+                        }
                     }
-                }
+                });
             }
         }
     }
 
-    // 3. COLOR0 (supports Vertex COLOR0 and Corner COLOR0 fallback)
+    // 3. COLOR0 (supports Vertex COLOR0 and Corner COLOR0 fallback, parallel)
     if (flags.0 & DataTransferFlags::COLOR0) != 0 {
-        if let Some(src_cols) = source.attrs.color0_vertex().map(|s| s.to_vec()) {
+        if let Some(src_cols) = source.attrs.color0_vertex() {
             if src_cols.len() == svc {
                 if let AttrColumn::Vec4(dst) =
                     target.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, tvc)
                 {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let a = sg.tri_indices[t * 3] as usize;
-                        let b = sg.tri_indices[t * 3 + 1] as usize;
-                        let c = sg.tri_indices[t * 3 + 2] as usize;
-                        let mut out = [0.0f32; 4];
-                        for k in 0..4 {
-                            out[k] = src_cols[a][k] * w[0] + src_cols[b][k] * w[1] + src_cols[c][k] * w[2];
+                    let hits_ref = &hits;
+                    let dst_ptr = dst.as_mut_ptr() as usize;
+                    parallel_for(tvc, 4096, |start, end| unsafe {
+                        let out = dst_ptr as *mut [f32; 4];
+                        for vi in start..end {
+                            let Some((t, w)) = hits_ref[vi] else { continue; };
+                            let a = sg.tri_indices[t * 3] as usize;
+                            let b = sg.tri_indices[t * 3 + 1] as usize;
+                            let c = sg.tri_indices[t * 3 + 2] as usize;
+                            let ca = src_cols[a];
+                            let cb = src_cols[b];
+                            let cc = src_cols[c];
+                            *out.add(vi) = [
+                                ca[0] * w[0] + cb[0] * w[1] + cc[0] * w[2],
+                                ca[1] * w[0] + cb[1] * w[1] + cc[1] * w[2],
+                                ca[2] * w[0] + cb[2] * w[1] + cc[2] * w[2],
+                                ca[3] * w[0] + cb[3] * w[1] + cc[3] * w[2],
+                            ];
                         }
-                        dst[vi] = out;
-                    }
+                    });
                 }
             }
         } else if let Some(AttrColumn::Vec4(src_ccols)) = source.attrs.get(AttrDomain::Corner, semantic::COLOR0) {
             if src_ccols.len() == stc * 3 {
-                let src_ccols = src_ccols.clone();
                 if let AttrColumn::Vec4(dst) =
                     target.attrs.ensure_column(AttrDomain::Vertex, semantic::COLOR0, AttrType::Vec4, tvc)
                 {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let c0 = src_ccols[t * 3];
-                        let c1 = src_ccols[t * 3 + 1];
-                        let c2 = src_ccols[t * 3 + 2];
-                        let mut out = [0.0f32; 4];
-                        for k in 0..4 {
-                            out[k] = c0[k] * w[0] + c1[k] * w[1] + c2[k] * w[2];
+                    let hits_ref = &hits;
+                    let dst_ptr = dst.as_mut_ptr() as usize;
+                    parallel_for(tvc, 4096, |start, end| unsafe {
+                        let out = dst_ptr as *mut [f32; 4];
+                        for vi in start..end {
+                            let Some((t, w)) = hits_ref[vi] else { continue; };
+                            let c0 = src_ccols[t * 3];
+                            let c1 = src_ccols[t * 3 + 1];
+                            let c2 = src_ccols[t * 3 + 2];
+                            *out.add(vi) = [
+                                c0[0] * w[0] + c1[0] * w[1] + c2[0] * w[2],
+                                c0[1] * w[0] + c1[1] * w[1] + c2[1] * w[2],
+                                c0[2] * w[0] + c1[2] * w[1] + c2[2] * w[2],
+                                c0[3] * w[0] + c1[3] * w[1] + c2[3] * w[2],
+                            ];
                         }
-                        dst[vi] = out;
-                    }
+                    });
                 }
             }
         }
@@ -284,95 +446,158 @@ pub fn transfer_mesh_data(
     // 4. Skin Weights (SKIN_INDICES4 + SKIN_WEIGHTS4) with barycentric top-4 merge & re-normalization!
     if (flags.0 & DataTransferFlags::SKIN_WEIGHTS) != 0 {
         let s_idx = match source.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
-            Some(AttrColumn::U16x4(v)) if v.len() == svc => Some(v.clone()),
+            Some(AttrColumn::U16x4(v)) if v.len() == svc => Some(v.as_slice()),
             _ => None,
         };
         let s_wts = match source.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
-            Some(AttrColumn::Vec4(v)) if v.len() == svc => Some(v.clone()),
+            Some(AttrColumn::Vec4(v)) if v.len() == svc => Some(v.as_slice()),
             _ => None,
         };
         if let (Some(si), Some(sw)) = (s_idx, s_wts) {
-            let mut dst_i = vec![[0u16; 4]; tvc];
-            let mut dst_w = vec![[0.0f32; 4]; tvc];
-            for (vi, h) in hits.iter().enumerate() {
-                let Some((t, w)) = *h else { continue; };
-                let tri_v = [
-                    sg.tri_indices[t * 3] as usize,
-                    sg.tri_indices[t * 3 + 1] as usize,
-                    sg.tri_indices[t * 3 + 2] as usize,
-                ];
-                let mut acc: Vec<(u16, f32)> = Vec::with_capacity(12);
-                for corner in 0..3 {
-                    let bw = w[corner];
-                    if bw <= 1e-6 { continue; }
-                    let v = tri_v[corner];
-                    for slot in 0..4 {
-                        let wt = sw[v][slot] * bw;
-                        if wt <= 1e-6 { continue; }
-                        let bid = si[v][slot];
-                        if let Some(e) = acc.iter_mut().find(|x| x.0 == bid) {
-                            e.1 += wt;
-                        } else {
-                            acc.push((bid, wt));
+            // Vertices out of reach of the source keep the weights they have.
+            let (mut dst_i, mut dst_w) = match (
+                target.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4),
+                target.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
+            ) {
+                (Some(AttrColumn::U16x4(i)), Some(AttrColumn::Vec4(w))) if i.len() == tvc && w.len() == tvc => (i.clone(), w.clone()),
+                _ => (vec![[0u16; 4]; tvc], vec![[0.0f32; 4]; tvc]),
+            };
+            let di_ptr = dst_i.as_mut_ptr() as usize;
+            let dw_ptr = dst_w.as_mut_ptr() as usize;
+            let hits_ref = &hits;
+            parallel_for(tvc, 2048, |start, end| unsafe {
+                let di = di_ptr as *mut [u16; 4];
+                let dw = dw_ptr as *mut [f32; 4];
+                for vi in start..end {
+                    let Some((t, w)) = hits_ref[vi] else { continue; };
+                    let mut out_i = [0u16; 4];
+                    let mut out_w = [0.0f32; 4];
+                    let tri_v = [
+                        sg.tri_indices[t * 3] as usize,
+                        sg.tri_indices[t * 3 + 1] as usize,
+                        sg.tri_indices[t * 3 + 2] as usize,
+                    ];
+                    let mut acc = [(0u16, 0.0f32); 12];
+                    let mut acc_len = 0usize;
+                    for corner in 0..3 {
+                        let bw = w[corner];
+                        if bw <= 1e-6 { continue; }
+                        let v = tri_v[corner];
+                        let sv_w = sw[v];
+                        let sv_i = si[v];
+                        for slot in 0..4 {
+                            let wt = sv_w[slot] * bw;
+                            if wt <= 1e-6 { continue; }
+                            let bid = sv_i[slot];
+                            let mut found = false;
+                            for entry in &mut acc[..acc_len] {
+                                if entry.0 == bid {
+                                    entry.1 += wt;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if !found && acc_len < 12 {
+                                acc[acc_len] = (bid, wt);
+                                acc_len += 1;
+                            }
                         }
                     }
-                }
-                acc.sort_by(|a, b| b.1.total_cmp(&a.1));
-                acc.truncate(4);
-                let sum: f32 = acc.iter().map(|x| x.1).sum();
-                if sum > 1e-6 {
-                    for (k, &(bid, wt)) in acc.iter().enumerate() {
-                        dst_i[vi][k] = bid;
-                        dst_w[vi][k] = wt / sum;
+                    let slice = &mut acc[..acc_len];
+                    let keep = acc_len.min(4);
+                    // Partial top-4 selection (descending weight) avoids full 12-element sort.
+                    for k in 0..keep {
+                        let mut best = k;
+                        let mut best_w = slice[k].1;
+                        for j in (k + 1)..acc_len {
+                            if slice[j].1 > best_w {
+                                best = j;
+                                best_w = slice[j].1;
+                            }
+                        }
+                        if best != k {
+                            slice.swap(k, best);
+                        }
                     }
+                    let mut sum = 0.0f32;
+                    for k in 0..keep {
+                        sum += slice[k].1;
+                    }
+                    if sum > 1e-6 {
+                        let inv = 1.0 / sum;
+                        for k in 0..keep {
+                            out_i[k] = slice[k].0;
+                            out_w[k] = slice[k].1 * inv;
+                        }
+                    }
+                    *di.add(vi) = out_i;
+                    *dw.add(vi) = out_w;
                 }
-            }
+            });
             target.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(dst_i));
             target.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(dst_w));
         }
     }
 
-    // 5. Sculpt Mask
+    // 5. Sculpt Mask (parallel)
     if (flags.0 & DataTransferFlags::SCULPT_MASK) != 0 {
-        if let Some(src_mask) = source.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec()) {
+        if let Some(src_mask) = source.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK) {
             if src_mask.len() == svc {
                 if let AttrColumn::F32(dst) =
                     target.attrs.ensure_column(AttrDomain::Vertex, semantic::SCULPT_MASK, AttrType::F32, tvc)
                 {
-                    for (vi, h) in hits.iter().enumerate() {
-                        let Some((t, w)) = *h else { continue; };
-                        let a = sg.tri_indices[t * 3] as usize;
-                        let b = sg.tri_indices[t * 3 + 1] as usize;
-                        let c = sg.tri_indices[t * 3 + 2] as usize;
-                        dst[vi] = (src_mask[a] * w[0] + src_mask[b] * w[1] + src_mask[c] * w[2]).clamp(0.0, 1.0);
-                    }
+                    let hits_ref = &hits;
+                    let dst_ptr = dst.as_mut_ptr() as usize;
+                    parallel_for(tvc, 4096, |start, end| unsafe {
+                        let out = dst_ptr as *mut f32;
+                        for vi in start..end {
+                            let Some((t, w)) = hits_ref[vi] else { continue; };
+                            let a = sg.tri_indices[t * 3] as usize;
+                            let b = sg.tri_indices[t * 3 + 1] as usize;
+                            let c = sg.tri_indices[t * 3 + 2] as usize;
+                            *out.add(vi) = (src_mask[a] * w[0] + src_mask[b] * w[1] + src_mask[c] * w[2]).clamp(0.0, 1.0);
+                        }
+                    });
                 }
             }
         }
     }
 
-    // 6. Face Sets
+    // 6. Face Sets (parallel nearest-surface query across target triangles)
     if (flags.0 & DataTransferFlags::FACE_SET) != 0 {
-        if let Some(src_fs) = source.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET).map(|s| s.to_vec()) {
+        if let Some(src_fs) = source.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET) {
             let ttc = target.geom.tri_count();
             let tfc = target.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(ttc).max(ttc);
-            if let AttrColumn::I32(dst) =
-                target.attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::I32, tfc)
-            {
-                for t in 0..ttc {
-                    let a = target.geom.tri_indices[t * 3] as usize;
-                    let b = target.geom.tri_indices[t * 3 + 1] as usize;
-                    let c = target.geom.tri_indices[t * 3 + 2] as usize;
+            let mut tri_fs = vec![None::<i32>; ttc];
+            let tf_ptr = tri_fs.as_mut_ptr() as usize;
+            let tg = &target.geom;
+            parallel_for(ttc, 256, |start, end| unsafe {
+                let dst = tf_ptr as *mut Option<i32>;
+                for t in start..end {
+                    let a = tg.tri_indices[t * 3] as usize;
+                    let b = tg.tri_indices[t * 3 + 1] as usize;
+                    let c = tg.tri_indices[t * 3 + 2] as usize;
                     let cen = [
-                        (target.geom.px[a] + target.geom.px[b] + target.geom.px[c]) / 3.0,
-                        (target.geom.py[a] + target.geom.py[b] + target.geom.py[c]) / 3.0,
-                        (target.geom.pz[a] + target.geom.pz[b] + target.geom.pz[c]) / 3.0,
+                        (tg.px[a] + tg.px[b] + tg.px[c]) * (1.0 / 3.0),
+                        (tg.py[a] + tg.py[b] + tg.py[c]) * (1.0 / 3.0),
+                        (tg.pz[a] + tg.pz[b] + tg.pz[c]) * (1.0 / 3.0),
                     ];
                     if let Some(hit) = index.nearest(cen, max_distance) {
                         let sf = sg.tri_to_face.get(hit.tri).copied().unwrap_or(hit.tri as u32) as usize;
+                        if sf < src_fs.len() {
+                            *dst.add(t) = Some(src_fs[sf]);
+                        }
+                    }
+                }
+            });
+            if let AttrColumn::I32(dst) =
+                target.attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::I32, tfc)
+            {
+                for (t, fs_opt) in tri_fs.into_iter().enumerate() {
+                    if let Some(val) = fs_opt {
                         let tf = target.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                        if sf < src_fs.len() && tf < dst.len() {
-                            dst[tf] = src_fs[sf];
+                        if tf < dst.len() {
+                            dst[tf] = val;
                         }
                     }
                 }
@@ -422,13 +647,15 @@ pub fn dual_mesh(src: &Mesh) -> Mesh {
     }
 
     // 2. For each interior vertex, walk outgoing half-edges around the vertex star via `radial_next(prev(he))`!
-    let mut offsets = vec![0u32];
-    let mut flat = Vec::new();
+    let mut offsets = Vec::with_capacity(vc + 1);
+    offsets.push(0u32);
+    let mut flat = Vec::with_capacity(vc * 4);
+    let mut ring_faces = Vec::with_capacity(16);
     for v in 0..vc {
         if v >= hm.vert_he.len() || !hm.vert_alive.get(v) { continue; }
         let start = hm.vert_he[v];
         if start == NONE { continue; }
-        let mut ring_faces = Vec::new();
+        ring_faces.clear();
         let mut cur = start;
         let mut closed = false;
         for _ in 0..128 {
@@ -478,22 +705,36 @@ pub fn apply_mesh_transform(mesh: &mut Mesh) {
     let c22 = m[0] * m[5] - m[1] * m[4];
     let det = m[0] * c00 + m[1] * c01 + m[2] * c02;
     let n_sign = if det < 0.0 { -1.0f32 } else { 1.0f32 };
+    let own_normals = own_normals::read(&mesh.geom, &mesh.attrs);
+    let px_ptr = mesh.geom.px.as_mut_ptr() as usize;
+    let py_ptr = mesh.geom.py.as_mut_ptr() as usize;
+    let pz_ptr = mesh.geom.pz.as_mut_ptr() as usize;
+    let nx_ptr = mesh.geom.nx.as_mut_ptr() as usize;
+    let ny_ptr = mesh.geom.ny.as_mut_ptr() as usize;
+    let nz_ptr = mesh.geom.nz.as_mut_ptr() as usize;
+    parallel_for(vc, 4096, |start, end| unsafe {
+        let px = px_ptr as *mut f32;
+        let py = py_ptr as *mut f32;
+        let pz = pz_ptr as *mut f32;
+        let nx_p = nx_ptr as *mut f32;
+        let ny_p = ny_ptr as *mut f32;
+        let nz_p = nz_ptr as *mut f32;
+        for i in start..end {
+            let (x, y, z) = (*px.add(i), *py.add(i), *pz.add(i));
+            *px.add(i) = m[0] * x + m[4] * y + m[8] * z + m[12];
+            *py.add(i) = m[1] * x + m[5] * y + m[9] * z + m[13];
+            *pz.add(i) = m[2] * x + m[6] * y + m[10] * z + m[14];
 
-    for i in 0..vc {
-        let (x, y, z) = (mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]);
-        mesh.geom.px[i] = m[0] * x + m[4] * y + m[8] * z + m[12];
-        mesh.geom.py[i] = m[1] * x + m[5] * y + m[9] * z + m[13];
-        mesh.geom.pz[i] = m[2] * x + m[6] * y + m[10] * z + m[14];
-
-        let (nx, ny, nz) = (mesh.geom.nx[i], mesh.geom.ny[i], mesh.geom.nz[i]);
-        let rnx = (c00 * nx + c10 * ny + c20 * nz) * n_sign;
-        let rny = (c01 * nx + c11 * ny + c21 * nz) * n_sign;
-        let rnz = (c02 * nx + c12 * ny + c22 * nz) * n_sign;
-        let nl = (rnx * rnx + rny * rny + rnz * rnz).sqrt().max(1e-12);
-        mesh.geom.nx[i] = rnx / nl;
-        mesh.geom.ny[i] = rny / nl;
-        mesh.geom.nz[i] = rnz / nl;
-    }
+            let (nx, ny, nz) = (*nx_p.add(i), *ny_p.add(i), *nz_p.add(i));
+            let rnx = (c00 * nx + c10 * ny + c20 * nz) * n_sign;
+            let rny = (c01 * nx + c11 * ny + c21 * nz) * n_sign;
+            let rnz = (c02 * nx + c12 * ny + c22 * nz) * n_sign;
+            let inv = 1.0 / (rnx * rnx + rny * rny + rnz * rnz).sqrt().max(1e-12);
+            *nx_p.add(i) = rnx * inv;
+            *ny_p.add(i) = rny * inv;
+            *nz_p.add(i) = rnz * inv;
+        }
+    });
     if det < 0.0 {
         // Flip triangle winding if negative scale mirrored the mesh!
         let tc = mesh.geom.tri_count();
@@ -501,6 +742,16 @@ pub fn apply_mesh_transform(mesh: &mut Mesh) {
             mesh.geom.tri_indices.swap(t * 3 + 1, t * 3 + 2);
         }
         mesh.topo = None;
+    }
+    if let Some(mut normals) = own_normals {
+        for n in &mut normals {
+            let [x, y, z] = *n;
+            *n = [c00 * x + c10 * y + c20 * z, c01 * x + c11 * y + c21 * z, c02 * x + c12 * y + c22 * z].map(|c| c * n_sign);
+        }
+        if det < 0.0 {
+            normals.chunks_exact_mut(3).for_each(|corners| corners.swap(1, 2));
+        }
+        own_normals::write(&mesh.geom, &mut mesh.attrs, &normals);
     }
     mesh.transform = Mesh::IDENTITY_MAT4;
     mesh.geom.recompute_aabb();
@@ -563,4 +814,62 @@ pub fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32;
 #[inline] fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = sub3(a, b);
     dot3(d, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives;
+
+    #[test]
+    fn vertices_out_of_reach_keep_their_weights() {
+        let weigh = |mesh: &mut Mesh, bone: u16| {
+            let n = mesh.geom.vertex_count();
+            mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(vec![[bone, 0, 0, 0]; n]));
+            mesh.attrs.set_column(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4, AttrColumn::Vec4(vec![[1.0, 0.0, 0.0, 0.0]; n]));
+        };
+        let (mut source, mut target) = (primitives::make_cube(2.0), primitives::make_cube(2.0));
+        target.geom.px.iter_mut().filter(|x| **x > 0.0).for_each(|x| *x += 5.0);
+        weigh(&mut source, 7);
+        weigh(&mut target, 3);
+        transfer_mesh_data(&source, &mut target, DataTransferFlags(DataTransferFlags::SKIN_WEIGHTS), Some(0.1));
+        let Some(AttrColumn::U16x4(bones)) = target.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(weights)) = target.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        for (v, x) in target.geom.px.iter().enumerate() {
+            assert_eq!(bones[v][0], if *x > 0.0 { 3 } else { 7 });
+            assert!((weights[v][0] - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn tri_spatial_index_bvh_matches_bruteforce_and_scales_sublinearly_at_near_and_far_distances() {
+        let dense = primitives::make_icosphere(1.0, 5); // 20,480 tris
+        let index = TriSpatialIndex::build(&dense.geom);
+        let queries = [
+            [0.01f32, -0.02, 1.02],
+            [0.5, 0.5, 0.5],
+            [60.0, -45.0, 30.0],
+        ];
+        for &q in &queries {
+            let (hit, tested) = index.nearest_counted(q, None);
+            let hit = hit.expect("nearest triangle must exist");
+            assert!(
+                tested < dense.geom.tri_count() / 25,
+                "TriSpatialIndex BVH must prune >96% of triangles for {q:?}, tested {tested} of {}",
+                dense.geom.tri_count()
+            );
+            let (got_d2, _) = index.tri_dist2(hit.tri, q);
+            let mut brute_d2 = f32::INFINITY;
+            for t in 0..dense.geom.tri_count() {
+                let (td2, _) = index.tri_dist2(t, q);
+                if td2 < brute_d2 {
+                    brute_d2 = td2;
+                }
+            }
+            assert!(
+                (got_d2 - brute_d2).abs() <= 1e-4 * brute_d2.max(1.0),
+                "BVH d2={got_d2} drifted from brute_d2={brute_d2} for {q:?}"
+            );
+        }
+    }
 }

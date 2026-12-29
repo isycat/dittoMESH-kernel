@@ -245,6 +245,17 @@ pub export fn dm_zig_catmull_clark_positions(
     }
 }
 
+/// Whether the triangle `a b c` is wound around `normal`.
+inline fn turns(px: [*]const f32, py: [*]const f32, pz: [*]const f32, a: u32, b: u32, c: u32, normal: [3]f32) bool {
+    const ux = px[b] - px[a];
+    const uy = py[b] - py[a];
+    const uz = pz[b] - pz[a];
+    const vx = px[c] - px[a];
+    const vy = py[c] - py[a];
+    const vz = pz[c] - pz[a];
+    return (uy * vz - uz * vy) * normal[0] + (uz * vx - ux * vz) * normal[1] + (ux * vy - uy * vx) * normal[2] > 0.0;
+}
+
 /// Ear-clipping triangulation for an arbitrary simple 3D n-gon (projected to its dominant Newell plane).
 /// Writes `(vert_count - 2) * 3` vertex indices to `out_tris` and returns triangle count.
 /// Uses caller-provided `scratch_ring` (`len >= vert_count`) for zero heap allocation.
@@ -268,14 +279,17 @@ pub export fn dm_zig_triangulate_ngon(
         return 1;
     }
     if (vert_count == 4) {
-        // Choose shorter diagonal for better quad triangle quality.
+        // The shorter diagonal gives the better triangles, but the one of a quad with a notch must start there.
         const a = poly_verts[0];
         const b = poly_verts[1];
         const c = poly_verts[2];
         const d = poly_verts[3];
         const d_ac = sqDist(px, py, pz, a, c);
         const d_bd = sqDist(px, py, pz, b, d);
-        if (d_ac <= d_bd) {
+        const normal = [3]f32{ nx, ny, nz };
+        const ac_fits = turns(px, py, pz, a, b, c, normal) and turns(px, py, pz, a, c, d, normal);
+        const bd_fits = turns(px, py, pz, a, b, d, normal) and turns(px, py, pz, b, c, d, normal);
+        if (if (ac_fits == bd_fits) d_ac <= d_bd else ac_fits) {
             out_tris[0] = a;
             out_tris[1] = b;
             out_tris[2] = c;

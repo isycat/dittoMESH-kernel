@@ -8,72 +8,19 @@
 //! - Edit Mode Self-Intersect (Boolean/Knife splitting selected faces against unselected faces)
 //! - Custom Split Normals Editing (`SetFromFaces`, `Average`, `Rotate`, `PointToTarget`, `Reset`).
 
-use std::collections::{HashMap, HashSet};
-
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use crate::bitset::BitSet;
 use crate::boolean::{self, BooleanOp};
+use crate::carry::Carry;
+use crate::det_hash::{DetHashMap, DetHashSet};
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
+use crate::edit_b5::{extract_polys, rebuild_from_polys};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
+use crate::pool::parallel_for;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
-
-fn rebuild_from_polys(
-    geom: &mut GeometryStore,
-    topo: &mut HalfEdgeMesh,
-    attrs: &mut AttributeStore,
-    pbvh: &mut Pbvh,
-    dirty: &mut DirtyTracker,
-    positions: Vec<[f32; 3]>,
-    polys: Vec<Vec<u32>>,
-) -> EditResult {
-    let mut ng = GeometryStore::with_capacity(positions.len(), polys.len() * 2);
-    for p in positions {
-        ng.push_vertex(p);
-    }
-    let mut offsets = Vec::with_capacity(polys.len() + 1);
-    let mut corners = Vec::new();
-    offsets.push(0);
-    for poly in &polys {
-        if poly.len() < 3 {
-            continue;
-        }
-        corners.extend_from_slice(poly);
-        offsets.push(corners.len() as u32);
-    }
-    let nt = HalfEdgeMesh::from_polygons(ng.vertex_count(), &offsets, &corners);
-    nt.extract_triangles(&mut ng);
-    ng.recompute_normals_full();
-    ng.recompute_aabb();
-    let res = EditResult {
-        vert_count: ng.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: ng.tri_count() as u32,
-    };
-    attrs.resize_domains(ng.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom = ng;
-    *topo = nt;
-    pbvh.invalidate();
-    dirty.mark_all_dirty(res.vert_count);
-    res
-}
-
-fn extract_polys(geom: &GeometryStore, topo: &HalfEdgeMesh) -> (Vec<[f32; 3]>, Vec<Vec<u32>>) {
-    let positions: Vec<[f32; 3]> = (0..geom.vertex_count())
-        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
-        .collect();
-    let mut polys = Vec::with_capacity(topo.live_face_count());
-    let mut ring = Vec::with_capacity(8);
-    for f in topo.face_alive.iter_ones() {
-        topo.face_vertices(f, &mut ring);
-        if ring.len() >= 3 {
-            polys.push(ring.clone());
-        }
-    }
-    (positions, polys)
-}
 
 #[inline]
 fn poly_normal(pos: &[[f32; 3]], poly: &[u32]) -> [f32; 3] {
@@ -107,8 +54,7 @@ pub fn vertex_slide(
     guide_dir: [f32; 3],
     clamp: bool,
 ) -> u32 {
-    let sel: Vec<u32> = attrs.vert_select.iter_ones().collect();
-    if sel.is_empty() {
+    if attrs.vert_select.iter_ones().next().is_none() {
         return 0;
     }
     if let Some(u) = undo {
@@ -119,56 +65,101 @@ pub fn vertex_slide(
             attrs: attrs.clone(),
         });
     }
+    let moves = vertex_slide_moves(geom, topo, attrs, factor, guide_dir, clamp);
+    let vc = geom.vertex_count();
+    for &(v, to) in &moves {
+        geom.set_vertex_pos(v, to);
+    }
 
-    let f = if clamp { factor.clamp(-1.0, 1.0) } else { factor };
-    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    pbvh.invalidate();
+    if moves.len() * 4 < vc {
+        let touched: Vec<u32> = moves.iter().map(|&(v, _)| v).collect();
+        geom.update_touched_vertices_local(&touched, dirty);
+    } else {
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        dirty.mark_all_dirty(vc as u32);
+    }
+    moves.len() as u32
+}
+
+/// Where [`vertex_slide`] puts each vertex that it moves.
+pub(crate) fn vertex_slide_moves(
+    geom: &GeometryStore,
+    topo: &HalfEdgeMesh,
+    attrs: &AttributeStore,
+    factor: f32,
+    guide_dir: [f32; 3],
+    clamp: bool,
+) -> Vec<(u32, [f32; 3])> {
+    let selected: Vec<u32> = attrs.vert_select.iter_ones().collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let vc = geom.vertex_count();
+    let mut slot_of = vec![u32::MAX; vc];
+    for (idx, &v) in selected.iter().enumerate() {
+        if (v as usize) < vc {
+            slot_of[v as usize] = idx as u32;
+        }
+    }
+
+    let glen = (guide_dir[0] * guide_dir[0] + guide_dir[1] * guide_dir[1] + guide_dir[2] * guide_dir[2]).sqrt();
+    let use_guide = glen > 1e-6;
+    let inv_glen = if use_guide { 1.0 / glen } else { 0.0 };
+    let mut best_target = vec![u32::MAX; selected.len()];
+    let mut best_dot = vec![f32::NEG_INFINITY; selected.len()];
+
     for e in topo.edge_alive.iter_ones() {
         let a = topo.edge_v0[e as usize];
         let b = topo.edge_v1[e as usize];
-        adj.entry(a).or_default().push(b);
-        adj.entry(b).or_default().push(a);
-    }
-
-    let orig_px = geom.px.clone();
-    let orig_py = geom.py.clone();
-    let orig_pz = geom.pz.clone();
-    let glen = (guide_dir[0] * guide_dir[0] + guide_dir[1] * guide_dir[1] + guide_dir[2] * guide_dir[2]).sqrt();
-    let g = if glen > 1e-6 { [guide_dir[0] / glen, guide_dir[1] / glen, guide_dir[2] / glen] } else { [0.0; 3] };
-
-    let mut moved = 0u32;
-    for v in sel {
-        let Some(nbrs) = adj.get(&v) else { continue; };
-        if nbrs.is_empty() { continue; }
-        let vu = v as usize;
-        let p = [orig_px[vu], orig_py[vu], orig_pz[vu]];
-        let target = if glen > 1e-6 {
-            let mut best = nbrs[0];
-            let mut best_dot = f32::NEG_INFINITY;
-            for &nb in nbrs {
-                let d = [orig_px[nb as usize] - p[0], orig_py[nb as usize] - p[1], orig_pz[nb as usize] - p[2]];
-                let dl = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-12);
-                let dot = (d[0] * g[0] + d[1] * g[1] + d[2] * g[2]) / dl;
-                if dot > best_dot {
-                    best_dot = dot;
-                    best = nb;
+        for (v, other) in [(a, b), (b, a)] {
+            let vu = v as usize;
+            if vu >= vc || (other as usize) >= vc {
+                continue;
+            }
+            let slot = slot_of[vu];
+            if slot == u32::MAX {
+                continue;
+            }
+            let si = slot as usize;
+            if !use_guide {
+                if best_target[si] == u32::MAX {
+                    best_target[si] = other;
+                }
+            } else {
+                let dx = geom.px[other as usize] - geom.px[vu];
+                let dy = geom.py[other as usize] - geom.py[vu];
+                let dz = geom.pz[other as usize] - geom.pz[vu];
+                let dl = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-12);
+                let dot = (dx * guide_dir[0] + dy * guide_dir[1] + dz * guide_dir[2]) * inv_glen / dl;
+                if dot > best_dot[si] {
+                    best_dot[si] = dot;
+                    best_target[si] = other;
                 }
             }
-            best
-        } else {
-            nbrs[0]
-        };
-        let tu = target as usize;
-        geom.px[vu] = p[0] + (orig_px[tu] - p[0]) * f;
-        geom.py[vu] = p[1] + (orig_py[tu] - p[1]) * f;
-        geom.pz[vu] = p[2] + (orig_pz[tu] - p[2]) * f;
-        moved += 1;
+        }
     }
 
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
-    pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
-    moved
+    let f = if clamp { factor.clamp(-1.0, 1.0) } else { factor };
+    let mut moves = Vec::with_capacity(selected.len());
+    for (si, &v) in selected.iter().enumerate() {
+        let target = best_target[si];
+        if target == u32::MAX {
+            continue;
+        }
+        let p = geom.vertex_pos(v);
+        let to = geom.vertex_pos(target);
+        moves.push((
+            v,
+            [
+                p[0] + (to[0] - p[0]) * f,
+                p[1] + (to[1] - p[1]) * f,
+                p[2] + (to[2] - p[2]) * f,
+            ],
+        ));
+    }
+    moves
 }
 
 /// Blender **`Alt+S` (Shrink/Fatten)**: displaces selected vertices along their normals with optional
@@ -184,7 +175,8 @@ pub fn shrink_fatten(
     offset_even: bool,
 ) -> u32 {
     let sel: Vec<u32> = attrs.vert_select.iter_ones().collect();
-    let targets: Vec<u32> = if sel.is_empty() { (0..geom.vertex_count() as u32).collect() } else { sel };
+    let vc = geom.vertex_count();
+    let targets: Vec<u32> = if sel.is_empty() { (0..vc as u32).collect() } else { sel };
     if targets.is_empty() {
         return 0;
     }
@@ -197,21 +189,35 @@ pub fn shrink_fatten(
         });
     }
 
-    let mut scale_per_v = vec![1.0f32; geom.vertex_count()];
+    let mut scale_per_v = vec![1.0f32; vc];
     if offset_even {
-        let (positions, polys) = extract_polys(geom, topo);
-        let mut dot_sum = vec![0.0f32; geom.vertex_count()];
-        let mut dot_cnt = vec![0u32; geom.vertex_count()];
-        for poly in &polys {
-            let fnm = poly_normal(&positions, poly);
-            for &v in poly {
+        let mut dot_sum = vec![0.0f32; vc];
+        let mut dot_cnt = vec![0u32; vc];
+        let mut ring = Vec::with_capacity(8);
+        for f in topo.face_alive.iter_ones() {
+            topo.face_vertices(f, &mut ring);
+            let n = ring.len();
+            if n < 3 {
+                continue;
+            }
+            let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..n {
+                let a = ring[i] as usize;
+                let b = ring[(i + 1) % n] as usize;
+                nx += (geom.py[a] - geom.py[b]) * (geom.pz[a] + geom.pz[b]);
+                ny += (geom.pz[a] - geom.pz[b]) * (geom.px[a] + geom.px[b]);
+                nz += (geom.px[a] - geom.px[b]) * (geom.py[a] + geom.py[b]);
+            }
+            let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+            let fnm = [nx / len, ny / len, nz / len];
+            for &v in &ring {
                 let vu = v as usize;
                 let d = (geom.nx[vu] * fnm[0] + geom.ny[vu] * fnm[1] + geom.nz[vu] * fnm[2]).abs();
                 dot_sum[vu] += d;
                 dot_cnt[vu] += 1;
             }
         }
-        for v in 0..geom.vertex_count() {
+        for v in 0..vc {
             if dot_cnt[v] > 0 {
                 let avg = (dot_sum[v] / dot_cnt[v] as f32).clamp(0.25, 1.0);
                 scale_per_v[v] = 1.0 / avg;
@@ -227,10 +233,14 @@ pub fn shrink_fatten(
         geom.pz[vu] += geom.nz[vu] * d;
     }
 
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
     pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
+    if targets.len() * 4 < vc {
+        geom.update_touched_vertices_local(&targets, dirty);
+    } else {
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        dirty.mark_all_dirty(vc as u32);
+    }
     targets.len() as u32
 }
 
@@ -264,40 +274,84 @@ pub fn edit_smooth_vertices(
         });
     }
 
-    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); geom.vertex_count()];
+    let vc = geom.vertex_count();
+    let mut deg = vec![0u32; vc];
     for e in topo.edge_alive.iter_ones() {
         let a = topo.edge_v0[e as usize] as usize;
         let b = topo.edge_v1[e as usize] as usize;
-        if a < adj.len() && b < adj.len() {
-            adj[a].push(b as u32);
-            adj[b].push(a as u32);
+        if a < vc && b < vc {
+            deg[a] += 1;
+            deg[b] += 1;
+        }
+    }
+    let mut offsets = vec![0u32; vc + 1];
+    for v in 0..vc {
+        offsets[v + 1] = offsets[v] + deg[v];
+    }
+    let mut nbrs = vec![0u32; offsets[vc] as usize];
+    let mut cursor = offsets[..vc].to_vec();
+    for e in topo.edge_alive.iter_ones() {
+        let a = topo.edge_v0[e as usize] as usize;
+        let b = topo.edge_v1[e as usize] as usize;
+        if a < vc && b < vc {
+            nbrs[cursor[a] as usize] = b as u32;
+            cursor[a] += 1;
+            nbrs[cursor[b] as usize] = a as u32;
+            cursor[b] += 1;
         }
     }
 
     let f = factor.clamp(0.0, 1.0);
+    let mut ox = vec![0.0f32; vc];
+    let mut oy = vec![0.0f32; vc];
+    let mut oz = vec![0.0f32; vc];
     for _ in 0..iterations.max(1) {
-        let ox = geom.px.clone();
-        let oy = geom.py.clone();
-        let oz = geom.pz.clone();
-        for &v in &targets {
-            let vu = v as usize;
-            let nbrs = &adj[vu];
-            if nbrs.is_empty() { continue; }
-            let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
-            for &nb in nbrs {
-                let nu = nb as usize;
-                sx += ox[nu]; sy += oy[nu]; sz += oz[nu];
+        ox.copy_from_slice(&geom.px);
+        oy.copy_from_slice(&geom.py);
+        oz.copy_from_slice(&geom.pz);
+        let px_p = geom.px.as_mut_ptr() as usize;
+        let py_p = geom.py.as_mut_ptr() as usize;
+        let pz_p = geom.pz.as_mut_ptr() as usize;
+        let ox_r = &ox;
+        let oy_r = &oy;
+        let oz_r = &oz;
+        let off_r = &offsets;
+        let nbr_r = &nbrs;
+        let tgt_r = &targets;
+        parallel_for(tgt_r.len(), 2048, |s, e| unsafe {
+            let px = px_p as *mut f32;
+            let py = py_p as *mut f32;
+            let pz = pz_p as *mut f32;
+            for &v in &tgt_r[s..e] {
+                let vu = v as usize;
+                let a = off_r[vu] as usize;
+                let b = off_r[vu + 1] as usize;
+                let cnt = b - a;
+                if cnt == 0 {
+                    continue;
+                }
+                let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+                for &nb in &nbr_r[a..b] {
+                    let nu = nb as usize;
+                    sx += ox_r[nu];
+                    sy += oy_r[nu];
+                    sz += oz_r[nu];
+                }
+                let inv = 1.0 / cnt as f32;
+                if axes[0] { *px.add(vu) = ox_r[vu] + (sx * inv - ox_r[vu]) * f; }
+                if axes[1] { *py.add(vu) = oy_r[vu] + (sy * inv - oy_r[vu]) * f; }
+                if axes[2] { *pz.add(vu) = oz_r[vu] + (sz * inv - oz_r[vu]) * f; }
             }
-            let inv = 1.0 / nbrs.len() as f32;
-            if axes[0] { geom.px[vu] = ox[vu] + (sx * inv - ox[vu]) * f; }
-            if axes[1] { geom.py[vu] = oy[vu] + (sy * inv - oy[vu]) * f; }
-            if axes[2] { geom.pz[vu] = oz[vu] + (sz * inv - oz[vu]) * f; }
-        }
+        });
     }
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
     pbvh.invalidate();
-    dirty.mark_all_dirty(geom.vertex_count() as u32);
+    if targets.len() * 4 < vc {
+        geom.update_touched_vertices_local(&targets, dirty);
+    } else {
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        dirty.mark_all_dirty(vc as u32);
+    }
     targets.len() as u32
 }
 
@@ -328,18 +382,41 @@ pub fn edit_laplacian_smooth(
     }
 
     let vc = geom.vertex_count();
-    let target_set: HashSet<usize> = targets.iter().map(|&v| v as usize).collect();
+    let partial = targets.len() * 4 < vc;
+    let target_bits = if partial {
+        let mut bs = BitSet::new(vc);
+        for &v in &targets {
+            bs.set(v as usize, true);
+        }
+        Some(bs)
+    } else {
+        None
+    };
     let vol_before = if preserve_volume { signed_mesh_volume(geom) } else { 0.0 };
 
-    for _ in 0..iterations.max(1) {
-        let mut w_sum = vec![0.0f32; vc];
-        let mut sx = vec![0.0f32; vc];
-        let mut sy = vec![0.0f32; vc];
-        let mut sz = vec![0.0f32; vc];
+    let mut w_sum = vec![0.0f32; vc];
+    let mut sx = vec![0.0f32; vc];
+    let mut sy = vec![0.0f32; vc];
+    let mut sz = vec![0.0f32; vc];
+    let step = (lambda * 0.5).clamp(-1.0, 1.0);
+    let tc = geom.tri_count();
 
-        for t in 0..geom.tri_count() {
+    for iter in 0..iterations.max(1) {
+        if iter > 0 {
+            w_sum.fill(0.0);
+            sx.fill(0.0);
+            sy.fill(0.0);
+            sz.fill(0.0);
+        }
+
+        for t in 0..tc {
             let tb = t * 3;
             let idx = [geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize];
+            if let Some(ref bs) = target_bits {
+                if !bs.get(idx[0]) && !bs.get(idx[1]) && !bs.get(idx[2]) {
+                    continue;
+                }
+            }
             let p = [
                 [geom.px[idx[0]], geom.py[idx[0]], geom.pz[idx[0]]],
                 [geom.px[idx[1]], geom.py[idx[1]], geom.pz[idx[1]]],
@@ -368,15 +445,28 @@ pub fn edit_laplacian_smooth(
             }
         }
 
-        let step = (lambda * 0.5).clamp(-1.0, 1.0);
-        for &vu in &target_set {
-            if w_sum[vu] > 1e-6 {
-                let inv = 1.0 / w_sum[vu];
-                geom.px[vu] += (sx[vu] * inv - geom.px[vu]) * step;
-                geom.py[vu] += (sy[vu] * inv - geom.py[vu]) * step;
-                geom.pz[vu] += (sz[vu] * inv - geom.pz[vu]) * step;
+        let px_p = geom.px.as_mut_ptr() as usize;
+        let py_p = geom.py.as_mut_ptr() as usize;
+        let pz_p = geom.pz.as_mut_ptr() as usize;
+        let w_r = &w_sum;
+        let sx_r = &sx;
+        let sy_r = &sy;
+        let sz_r = &sz;
+        let tgt_r = &targets;
+        parallel_for(tgt_r.len(), 2048, |s, e| unsafe {
+            let px = px_p as *mut f32;
+            let py = py_p as *mut f32;
+            let pz = pz_p as *mut f32;
+            for &v in &tgt_r[s..e] {
+                let vu = v as usize;
+                if w_r[vu] > 1e-6 {
+                    let inv = 1.0 / w_r[vu];
+                    *px.add(vu) += (sx_r[vu] * inv - *px.add(vu)) * step;
+                    *py.add(vu) += (sy_r[vu] * inv - *py.add(vu)) * step;
+                    *pz.add(vu) += (sz_r[vu] * inv - *pz.add(vu)) * step;
+                }
             }
-        }
+        });
     }
 
     if preserve_volume && vol_before.abs() > 1e-6 {
@@ -384,7 +474,8 @@ pub fn edit_laplacian_smooth(
         if vol_after.abs() > 1e-6 && (vol_before / vol_after) > 0.0 {
             let s = (vol_before / vol_after).cbrt().clamp(0.5, 2.0);
             let c = geom.recompute_aabb().center();
-            for &vu in &target_set {
+            for &v in &targets {
+                let vu = v as usize;
                 geom.px[vu] = c[0] + (geom.px[vu] - c[0]) * s;
                 geom.py[vu] = c[1] + (geom.py[vu] - c[1]) * s;
                 geom.pz[vu] = c[2] + (geom.pz[vu] - c[2]) * s;
@@ -392,10 +483,14 @@ pub fn edit_laplacian_smooth(
         }
     }
 
-    geom.recompute_normals_full();
-    geom.recompute_aabb();
     pbvh.invalidate();
-    dirty.mark_all_dirty(vc as u32);
+    if partial {
+        geom.update_touched_vertices_local(&targets, dirty);
+    } else {
+        geom.recompute_normals_full();
+        geom.recompute_aabb();
+        dirty.mark_all_dirty(vc as u32);
+    }
     targets.len() as u32
 }
 
@@ -429,7 +524,7 @@ pub fn offset_edge_loop_slide(
     undo: Option<&mut UndoStack>,
     factor: f32,
 ) -> EditResult {
-    let sel_edges: HashSet<(u32, u32)> = attrs
+    let sel_edges: DetHashSet<(u32, u32)> = attrs
         .edge_select
         .iter_ones()
         .filter_map(|e| {
@@ -461,20 +556,23 @@ pub fn offset_edge_loop_slide(
     }
 
     let t = factor.clamp(0.05, 0.95);
-    let (mut positions, polys) = extract_polys(geom, topo);
-    let mut split_cache: HashMap<(u32, u32), u32> = HashMap::new();
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
+    let mut split_cache: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     let mut get_split = |positions: &mut Vec<[f32; 3]>, from: u32, to: u32| -> u32 {
         *split_cache.entry((from, to)).or_insert_with(|| {
             let a = positions[from as usize];
             let b = positions[to as usize];
             let id = positions.len() as u32;
             positions.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+            carry.vert_between(id, from, to, t);
             id
         })
     };
 
     let mut new_polys = Vec::with_capacity(polys.len() * 2);
-    for poly in polys {
+    for (poly, f) in polys.into_iter().zip(faces) {
         let n = poly.len();
         if n == 4 {
             let mut hit_side = None;
@@ -496,13 +594,16 @@ pub fn offset_edge_loop_slide(
                 let mb = get_split(&mut positions, b, c);
                 new_polys.push(vec![a, b, mb, ma]);
                 new_polys.push(vec![ma, mb, c, d]);
+                from.extend([f, f]);
                 continue;
             }
         }
         new_polys.push(poly);
+        from.push(f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, new_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, new_polys, carry)
 }
 
 // ============================================================================
@@ -528,25 +629,29 @@ pub fn edit_solidify_faces(
         });
     }
 
-    let (mut positions, polys) = extract_polys(geom, topo);
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
     let has_sel = attrs.face_select.count_ones() > 0;
     let mut target_faces = Vec::new();
     let mut other_faces = Vec::new();
-    for (fi, poly) in polys.into_iter().enumerate() {
-        if !has_sel || attrs.face_select.get(fi) {
-            target_faces.push(poly);
+    for (poly, f) in polys.into_iter().zip(faces) {
+        if !has_sel || attrs.face_select.get(f as usize) {
+            target_faces.push((poly, f));
         } else {
             other_faces.push(poly);
+            from.push(f);
         }
     }
     if target_faces.is_empty() {
-        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces);
+        carry.faces_from(from);
+        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces, carry);
     }
 
     // Collect boundary edges of target region & duplicate target vertices.
-    let mut edge_cnt: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut used_verts = HashSet::new();
-    for poly in &target_faces {
+    let mut edge_cnt: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+    let mut used_verts: DetHashSet<u32> = DetHashSet::default();
+    for (poly, _) in &target_faces {
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
@@ -556,7 +661,7 @@ pub fn edit_solidify_faces(
         }
     }
 
-    let mut dup_map: HashMap<u32, u32> = HashMap::new();
+    let mut dup_map: DetHashMap<u32, u32> = DetHashMap::default();
     for &v in &used_verts {
         let vu = v as usize;
         let id = positions.len() as u32;
@@ -565,11 +670,12 @@ pub fn edit_solidify_faces(
             positions[vu][1] + geom.ny[vu] * thickness,
             positions[vu][2] + geom.nz[vu] * thickness,
         ]);
+        carry.vert(id, &[(v, 1.0)]);
         dup_map.insert(v, id);
     }
 
     let mut out_polys = other_faces;
-    for poly in &target_faces {
+    for (poly, f) in &target_faces {
         // Original face (reversed if thickness > 0 so normals point outward)
         let mut orig = poly.clone();
         if thickness > 0.0 {
@@ -597,9 +703,11 @@ pub fn edit_solidify_faces(
                 }
             }
         }
+        from.resize(out_polys.len(), *f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
 }
 
 /// Blender Edit Mode **Wireframe Faces**: replaces selected (or all) faces with hollow beveled frames
@@ -623,15 +731,18 @@ pub fn edit_wireframe_faces(
         });
     }
 
-    let (mut positions, polys) = extract_polys(geom, topo);
+    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut carry = Carry::new(geom, Some(topo), attrs);
+    let mut from = Vec::with_capacity(faces.len());
     let has_sel = attrs.face_select.count_ones() > 0;
     let mut out_polys = Vec::new();
     let inset_t = thickness.clamp(0.02, 0.45);
     let half_d = depth * 0.5;
 
-    for (fi, poly) in polys.into_iter().enumerate() {
-        if has_sel && !attrs.face_select.get(fi) {
+    for (poly, f) in polys.into_iter().zip(faces) {
+        if has_sel && !attrs.face_select.get(f as usize) {
             out_polys.push(poly);
+            from.push(f);
             continue;
         }
         let n = poly.len();
@@ -661,6 +772,10 @@ pub fn edit_wireframe_faces(
             positions.push([p[0] - fnm[0] * half_d, p[1] - fnm[1] * half_d, p[2] - fnm[2] * half_d]);
             let ib = positions.len() as u32;
             positions.push([inp[0] - fnm[0] * half_d, inp[1] - fnm[1] * half_d, inp[2] - fnm[2] * half_d]);
+            let inner: Vec<(u32, f32)> = poly.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })).collect();
+            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner), (ob, &[(v, 1.0)]), (ib, &inner)] {
+                carry.vert(id, parts);
+            }
             outer_top.push(ot);
             inner_top.push(it);
             outer_bot.push(ob);
@@ -680,9 +795,11 @@ pub fn edit_wireframe_faces(
                 out_polys.push(vec![outer_top[j], outer_top[i], outer_bot[i], outer_bot[j]]);
             }
         }
+        from.resize(out_polys.len(), f);
     }
 
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys)
+    carry.faces_from(from);
+    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
 }
 
 // ============================================================================
@@ -710,6 +827,23 @@ pub fn edit_intersect_boolean(
         };
     }
 
+    // The selected faces are cut by the rest.
+    let mut rest = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
+    let mut place: DetHashMap<u32, u32> = DetHashMap::default();
+    let mut chosen = Vec::new();
+    for (t, tri) in geom.tri_indices.chunks_exact(3).enumerate() {
+        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
+        if attrs.face_select.get(f as usize) {
+            chosen.push(t as u32);
+        } else {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|v| *place.entry(v).or_insert_with(|| rest.push_vertex(geom.vertex_pos(v))));
+            rest.push_triangle(a, b, c, rest.tri_count() as u32);
+        }
+    }
+    if rest.tri_count() == 0 {
+        return EditResult::of(geom, topo);
+    }
+
     if let Some(u) = undo {
         u.push(UndoEntry::FullSnapshot {
             label: "Edit Intersect Boolean",
@@ -719,56 +853,8 @@ pub fn edit_intersect_boolean(
         });
     }
 
-    let mut geom_a = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
-    let mut geom_b = GeometryStore::with_capacity(geom.vertex_count(), geom.tri_count());
-    let mut map_a: HashMap<u32, u32> = HashMap::new();
-    let mut map_b: HashMap<u32, u32> = HashMap::new();
-
-    for t in 0..geom.tri_count() {
-        let f = geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-        let tb = t * 3;
-        let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-        if attrs.face_select.get(f as usize) {
-            let mut nt = [0u32; 3];
-            for k in 0..3 {
-                let ov = tri[k];
-                nt[k] = *map_a.entry(ov).or_insert_with(|| {
-                    geom_a.push_vertex([geom.px[ov as usize], geom.py[ov as usize], geom.pz[ov as usize]])
-                });
-            }
-            let fi = geom_a.tri_count() as u32;
-            geom_a.push_triangle(nt[0], nt[1], nt[2], fi);
-        } else {
-            let mut nt = [0u32; 3];
-            for k in 0..3 {
-                let ov = tri[k];
-                nt[k] = *map_b.entry(ov).or_insert_with(|| {
-                    geom_b.push_vertex([geom.px[ov as usize], geom.py[ov as usize], geom.pz[ov as usize]])
-                });
-            }
-            let fi = geom_b.tri_count() as u32;
-            geom_b.push_triangle(nt[0], nt[1], nt[2], fi);
-        }
-    }
-    geom_a.recompute_normals_full();
-    geom_a.recompute_aabb();
-    geom_b.recompute_normals_full();
-    geom_b.recompute_aabb();
-
-    let mut tmp_topo = None;
-    let mut tmp_attrs = AttributeStore::default();
-    let mut tmp_pbvh = Pbvh::new();
-    let mut tmp_dirty = DirtyTracker::new();
-    boolean::mesh_boolean(&mut geom_a, &mut tmp_topo, &mut tmp_attrs, &mut tmp_pbvh, &mut tmp_dirty, None, &geom_b, op);
-    let nt = HalfEdgeMesh::from_triangles(geom_a.vertex_count(), &geom_a.tri_indices);
-    let res = EditResult {
-        vert_count: geom_a.vertex_count() as u32,
-        edge_count: nt.live_edge_count() as u32,
-        face_count: nt.live_face_count() as u32,
-        tri_count: geom_a.tri_count() as u32,
-    };
-    attrs.resize_domains(geom_a.vertex_count(), nt.total_edge_slots(), nt.total_face_slots(), nt.total_corner_slots());
-    *geom = geom_a;
+    let (ng, nt, res) = boolean::combine(geom, Some(topo), attrs, Some(&chosen), &rest, op);
+    *geom = ng;
     *topo = nt;
     pbvh.invalidate();
     dirty.mark_all_dirty(res.vert_count);
@@ -938,4 +1024,60 @@ pub fn edit_custom_normals(
     );
     dirty.mark_all_dirty(vc as u32);
     cc as u32
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    use super::*;
+    use crate::primitives::make_icosphere;
+    use crate::selection::SelectionDomain;
+
+    #[test]
+    fn edit_smooth_and_laplacian_relax_spiked_vertices_full_and_partial() {
+        let mut mesh = make_icosphere(1.0, 2);
+        mesh.ensure_topology();
+        let spike_v = 0usize;
+        mesh.geom.px[spike_v] *= 1.6;
+        mesh.geom.py[spike_v] *= 1.6;
+        mesh.geom.pz[spike_v] *= 1.6;
+        let spiked_r = (mesh.geom.px[spike_v].powi(2) + mesh.geom.py[spike_v].powi(2) + mesh.geom.pz[spike_v].powi(2)).sqrt();
+
+        // Partial selection: only spike_v moves under edit_smooth_vertices.
+        let untouched_pos = mesh.geom.vertex_pos(10);
+        mesh.select_all(SelectionDomain::Vertex, false);
+        mesh.attrs.vert_select.set(spike_v, true);
+        let moved = edit_smooth_vertices(
+            &mut mesh.geom,
+            mesh.topo.as_ref().unwrap(),
+            &mesh.attrs,
+            &mut mesh.pbvh,
+            &mut mesh.dirty,
+            None,
+            0.5,
+            2,
+            [true, true, true],
+        );
+        assert_eq!(moved, 1);
+        let relaxed_r = (mesh.geom.px[spike_v].powi(2) + mesh.geom.py[spike_v].powi(2) + mesh.geom.pz[spike_v].powi(2)).sqrt();
+        assert!(relaxed_r < spiked_r - 0.1, "spike must relax inward: {spiked_r} -> {relaxed_r}");
+        assert_eq!(mesh.geom.vertex_pos(10), untouched_pos, "unselected vertex must stay fixed");
+
+        // Full mesh Laplacian smooth with volume preservation.
+        let vol0 = signed_mesh_volume(&mesh.geom);
+        mesh.select_all(SelectionDomain::Vertex, false);
+        let all_moved = edit_laplacian_smooth(
+            &mut mesh.geom,
+            mesh.topo.as_ref().unwrap(),
+            &mesh.attrs,
+            &mut mesh.pbvh,
+            &mut mesh.dirty,
+            None,
+            0.5,
+            3,
+            true,
+        );
+        assert_eq!(all_moved as usize, mesh.geom.vertex_count());
+        let vol1 = signed_mesh_volume(&mesh.geom);
+        assert!((vol1 - vol0).abs() < vol0.abs() * 0.02, "volume must be preserved: {vol0} -> {vol1}");
+    }
 }

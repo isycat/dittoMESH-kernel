@@ -5,13 +5,15 @@
 //! (including negative / overdriven values), mute toggles, mask-aware recording, merge-down,
 //! bake-to-base, and parallel evaluation directly into `GeometryStore`.
 
-use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::attr::{AttrColumn, AttrDomain, AttributeStore};
 use crate::dirty::DirtyTracker;
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SculptLayer {
     pub name: String,
     pub strength: f32,
@@ -21,7 +23,7 @@ pub struct SculptLayer {
     pub dz: Vec<f32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SculptLayerStack {
     pub base_px: Vec<f32>,
     pub base_py: Vec<f32>,
@@ -30,9 +32,23 @@ pub struct SculptLayerStack {
     pub active_layer: Option<usize>,
 }
 
+impl SculptLayer {
+    /// Whether the layer shows on the mesh, with offsets for all `count` vertices.
+    fn shows(&self, count: usize) -> bool {
+        // Offsets are found by dividing by the strength, so next to nothing counts as nothing.
+        !self.muted && self.strength.is_finite() && self.strength.abs() >= 1e-4 && [&self.dx, &self.dy, &self.dz].iter().all(|d| d.len() == count)
+    }
+}
+
 impl SculptLayerStack {
     pub fn is_active(&self) -> bool {
-        !self.base_px.is_empty()
+        !self.layers.is_empty()
+    }
+
+    /// Whether the layers have a value for each vertex of the mesh. If an operation has changed the
+    /// topology since, they describe a mesh that is gone.
+    pub fn fits(&self, geom: &GeometryStore) -> bool {
+        self.is_active() && [&self.base_px, &self.base_py, &self.base_pz].iter().all(|base| base.len() == geom.vertex_count())
     }
 
     pub fn init_base(&mut self, geom: &GeometryStore) {
@@ -41,10 +57,13 @@ impl SculptLayerStack {
         self.base_pz = geom.pz.clone();
     }
 
-    /// Creates a new empty sculpt layer and selects it as the active recording layer.
+    /// Creates a new empty sculpt layer and selects it as the active recording layer. What was sculpted
+    /// before stays where it was.
     pub fn add_layer(&mut self, name: impl Into<String>, geom: &GeometryStore) -> usize {
         let vc = geom.vertex_count();
-        if self.base_px.len() != vc {
+        if self.fits(geom) {
+            self.record_current_to_active(geom);
+        } else {
             self.init_base(geom);
             self.layers.clear();
         }
@@ -82,55 +101,72 @@ impl SculptLayerStack {
         }
     }
 
-    /// Commits deltas sculpted into `geom` since the last evaluation into the active recording layer!
+    /// Commits what was sculpted into `geom` since the last evaluation into the active layer. If that
+    /// one is hidden or there is none, it goes into the base, so that it stays on the mesh.
     pub fn record_current_to_active(&mut self, geom: &GeometryStore) -> bool {
-        let Some(active) = self.active_layer else { return false; };
-        let vc = geom.vertex_count();
-        if self.base_px.len() != vc
-            || self.base_py.len() != vc
-            || self.base_pz.len() != vc
-            || active >= self.layers.len()
-        {
+        if !self.fits(geom) {
             return false;
         }
-        // Compute contribution of all OTHER unmuted layers so we isolate the active layer's delta!
-        let mut other_x = self.base_px.clone();
-        let mut other_y = self.base_py.clone();
-        let mut other_z = self.base_pz.clone();
-        for (i, l) in self.layers.iter().enumerate() {
-            if i == active
-                || l.muted
-                || !l.strength.is_finite()
-                || l.strength.abs() < 1e-7
-                || l.dx.len() != vc
-                || l.dy.len() != vc
-                || l.dz.len() != vc
-            {
-                continue;
+        let vc = geom.vertex_count();
+        let target = self.active_layer.filter(|&at| self.layers.get(at).is_some_and(|layer| layer.shows(vc)));
+        let inv_strength = 1.0 / target.map_or(1.0, |at| self.layers[at].strength);
+
+        // Snapshot raw pointers to all visible layers once so `parallel_for` runs zero-alloc in registers.
+        let shown_layers: Vec<(usize, usize, usize, f32)> = self
+            .layers
+            .iter()
+            .filter(|layer| layer.shows(vc))
+            .map(|layer| (layer.dx.as_ptr() as usize, layer.dy.as_ptr() as usize, layer.dz.as_ptr() as usize, layer.strength))
+            .collect();
+        let base_ptrs = (
+            self.base_px.as_ptr() as usize,
+            self.base_py.as_ptr() as usize,
+            self.base_pz.as_ptr() as usize,
+        );
+        let (dst_x_p, dst_y_p, dst_z_p) = match target {
+            Some(at) => {
+                let l = &mut self.layers[at];
+                (l.dx.as_mut_ptr() as usize, l.dy.as_mut_ptr() as usize, l.dz.as_mut_ptr() as usize)
             }
-            let s = l.strength;
-            for v in 0..vc {
-                other_x[v] += l.dx[v] * s;
-                other_y[v] += l.dy[v] * s;
-                other_z[v] += l.dz[v] * s;
-            }
-        }
-        let layer = &mut self.layers[active];
-        if layer.dx.len() != vc || layer.dy.len() != vc || layer.dz.len() != vc {
-            layer.dx.resize(vc, 0.0);
-            layer.dy.resize(vc, 0.0);
-            layer.dz.resize(vc, 0.0);
-        }
-        let inv_s = if layer.strength.is_finite() && layer.strength.abs() > 1e-6 {
-            1.0 / layer.strength
-        } else {
-            1.0
+            None => (
+                self.base_px.as_mut_ptr() as usize,
+                self.base_py.as_mut_ptr() as usize,
+                self.base_pz.as_mut_ptr() as usize,
+            ),
         };
-        for v in 0..vc {
-            layer.dx[v] = (geom.px[v] - other_x[v]) * inv_s;
-            layer.dy[v] = (geom.py[v] - other_y[v]) * inv_s;
-            layer.dz[v] = (geom.pz[v] - other_z[v]) * inv_s;
-        }
+        let now_x = &geom.px;
+        let now_y = &geom.py;
+        let now_z = &geom.pz;
+        let layers_ref = &shown_layers;
+
+        parallel_for(vc, 4096, |beg, end| unsafe {
+            let bx = base_ptrs.0 as *const f32;
+            let by = base_ptrs.1 as *const f32;
+            let bz = base_ptrs.2 as *const f32;
+            let dx_out = dst_x_p as *mut f32;
+            let dy_out = dst_y_p as *mut f32;
+            let dz_out = dst_z_p as *mut f32;
+            for v in beg..end {
+                let mut sx = *bx.add(v);
+                let mut sy = *by.add(v);
+                let mut sz = *bz.add(v);
+                for &(lx_p, ly_p, lz_p, s) in layers_ref {
+                    sx += *(lx_p as *const f32).add(v) * s;
+                    sy += *(ly_p as *const f32).add(v) * s;
+                    sz += *(lz_p as *const f32).add(v) * s;
+                }
+                // Vertices that did not move keep their exact offsets, however weak the layer is.
+                if now_x[v] != sx {
+                    *dx_out.add(v) += (now_x[v] - sx) * inv_strength;
+                }
+                if now_y[v] != sy {
+                    *dy_out.add(v) += (now_y[v] - sy) * inv_strength;
+                }
+                if now_z[v] != sz {
+                    *dz_out.add(v) += (now_z[v] - sz) * inv_strength;
+                }
+            }
+        });
         true
     }
 
@@ -191,37 +227,29 @@ impl SculptLayerStack {
         true
     }
 
-    /// Merges layer `idx` into `idx - 1` (or into base if `idx == 0`) with its current strength.
+    /// Merges layer `idx` into `idx - 1`, or into the base if `idx == 0`, with its current strength. The
+    /// mesh keeps its look: a hidden layer adds nothing, and one that lies on a hidden layer replaces it.
     pub fn merge_down(&mut self, idx: usize) -> bool {
         if idx >= self.layers.len() {
             return false;
         }
-        let l = self.layers.remove(idx);
-        let vc = self.base_px.len().min(self.base_py.len()).min(self.base_pz.len());
-        let l_ok = l.dx.len() >= vc && l.dy.len() >= vc && l.dz.len() >= vc;
-        if l_ok && !l.muted && l.strength.is_finite() && l.strength.abs() > 1e-7 {
-            let s = l.strength;
-            if idx == 0 {
-                for v in 0..vc {
-                    self.base_px[v] += l.dx[v] * s;
-                    self.base_py[v] += l.dy[v] * s;
-                    self.base_pz[v] += l.dz[v] * s;
+        let vc = self.base_px.len();
+        let layer = self.layers.remove(idx);
+        if layer.shows(vc) {
+            let below = idx.checked_sub(1).map(|at| &mut self.layers[at]);
+            let (into, strength) = match below {
+                None => ([&mut self.base_px, &mut self.base_py, &mut self.base_pz], 1.0),
+                Some(below) => {
+                    if !below.shows(vc) {
+                        (below.muted, below.strength) = (false, layer.strength);
+                        [&mut below.dx, &mut below.dy, &mut below.dz].into_iter().for_each(|d| *d = vec![0.0; vc]);
+                    }
+                    ([&mut below.dx, &mut below.dy, &mut below.dz], below.strength)
                 }
-            } else {
-                let target = &mut self.layers[idx - 1];
-                if target.dx.len() < vc { target.dx.resize(vc, 0.0); }
-                if target.dy.len() < vc { target.dy.resize(vc, 0.0); }
-                if target.dz.len() < vc { target.dz.resize(vc, 0.0); }
-                let inv_t = if target.strength.is_finite() && target.strength.abs() > 1e-6 {
-                    1.0 / target.strength
-                } else {
-                    1.0
-                };
-                for v in 0..vc {
-                    target.dx[v] += l.dx[v] * s * inv_t;
-                    target.dy[v] += l.dy[v] * s * inv_t;
-                    target.dz[v] += l.dz[v] * s * inv_t;
-                }
+            };
+            let ratio = layer.strength / strength;
+            for (into, offsets) in into.into_iter().zip([&layer.dx, &layer.dy, &layer.dz]) {
+                into.iter_mut().zip(offsets).for_each(|(into, offset)| *into += offset * ratio);
             }
         }
         self.active_layer = if self.layers.is_empty() {
@@ -247,13 +275,7 @@ impl SculptLayerStack {
         geom.pz.copy_from_slice(&self.base_pz);
 
         for l in &self.layers {
-            if l.muted
-                || !l.strength.is_finite()
-                || l.strength.abs() < 1e-7
-                || l.dx.len() != vc
-                || l.dy.len() != vc
-                || l.dz.len() != vc
-            {
+            if !l.shows(vc) {
                 continue;
             }
             let s = l.strength;
@@ -285,8 +307,9 @@ impl SculptLayerStack {
         true
     }
 
-    /// Bakes all unmuted layers permanently into Base and clears the layer stack.
+    /// Bakes all unmuted layers, and what was sculpted since, permanently into Base and clears the layer stack.
     pub fn bake_all(&mut self, geom: &mut GeometryStore, pbvh: &mut Pbvh, dirty: &mut DirtyTracker) -> bool {
+        self.record_current_to_active(geom);
         if !self.evaluate(geom, pbvh, dirty) {
             return false;
         }
@@ -311,37 +334,47 @@ pub fn mask_by_cavity(
 ) -> u32 {
     let vc = geom.vertex_count();
     geom.ensure_adjacency();
-    let adj = geom.adjacency.clone();
+    let geom_ref: &GeometryStore = geom;
     let mask = attrs.ensure_sculpt_mask(vc);
-    let mut non_zero = 0u32;
-    for v in 0..vc {
-        let nbs = adj.neighbors_of(v as u32);
-        if nbs.is_empty() {
-            mask[v] = 0.0;
-            continue;
+    let mask_p = mask.as_mut_ptr() as usize;
+    let non_zero = AtomicU32::new(0);
+    parallel_for(vc, 2048, |beg, end| {
+        let out = unsafe { std::slice::from_raw_parts_mut((mask_p as *mut f32).add(beg), end - beg) };
+        let mut local_nz = 0u32;
+        for local in 0..(end - beg) {
+            let v = beg + local;
+            let nbs = geom_ref.adjacency.neighbors_of(v as u32);
+            if nbs.is_empty() {
+                out[local] = 0.0;
+                continue;
+            }
+            let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
+            for &nb in nbs {
+                let nu = nb as usize;
+                sx += geom_ref.px[nu];
+                sy += geom_ref.py[nu];
+                sz += geom_ref.pz[nu];
+            }
+            let inv = 1.0 / nbs.len() as f32;
+            let lx = sx * inv - geom_ref.px[v];
+            let ly = sy * inv - geom_ref.py[v];
+            let lz = sz * inv - geom_ref.pz[v];
+            let curv = (lx * geom_ref.nx[v] + ly * geom_ref.ny[v] + lz * geom_ref.nz[v]) * factor;
+            let mut m = curv.clamp(0.0, 1.0);
+            if invert {
+                m = 1.0 - m;
+            }
+            out[local] = m;
+            if m > 1e-4 {
+                local_nz += 1;
+            }
         }
-        let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
-        for &nb in nbs {
-            sx += geom.px[nb as usize];
-            sy += geom.py[nb as usize];
-            sz += geom.pz[nb as usize];
+        if local_nz > 0 {
+            non_zero.fetch_add(local_nz, Ordering::Relaxed);
         }
-        let inv = 1.0 / nbs.len() as f32;
-        let lx = sx * inv - geom.px[v];
-        let ly = sy * inv - geom.py[v];
-        let lz = sz * inv - geom.pz[v];
-        let curv = (lx * geom.nx[v] + ly * geom.ny[v] + lz * geom.nz[v]) * factor;
-        let mut m = curv.clamp(0.0, 1.0);
-        if invert {
-            m = 1.0 - m;
-        }
-        mask[v] = m;
-        if m > 1e-4 {
-            non_zero += 1;
-        }
-    }
+    });
     dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
-    non_zero
+    non_zero.load(Ordering::Relaxed)
 }
 
 /// Procedural **Mask by Normal Direction** (masks vertices aligned with `dir` within `threshold_cos`).
@@ -357,43 +390,26 @@ pub fn mask_by_normal(
     let d = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
     let p = falloff_power.max(0.1);
     let mask = attrs.ensure_sculpt_mask(vc);
-    let mut non_zero = 0u32;
-    for v in 0..vc {
-        let dot = (geom.nx[v] * d[0] + geom.ny[v] * d[1] + geom.nz[v] * d[2]).clamp(0.0, 1.0);
-        let m = dot.powf(p);
-        mask[v] = m;
-        if m > 1e-4 {
-            non_zero += 1;
+    let mask_p = mask.as_mut_ptr() as usize;
+    let non_zero = AtomicU32::new(0);
+    parallel_for(vc, 4096, |beg, end| {
+        let out = unsafe { std::slice::from_raw_parts_mut((mask_p as *mut f32).add(beg), end - beg) };
+        let mut local_nz = 0u32;
+        for local in 0..(end - beg) {
+            let v = beg + local;
+            let dot = (geom.nx[v] * d[0] + geom.ny[v] * d[1] + geom.nz[v] * d[2]).clamp(0.0, 1.0);
+            let m = dot.powf(p);
+            out[local] = m;
+            if m > 1e-4 {
+                local_nz += 1;
+            }
         }
-    }
-    dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
-    non_zero
-}
-
-/// Procedural **Mask by Face Set**: sets mask to `value` on all vertices belonging to `face_set_id`.
-pub fn mask_by_face_set(
-    geom: &GeometryStore,
-    attrs: &mut AttributeStore,
-    dirty: &mut DirtyTracker,
-    face_set_id: i32,
-    value: f32,
-) -> u32 {
-    let vc = geom.vertex_count();
-    let fs: Vec<i32> = match attrs.get(AttrDomain::Vertex, semantic::FACE_SET) {
-        Some(AttrColumn::I32(v)) => v.clone(),
-        _ => return 0,
-    };
-    let mask = attrs.ensure_sculpt_mask(vc);
-    let val = value.clamp(0.0, 1.0);
-    let mut count = 0u32;
-    for (v, &id) in fs.iter().take(vc).enumerate() {
-        if id == face_set_id {
-            mask[v] = val;
-            count += 1;
+        if local_nz > 0 {
+            non_zero.fetch_add(local_nz, Ordering::Relaxed);
         }
-    }
+    });
     dirty.mark_attribute_dirty(crate::dirty::DirtyFlags::MASK, None);
-    count
+    non_zero.load(Ordering::Relaxed)
 }
 
 /// **Topology Rake**: slides interior vertices tangentially inside `(center, radius)` so mesh edges
@@ -434,83 +450,99 @@ pub fn sculpt_topology_rake(
         if hit_leaves.is_empty() {
             return 0;
         }
-        let mut updates: Vec<(usize, [f32; 3])> = Vec::new();
-        let mut touched_leaves = Vec::with_capacity(hit_leaves.len());
-        let mut dirty_ranges = Vec::with_capacity(hit_leaves.len());
+        let n_leaves = hit_leaves.len();
+        let mut leaf_updates: Vec<Vec<(usize, [f32; 3])>> = (0..n_leaves).map(|_| Vec::new()).collect();
+        let leaf_upd_p = leaf_updates.as_mut_ptr() as usize;
+        let hit_ref = &hit_leaves;
+        let pbvh_leaves = &pbvh.leaves;
+        let geom_ref: &GeometryStore = geom;
+        let clamped_strength = strength.clamp(0.0, 1.0);
+        let inv_radius = 1.0 / radius;
+
+        parallel_for(n_leaves, 1, |l_beg, l_end| {
+            for idx in l_beg..l_end {
+                let li = hit_ref[idx];
+                let leaf = pbvh_leaves[li as usize];
+                let s = leaf.vert_start as usize;
+                let e = s.saturating_add(leaf.vert_count as usize);
+                if e > vc {
+                    continue;
+                }
+                let out = unsafe { &mut *(leaf_upd_p as *mut Vec<(usize, [f32; 3])>).add(idx) };
+                for v in s..e {
+                    let dx = geom_ref.px[v] - center[0];
+                    let dy = geom_ref.py[v] - center[1];
+                    let dz = geom_ref.pz[v] - center[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let nbs = geom_ref.adjacency.neighbors_of(v as u32);
+                    if nbs.len() < 3 {
+                        continue;
+                    }
+                    let (mut wx, mut wy, mut wz, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    for &nb in nbs {
+                        let nu = nb as usize;
+                        if nu >= vc {
+                            continue;
+                        }
+                        let ex = geom_ref.px[nu] - geom_ref.px[v];
+                        let ey = geom_ref.py[nu] - geom_ref.py[v];
+                        let ez = geom_ref.pz[nu] - geom_ref.pz[v];
+                        let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-6);
+                        let align = ((ex * sd[0] + ey * sd[1] + ez * sd[2]) / el).abs();
+                        let wt = 0.25 + align;
+                        wx += geom_ref.px[nu] * wt;
+                        wy += geom_ref.py[nu] * wt;
+                        wz += geom_ref.pz[nu] * wt;
+                        wsum += wt;
+                    }
+                    if wsum <= 1e-8 {
+                        continue;
+                    }
+                    let mx = wx / wsum - geom_ref.px[v];
+                    let my = wy / wsum - geom_ref.py[v];
+                    let mz = wz / wsum - geom_ref.pz[v];
+                    let dot_n = mx * geom_ref.nx[v] + my * geom_ref.ny[v] + mz * geom_ref.nz[v];
+                    let tx = mx - geom_ref.nx[v] * dot_n;
+                    let ty = my - geom_ref.ny[v] * dot_n;
+                    let tz = mz - geom_ref.nz[v] * dot_n;
+
+                    let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
+                    let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                    let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
+                    if f > 0.0 {
+                        out.push((v, [geom_ref.px[v] + tx * f, geom_ref.py[v] + ty * f, geom_ref.pz[v] + tz * f]));
+                    }
+                }
+            }
+        });
+
+        let mut touched_leaves = Vec::with_capacity(n_leaves);
+        let mut dirty_ranges = Vec::with_capacity(n_leaves);
         let mut dirty_boundary_verts = Vec::new();
         let flags = crate::dirty::DirtyFlags::POSITIONS
             .union(crate::dirty::DirtyFlags::NORMALS)
             .union(crate::dirty::DirtyFlags::RENDER_PACKED);
-
-        for &li in &hit_leaves {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let e = s.saturating_add(leaf.vert_count as usize);
-            if e > vc {
+        let mut moved = 0u32;
+        for (idx, updates) in leaf_updates.into_iter().enumerate() {
+            if updates.is_empty() {
                 continue;
             }
-            let mut leaf_mod = 0u32;
-            for v in s..e {
-                let dx = geom.px[v] - center[0];
-                let dy = geom.py[v] - center[1];
-                let dz = geom.pz[v] - center[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 > r2 {
-                    continue;
-                }
-                let nbs = geom.adjacency.neighbors_of(v as u32);
-                if nbs.len() < 3 {
-                    continue;
-                }
-                let (mut wx, mut wy, mut wz, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                for &nb in nbs {
-                    let nu = nb as usize;
-                    if nu >= vc {
-                        continue;
-                    }
-                    let ex = geom.px[nu] - geom.px[v];
-                    let ey = geom.py[nu] - geom.py[v];
-                    let ez = geom.pz[nu] - geom.pz[v];
-                    let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-6);
-                    let align = ((ex * sd[0] + ey * sd[1] + ez * sd[2]) / el).abs();
-                    let wt = 0.25 + align;
-                    wx += geom.px[nu] * wt;
-                    wy += geom.py[nu] * wt;
-                    wz += geom.pz[nu] * wt;
-                    wsum += wt;
-                }
-                if wsum <= 1e-8 {
-                    continue;
-                }
-                let mx = wx / wsum - geom.px[v];
-                let my = wy / wsum - geom.py[v];
-                let mz = wz / wsum - geom.pz[v];
-                let dot_n = mx * geom.nx[v] + my * geom.ny[v] + mz * geom.nz[v];
-                let tx = mx - geom.nx[v] * dot_n;
-                let ty = my - geom.ny[v] * dot_n;
-                let tz = mz - geom.nz[v] * dot_n;
-
-                let t = (1.0 - d2.sqrt() / radius).clamp(0.0, 1.0);
-                let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                let f = t * t * (3.0 - 2.0 * t) * strength.clamp(0.0, 1.0) * (1.0 - m);
-                if f > 0.0 {
-                    updates.push((v, [geom.px[v] + tx * f, geom.py[v] + ty * f, geom.pz[v] + tz * f]));
-                    leaf_mod += 1;
-                }
-            }
-            if leaf_mod > 0 {
-                touched_leaves.push(li);
-                dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
-                dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
-            }
-        }
-        let moved = updates.len() as u32;
-        if moved > 0 {
+            let li = hit_leaves[idx];
+            let leaf = pbvh.leaves[li as usize];
+            moved += updates.len() as u32;
             for (v, p) in updates {
                 geom.px[v] = p[0];
                 geom.py[v] = p[1];
                 geom.pz[v] = p[2];
             }
+            touched_leaves.push(li);
+            dirty_ranges.push(crate::dirty::DirtyRange::new(leaf.vert_start, leaf.vert_count));
+            dirty.mark_vertex_range(leaf.vert_start, leaf.vert_count, flags);
+        }
+        if moved > 0 {
             for &li in &touched_leaves {
                 let leaf = pbvh.leaves[li as usize];
                 let s = leaf.vert_start as usize;
@@ -533,7 +565,6 @@ pub fn sculpt_topology_rake(
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
             let boundary_ranges = geom.recompute_normals_for_ranges_with_boundary(
                 &dirty_ranges,
-                &[],
                 Some(&dirty_boundary_verts),
             );
             let nrm_flags = crate::dirty::DirtyFlags::NORMALS.union(crate::dirty::DirtyFlags::RENDER_PACKED);
@@ -544,56 +575,75 @@ pub fn sculpt_topology_rake(
         return moved;
     }
 
-    let adj = geom.adjacency.clone();
     let old_px = geom.px.clone();
     let old_py = geom.py.clone();
     let old_pz = geom.pz.clone();
+    let clamped_strength = strength.clamp(0.0, 1.0);
+    let inv_radius = 1.0 / radius;
+    let moved_atomic = AtomicU32::new(0);
+    let px_p = geom.px.as_mut_ptr() as usize;
+    let py_p = geom.py.as_mut_ptr() as usize;
+    let pz_p = geom.pz.as_mut_ptr() as usize;
+    let nx_r = &geom.nx;
+    let ny_r = &geom.ny;
+    let nz_r = &geom.nz;
+    let adj_r = &geom.adjacency;
+    let old_px_r = &old_px;
+    let old_py_r = &old_py;
+    let old_pz_r = &old_pz;
 
-    let mut moved = 0u32;
-    for v in 0..vc {
-        let dx = old_px[v] - center[0];
-        let dy = old_py[v] - center[1];
-        let dz = old_pz[v] - center[2];
-        let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 > r2 {
-            continue;
-        }
-        let nbs = adj.neighbors_of(v as u32);
-        if nbs.len() < 3 {
-            continue;
-        }
-        // Compute neighbor centroid weighted towards neighbors aligned with `sd`, then project onto tangent plane!
-        let (mut wx, mut wy, mut wz, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        for &nb in nbs {
-            let nu = nb as usize;
-            let ex = old_px[nu] - old_px[v];
-            let ey = old_py[nu] - old_py[v];
-            let ez = old_pz[nu] - old_pz[v];
-            let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-6);
-            let align = ((ex * sd[0] + ey * sd[1] + ez * sd[2]) / el).abs();
-            let wt = 0.25 + align;
-            wx += old_px[nu] * wt;
-            wy += old_py[nu] * wt;
-            wz += old_pz[nu] * wt;
-            wsum += wt;
-        }
-        let mx = wx / wsum - old_px[v];
-        let my = wy / wsum - old_py[v];
-        let mz = wz / wsum - old_pz[v];
-        // Strip normal component so Topology Rake preserves the sculpted surface silhouette!
-        let dot_n = mx * geom.nx[v] + my * geom.ny[v] + mz * geom.nz[v];
-        let tx = mx - geom.nx[v] * dot_n;
-        let ty = my - geom.ny[v] * dot_n;
-        let tz = mz - geom.nz[v] * dot_n;
+    parallel_for(vc, 2048, |beg, end| unsafe {
+        let px_out = px_p as *mut f32;
+        let py_out = py_p as *mut f32;
+        let pz_out = pz_p as *mut f32;
+        let mut local_moved = 0u32;
+        for v in beg..end {
+            let dx = old_px_r[v] - center[0];
+            let dy = old_py_r[v] - center[1];
+            let dz = old_pz_r[v] - center[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > r2 {
+                continue;
+            }
+            let nbs = adj_r.neighbors_of(v as u32);
+            if nbs.len() < 3 {
+                continue;
+            }
+            let (mut wx, mut wy, mut wz, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for &nb in nbs {
+                let nu = nb as usize;
+                let ex = old_px_r[nu] - old_px_r[v];
+                let ey = old_py_r[nu] - old_py_r[v];
+                let ez = old_pz_r[nu] - old_pz_r[v];
+                let el = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-6);
+                let align = ((ex * sd[0] + ey * sd[1] + ez * sd[2]) / el).abs();
+                let wt = 0.25 + align;
+                wx += old_px_r[nu] * wt;
+                wy += old_py_r[nu] * wt;
+                wz += old_pz_r[nu] * wt;
+                wsum += wt;
+            }
+            let mx = wx / wsum - old_px_r[v];
+            let my = wy / wsum - old_py_r[v];
+            let mz = wz / wsum - old_pz_r[v];
+            let dot_n = mx * nx_r[v] + my * ny_r[v] + mz * nz_r[v];
+            let tx = mx - nx_r[v] * dot_n;
+            let ty = my - ny_r[v] * dot_n;
+            let tz = mz - nz_r[v] * dot_n;
 
-        let t = (1.0 - d2.sqrt() / radius).clamp(0.0, 1.0);
-        let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-        let f = t * t * (3.0 - 2.0 * t) * strength.clamp(0.0, 1.0) * (1.0 - m);
-        geom.px[v] += tx * f;
-        geom.py[v] += ty * f;
-        geom.pz[v] += tz * f;
-        moved += 1;
-    }
+            let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
+            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+            let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
+            *px_out.add(v) += tx * f;
+            *py_out.add(v) += ty * f;
+            *pz_out.add(v) += tz * f;
+            local_moved += 1;
+        }
+        if local_moved > 0 {
+            moved_atomic.fetch_add(local_moved, Ordering::Relaxed);
+        }
+    });
+    let moved = moved_atomic.load(Ordering::Relaxed);
     if moved > 0 {
         geom.recompute_normals_full();
         pbvh.invalidate();
@@ -651,14 +701,30 @@ pub struct MeshAudit {
 }
 
 pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
-    use std::collections::HashMap;
     let tc = geom.tri_count();
-    let mut edge_use: HashMap<(u32, u32), u32> = HashMap::with_capacity(tc * 2);
-    let mut area = 0.0f32;
-    let mut vol6 = 0.0f32;
+    let vc = geom.vertex_count();
+    if tc == 0 {
+        return MeshAudit {
+            vertex_count: vc as u32,
+            tri_count: 0,
+            boundary_edges: 0,
+            non_manifold_edges: 0,
+            degenerate_tris: 0,
+            is_watertight: false,
+            surface_area: 0.0,
+            signed_volume: 0.0,
+        };
+    }
+
+    // Flat open-addressed u64 edge frequency table (zero SipHash overhead).
+    let cap = (tc * 4).next_power_of_two().max(64);
+    let mask = cap - 1;
+    let mut edge_keys = vec![u64::MAX; cap];
+    let mut edge_counts = vec![0u32; cap];
+    let mut area = 0.0f64;
+    let mut vol6 = 0.0f64;
     let mut degen = 0u32;
 
-    let vc = geom.vertex_count();
     for t in 0..tc {
         let tb = t * 3;
         let a = geom.tri_indices[tb];
@@ -669,8 +735,21 @@ pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
             continue;
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let k = if u < v { (u, v) } else { (v, u) };
-            *edge_use.entry(k).or_insert(0) += 1;
+            let (lo, hi) = if u < v { (u, v) } else { (v, u) };
+            let key = ((lo as u64) << 32) | (hi as u64);
+            let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
+            loop {
+                if edge_keys[slot] == u64::MAX {
+                    edge_keys[slot] = key;
+                    edge_counts[slot] = 1;
+                    break;
+                }
+                if edge_keys[slot] == key {
+                    edge_counts[slot] = edge_counts[slot].saturating_add(1);
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
         let pa = [geom.px[a as usize], geom.py[a as usize], geom.pz[a as usize]];
         let pb = [geom.px[b as usize], geom.py[b as usize], geom.pz[b as usize]];
@@ -682,14 +761,14 @@ pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
         if a_tri < 1e-10 {
             degen += 1;
         }
-        area += a_tri;
+        area += a_tri as f64;
         let bc = [pb[1] * pc[2] - pb[2] * pc[1], pb[2] * pc[0] - pb[0] * pc[2], pb[0] * pc[1] - pb[1] * pc[0]];
-        vol6 += pa[0] * bc[0] + pa[1] * bc[1] + pa[2] * bc[2];
+        vol6 += (pa[0] * bc[0] + pa[1] * bc[1] + pa[2] * bc[2]) as f64;
     }
 
     let mut boundary = 0u32;
     let mut non_manifold = 0u32;
-    for &cnt in edge_use.values() {
+    for &cnt in &edge_counts {
         if cnt == 1 {
             boundary += 1;
         } else if cnt > 2 {
@@ -698,14 +777,14 @@ pub fn audit_mesh(geom: &GeometryStore) -> MeshAudit {
     }
 
     MeshAudit {
-        vertex_count: geom.vertex_count() as u32,
+        vertex_count: vc as u32,
         tri_count: tc as u32,
         boundary_edges: boundary,
         non_manifold_edges: non_manifold,
         degenerate_tris: degen,
         is_watertight: boundary == 0 && non_manifold == 0 && tc > 0,
-        surface_area: area,
-        signed_volume: vol6 / 6.0,
+        surface_area: area as f32,
+        signed_volume: (vol6 / 6.0) as f32,
     }
 }
 
@@ -727,28 +806,15 @@ pub fn transfer_vertex_attribute(
         return false;
     }
 
-    // Nearest-vertex mapping (parallelized across target vertices!).
+    // Exact O((tvc + svc) log svc) parallel nearest-vertex mapping via balanced 3D KD-tree.
+    let tree = crate::weight_paint::VertexKdTree::build(source_geom);
     let mut nearest = vec![0u32; tvc];
     let n_p = nearest.as_mut_ptr() as usize;
     parallel_for(tvc, 256, |beg, end| unsafe {
         let out = n_p as *mut u32;
         for tv in beg..end {
-            let x = target_geom.px[tv];
-            let y = target_geom.py[tv];
-            let z = target_geom.pz[tv];
-            let mut best = 0u32;
-            let mut bd2 = f32::INFINITY;
-            for sv in 0..svc {
-                let dx = source_geom.px[sv] - x;
-                let dy = source_geom.py[sv] - y;
-                let dz = source_geom.pz[sv] - z;
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < bd2 {
-                    bd2 = d2;
-                    best = sv as u32;
-                }
-            }
-            *out.add(tv) = best;
+            let p = [target_geom.px[tv], target_geom.py[tv], target_geom.pz[tv]];
+            *out.add(tv) = tree.nearest(p) as u32;
         }
     });
 
@@ -765,4 +831,43 @@ pub fn transfer_vertex_attribute(
     };
     target_attrs.columns.insert((AttrDomain::Vertex, attr_name.to_string()), new_col);
     true
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use crate::attr::semantic;
+    use crate::primitives;
+
+    #[test]
+    fn transfer_vertex_attribute_kdtree_matches_bruteforce_at_far_offset() {
+        let mut src = primitives::make_icosphere(1.0, 2);
+        let svc = src.geom.vertex_count();
+        let src_vals: Vec<f32> = (0..svc).map(|i| (i as f32) * 0.125 + 1.0).collect();
+        src.attrs.set_column(AttrDomain::Vertex, semantic::SCULPT_MASK, AttrColumn::F32(src_vals.clone()));
+
+        let mut dst = primitives::make_icosphere(1.0, 1);
+        for v in 0..dst.geom.vertex_count() {
+            dst.geom.px[v] += 15.0;
+            dst.geom.py[v] -= 8.0;
+        }
+        assert!(transfer_vertex_attribute(&src.geom, &src.attrs, &dst.geom, &mut dst.attrs, semantic::SCULPT_MASK));
+        let got = dst.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).expect("transferred mask");
+        assert_eq!(got.len(), dst.geom.vertex_count());
+        for tv in 0..dst.geom.vertex_count() {
+            let p = [dst.geom.px[tv], dst.geom.py[tv], dst.geom.pz[tv]];
+            let mut best = 0usize;
+            let mut bd2 = f32::INFINITY;
+            for sv in 0..svc {
+                let d2 = (src.geom.px[sv] - p[0]).powi(2)
+                    + (src.geom.py[sv] - p[1]).powi(2)
+                    + (src.geom.pz[sv] - p[2]).powi(2);
+                if d2 < bd2 {
+                    bd2 = d2;
+                    best = sv;
+                }
+            }
+            assert!((got[tv] - src_vals[best]).abs() < 1e-6);
+        }
+    }
 }

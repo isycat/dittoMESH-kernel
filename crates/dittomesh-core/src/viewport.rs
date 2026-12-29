@@ -13,55 +13,26 @@
 //!   exact 4×4 matrix inversion (`invert_mat4`) and world-space hit position/normal!
 
 use crate::edit::collect_selected_vertices;
+use crate::edit_history::MeshExtras;
+use crate::geometry::VertexAdjacency;
+use crate::own_normals;
 use crate::pbvh::RayHit;
 use crate::pool::parallel_for;
 use crate::scene::{Mesh, Scene};
 use crate::selection::SelectionDomain;
 use crate::undo::UndoEntry;
 
+mod refresh;
+mod uv_cuts;
+pub(crate) mod uv_elements;
+
+use uv_cuts::UvCutEdges;
+
 pub const EDGE_FLAG_SELECTED: u8 = 1 << 0;
 pub const EDGE_FLAG_SEAM: u8 = 1 << 1;
 pub const EDGE_FLAG_SHARP: u8 = 1 << 2;
 pub const EDGE_FLAG_BOUNDARY: u8 = 1 << 3;
 pub const EDGE_FLAG_UV_CUT: u8 = 1 << 4;
-
-/// Collects every undirected 3D edge `(min(a,b), max(a,b))` shared by two triangles whose corner
-/// UV0 coordinates are discontinuous (active UV island seam boundary), so both 3D and 2D viewports
-/// display UV island cuts even when explicit `attrs.edge_seam` flags weren't manually set.
-fn collect_uv_cut_edges(mesh: &Mesh) -> std::collections::HashSet<(u32, u32)> {
-    let mut cuts = std::collections::HashSet::new();
-    let tc = mesh.geom.tri_count();
-    let Some(cu) = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0) else {
-        return cuts;
-    };
-    if cu.len() != tc * 3 {
-        return cuts;
-    }
-    let mut seen: std::collections::HashMap<(u32, u32), ([f32; 2], [f32; 2])> =
-        std::collections::HashMap::with_capacity(tc * 2);
-    for t in 0..tc {
-        let tb = t * 3;
-        let v = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
-        let u = [cu[tb], cu[tb + 1], cu[tb + 2]];
-        for k in 0..3 {
-            let nk = (k + 1) % 3;
-            let (key, ua, ub) = if v[k] < v[nk] {
-                ((v[k], v[nk]), u[k], u[nk])
-            } else {
-                ((v[nk], v[k]), u[nk], u[k])
-            };
-            if let Some(&(oa, ob)) = seen.get(&key) {
-                let d = (oa[0] - ua[0]).abs() + (oa[1] - ua[1]).abs() + (ob[0] - ub[0]).abs() + (ob[1] - ub[1]).abs();
-                if d > 1e-4 {
-                    cuts.insert(key);
-                }
-            } else {
-                seen.insert(key, (ua, ub));
-            }
-        }
-    }
-    cuts
-}
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +58,40 @@ pub struct EditTransformSession {
     pub active: bool,
     pub verts: Vec<u32>,
     pub rest_positions: Vec<[f32; 3]>,
+    /// The other vertices that a drag with a soft selection moved, and where each was before.
+    soft_verts: Vec<u32>,
+    soft_positions: Vec<[f32; 3]>,
+    is_noted: Vec<bool>,
+    /// The last matrix of a drag, if it moves every vertex.
+    whole: Option<[f32; 16]>,
 }
 
 impl EditTransformSession {
+    /// Notes where a step of a drag with a soft selection found the vertices it moved.
+    pub(crate) fn note_soft(&mut self, vertex_count: usize, verts: &[u32], positions: &[[f32; 3]]) {
+        if self.is_noted.is_empty() {
+            self.is_noted.resize(vertex_count, false);
+            for &v in &self.verts {
+                self.is_noted[v as usize] = true;
+            }
+        }
+        for (&v, &position) in verts.iter().zip(positions) {
+            if !std::mem::replace(&mut self.is_noted[v as usize], true) {
+                self.soft_verts.push(v);
+                self.soft_positions.push(position);
+            }
+        }
+    }
+
+    /// The vertices that the drag moved, with their places before it.
+    fn take_moved(&mut self) -> (Vec<u32>, Vec<[f32; 3]>) {
+        self.is_noted.clear();
+        let (mut verts, mut positions) = (std::mem::take(&mut self.verts), std::mem::take(&mut self.rest_positions));
+        verts.append(&mut self.soft_verts);
+        positions.append(&mut self.soft_positions);
+        (verts, positions)
+    }
+
     pub fn begin(&mut self, mesh: &Mesh) -> u32 {
         let mut verts = collect_selected_vertices(mesh.geom.vertex_count(), mesh.topo.as_ref(), &mesh.attrs);
         if verts.is_empty() {
@@ -102,13 +104,14 @@ impl EditTransformSession {
             }
             verts = (0..vc as u32).collect();
         }
-        self.rest_positions.clear();
+        self.take_moved();
         self.rest_positions.reserve(verts.len());
         for &v in &verts {
             let i = v as usize;
             self.rest_positions.push([mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]]);
         }
         self.verts = verts;
+        self.whole = None;
         self.active = true;
         self.verts.len() as u32
     }
@@ -125,6 +128,7 @@ impl EditTransformSession {
             mesh.geom.py[i] = delta_mat4[1] * rp[0] + delta_mat4[5] * rp[1] + delta_mat4[9] * rp[2] + delta_mat4[13];
             mesh.geom.pz[i] = delta_mat4[2] * rp[0] + delta_mat4[6] * rp[1] + delta_mat4[10] * rp[2] + delta_mat4[14];
         }
+        self.whole = (self.verts.len() == vc).then_some(*delta_mat4);
         mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();
         mesh.geom.update_touched_vertices_local(&self.verts, &mut mesh.dirty);
@@ -135,14 +139,19 @@ impl EditTransformSession {
         if !self.active {
             return false;
         }
-        let verts = std::mem::take(&mut self.verts);
-        let positions = std::mem::take(&mut self.rest_positions);
+        let (verts, positions) = self.take_moved();
         self.active = false;
         mesh.undo.push(UndoEntry::VertexPositionsDelta {
             label: "Transform Drag",
             verts,
             positions,
         });
+        let layer = mesh.sculpt_layers.active_layer.filter(|_| mesh.sculpt_layers.is_active());
+        mesh.undo.note_layer(layer);
+        if let Some(matrix) = self.whole.take().filter(|_| mesh.follows_whole_moves()) {
+            mesh.undo.put_extras_of_last_step(true, Box::new(MeshExtras::of(mesh)));
+            mesh.follow_whole_move(&matrix);
+        }
         true
     }
 
@@ -151,15 +160,14 @@ impl EditTransformSession {
             return false;
         }
         let vc = mesh.geom.vertex_count();
-        for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
+        let (verts, positions) = self.take_moved();
+        for (&v, &rp) in verts.iter().zip(&positions) {
             let i = v as usize;
             if i >= vc { continue; }
             mesh.geom.px[i] = rp[0];
             mesh.geom.py[i] = rp[1];
             mesh.geom.pz[i] = rp[2];
         }
-        let verts = std::mem::take(&mut self.verts);
-        self.rest_positions.clear();
         self.active = false;
         mesh.pbvh.invalidate();
         mesh.ray_bvh.invalidate();
@@ -176,6 +184,9 @@ pub struct EditOverlayCache {
     cached_topo_gen: u64,
     cached_attr_gen: u64,
     cached_edge_count: usize,
+    uv_cuts: UvCutEdges,
+    /// Names the triangles that `edge_pairs` were read from, for a mesh without a topology.
+    read_from_triangles: Option<u64>,
 }
 
 impl EditOverlayCache {
@@ -192,68 +203,69 @@ impl EditOverlayCache {
         if self.cached_topo_gen == tgen && self.cached_attr_gen == agen && self.cached_edge_count == ec && !self.edge_pairs.is_empty() {
             return;
         }
-        self.edge_pairs.clear();
-        self.edge_flags.clear();
-        let uv_cuts = collect_uv_cut_edges(mesh);
+        self.uv_cuts.sync(mesh);
+        let uv_cuts = &self.uv_cuts;
         if let Some(hm) = mesh.topo.as_ref() {
-            self.edge_pairs.reserve(ec * 2);
-            self.edge_flags.reserve(ec);
-            for e in hm.edge_alive.iter_ones() {
-                let ei = e as usize;
-                let a = hm.edge_v0[ei];
-                let b = hm.edge_v1[ei];
-                self.edge_pairs.push(a);
-                self.edge_pairs.push(b);
-                let mut f = 0u8;
-                if mesh.attrs.edge_select.get(ei) { f |= EDGE_FLAG_SELECTED; }
-                if mesh.attrs.edge_seam.get(ei) { f |= EDGE_FLAG_SEAM; }
-                if mesh.attrs.edge_sharp.get(ei) { f |= EDGE_FLAG_SHARP; }
-                if hm.edge_radial_count(e) == 1 { f |= EDGE_FLAG_BOUNDARY; }
-                let key = if a < b { (a, b) } else { (b, a) };
-                if uv_cuts.contains(&key) { f |= EDGE_FLAG_UV_CUT; }
-                self.edge_flags.push(f);
+            self.read_from_triangles = None;
+            // Every chunk of edge slots counts its live edges first, to know where in the lists it writes.
+            const SLOTS: usize = 1 << 14;
+            let slots = hm.total_edge_slots();
+            let live = |chunk: usize| (chunk * SLOTS..((chunk + 1) * SLOTS).min(slots)).filter(|&e| hm.edge_alive.get(e));
+            let mut starts = vec![0usize; slots.div_ceil(SLOTS) + 1];
+            {
+                let counts = SharedMut(starts.as_mut_ptr());
+                parallel_for(slots.div_ceil(SLOTS), 1, |first, last| {
+                    let counts = &counts;
+                    for chunk in first..last {
+                        // SAFETY: every chunk writes its own count.
+                        unsafe { *counts.0.add(chunk + 1) = live(chunk).count() };
+                    }
+                });
             }
+            for chunk in 1..starts.len() {
+                starts[chunk] += starts[chunk - 1];
+            }
+            let edges = starts.last().copied().unwrap_or(0);
+            self.edge_pairs.resize(edges * 2, 0);
+            self.edge_flags.resize(edges, 0);
+            let (pairs, flags) = (SharedMut(self.edge_pairs.as_mut_ptr()), SharedMut(self.edge_flags.as_mut_ptr()));
+            parallel_for(starts.len() - 1, 1, |first, last| {
+                let (pairs, flags) = (&pairs, &flags);
+                for chunk in first..last {
+                    for (at, ei) in (starts[chunk]..).zip(live(chunk)) {
+                        let (a, b) = (hm.edge_v0[ei], hm.edge_v1[ei]);
+                        let mut f = 0u8;
+                        if mesh.attrs.edge_select.get(ei) { f |= EDGE_FLAG_SELECTED; }
+                        if mesh.attrs.edge_seam.get(ei) { f |= EDGE_FLAG_SEAM; }
+                        if mesh.attrs.edge_sharp.get(ei) { f |= EDGE_FLAG_SHARP; }
+                        if hm.edge_radial_count(ei as u32) == 1 { f |= EDGE_FLAG_BOUNDARY; }
+                        if uv_cuts.contains(a, b) { f |= EDGE_FLAG_UV_CUT; }
+                        // SAFETY: every chunk writes from its start up to that of the next.
+                        unsafe {
+                            *pairs.0.add(at * 2) = a;
+                            *pairs.0.add(at * 2 + 1) = b;
+                            *flags.0.add(at) = f;
+                        }
+                    }
+                }
+            });
         } else {
-            // Fast polygon-preserving wireframe fallback when HalfEdgeMesh isn't promoted yet:
-            // skips internal quad/n-gon triangulation diagonals shared within the same `tri_to_face` ID!
-            let tc = mesh.geom.tri_count();
-            let has_poly_faces = mesh.geom.tri_to_face.len() == tc
-                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
-            let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
-            if has_poly_faces {
-                let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
-                for t in 0..tc {
-                    let f = mesh.geom.tri_to_face[t];
-                    let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                    for k in 0..3 {
-                        let a = tri[k];
-                        let b = tri[(k + 1) % 3];
-                        let key = if a < b { (f, a, b) } else { (f, b, a) };
-                        if !seen.insert(key) {
-                            internal_diags.insert(key);
-                        }
-                    }
+            // Without a topology the edges are those of the faces that the triangles were cut from.
+            let triangles = Some(refresh::triangles_key(&mesh.geom));
+            if self.read_from_triangles != triangles {
+                let edges = mesh.geom.polygon_edges();
+                self.edge_pairs.clear();
+                self.edge_flags.clear();
+                self.edge_pairs.reserve(edges.len() * 2);
+                self.edge_flags.reserve(edges.len());
+                for (a, b, boundary) in edges {
+                    self.edge_pairs.extend_from_slice(&[a, b]);
+                    self.edge_flags.push(if boundary { EDGE_FLAG_BOUNDARY } else { 0 });
                 }
+                self.read_from_triangles = triangles;
             }
-            self.edge_pairs.reserve(tc * 4);
-            self.edge_flags.reserve(tc * 2);
-            for t in 0..tc {
-                let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-                let tri = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                for k in 0..3 {
-                    let a = tri[k];
-                    let b = tri[(k + 1) % 3];
-                    if has_poly_faces {
-                        let key = if a < b { (f, a, b) } else { (f, b, a) };
-                        if internal_diags.contains(&key) {
-                            continue;
-                        }
-                    }
-                    self.edge_pairs.push(a);
-                    self.edge_pairs.push(b);
-                    let key = if a < b { (a, b) } else { (b, a) };
-                    self.edge_flags.push(if uv_cuts.contains(&key) { EDGE_FLAG_UV_CUT } else { 0 });
-                }
+            for (flags, edge) in self.edge_flags.iter_mut().zip(self.edge_pairs.chunks_exact(2)) {
+                *flags = *flags & EDGE_FLAG_BOUNDARY | if uv_cuts.contains(edge[0], edge[1]) { EDGE_FLAG_UV_CUT } else { 0 };
             }
         }
         self.cached_topo_gen = tgen;
@@ -283,6 +295,8 @@ pub struct SurfaceRenderCache {
     /// Intrusive per-mesh-vertex linked list into `self.vertices` for O(touched) UV-seamed & Edit-mode updates.
     vert_to_render_head: Vec<u32>,
     vert_to_render_next: Vec<u32>,
+    /// The normals of its own of every triangle corner, see [`crate::own_normals`]. Empty without any.
+    own_normals: Vec<u32>,
     /// Lazy CSR adjacency for O(touched) Edit-mode split-normal recomputation (`normal_group -> tris/verts`).
     group_tri_offsets: Vec<u32>,
     group_tris: Vec<u32>,
@@ -298,6 +312,187 @@ pub struct SurfaceRenderCache {
     cached_tri_count: usize,
     cached_smooth_sculpt: bool,
     is_identity: bool,
+    /// What a topology change altered since the buffers were last sent, when that is known exactly.
+    /// `dirty_render_full` is still set for readers that send the whole buffers after such a change.
+    pub patch: SurfacePatch,
+    /// What a sculpt mesh with UV seams needs to follow topology changes triangle by triangle. Kept
+    /// only while such changes keep coming (dynamic topology), see [`UvSeamState`].
+    uv_seams: Option<UvSeamState>,
+    /// Vertices moved while the creases stayed as they were, see [`Self::sync`].
+    creases_kept: bool,
+    /// What the corner normals in `vertices` follow from, when they are exactly those of a new copy.
+    shading_key: Option<u64>,
+    /// Names the triangles, their material slots and the vertices they point to. A new number stands
+    /// for a new index buffer, whatever else changed.
+    layout: u64,
+}
+
+/// The mesh as the seam-split copy last saw it, to find the triangles a topology change touched and
+/// to give back the render vertices that nothing uses any more.
+#[derive(Debug, Clone, Default)]
+struct UvSeamState {
+    /// The mesh's triangle indices and corner UVs at the last sync.
+    src_tris: Vec<u32>,
+    src_uvs: Vec<[f32; 2]>,
+    /// How many triangle corners use each render vertex.
+    uses: Vec<u32>,
+    /// Render vertices that no corner uses. They keep their place so that no other index moves.
+    free: Vec<u32>,
+    /// The ones that lost their last use during the update at hand.
+    released: Vec<u32>,
+}
+
+/// Triangles compared together when looking for the ones a topology change touched.
+const SEAM_TRI_BLOCK: usize = 64;
+
+/// A pointer that several threads write through, each to its own part of the slice.
+struct SharedMut<T>(*mut T);
+unsafe impl<T: Send> Sync for SharedMut<T> {}
+
+/// Marks the blocks of `flags` that hold any of the given items.
+fn flag_blocks(flags: &mut [bool], block: usize, item: usize) {
+    if let Some(flag) = flags.get_mut(item / block) {
+        *flag = true;
+    }
+}
+
+/// Turns block flags into ranges of items, clipped to `len`.
+fn flagged_ranges(flags: &[bool], block: usize, len: usize, out: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    let mut items = 0usize;
+    for (b, _) in flags.iter().enumerate().filter(|(_, flag)| **flag) {
+        let start = b * block;
+        let end = (start + block).min(len);
+        if end > start {
+            out.push(crate::dirty::DirtyRange::new(start as u32, (end - start) as u32));
+            items += end - start;
+        }
+    }
+    items
+}
+
+/// The parts of the vertex and index buffers that differ from an earlier state of the cache.
+///
+/// A sculpt step with dynamic topology changes a few hundred triangles of a mesh that may hold
+/// millions. A reader whose buffers are in the state `from` only has to send these ranges.
+#[derive(Debug, Clone, Default)]
+pub struct SurfacePatch {
+    /// False when the change is not known exactly: send the whole buffers.
+    pub valid: bool,
+    /// [`SurfaceRenderCache::signature`] of the state the ranges start from.
+    pub from: [u64; 6],
+    /// Signature of the state the ranges lead to. When the cache has moved on, the patch is stale.
+    pub to: [u64; 6],
+    /// Ranges of `vertices` that differ, in vertices.
+    pub vertex_ranges: Vec<crate::dirty::DirtyRange>,
+    /// Ranges of `tri_indices` that differ, in indices.
+    pub index_ranges: Vec<crate::dirty::DirtyRange>,
+}
+
+impl SurfacePatch {
+    /// Forgets the patch, after its reader has sent it or when it no longer describes the change.
+    pub fn clear(&mut self) {
+        self.valid = false;
+        self.vertex_ranges.clear();
+        self.index_ranges.clear();
+    }
+}
+
+/// Vertices compared and copied together: 3 KiB.
+const PATCH_VERTEX_BLOCK: usize = 64;
+/// Indices compared and copied together: 2 KiB.
+const PATCH_INDEX_BLOCK: usize = 512;
+
+/// Joins the ranges of a patch and cuts them off at `len`: a patch nobody has sent yet may still name
+/// places past the end of a buffer that shrank since.
+fn settle_ranges(ranges: &mut Vec<crate::dirty::DirtyRange>, len: usize) {
+    ranges.retain_mut(|r| {
+        r.count = (r.end() as usize).min(len).saturating_sub(r.start as usize) as u32;
+        r.count > 0
+    });
+    crate::dirty::DirtyTracker::coalesce_ranges(ranges);
+}
+
+/// Makes `dst` equal to `src` by writing only the blocks whose bytes differ, and adds each written
+/// block to `ranges`. Returns how many elements were written. The blocks are compared on all cores.
+fn copy_changed_blocks<T: Copy + Sync>(dst: &mut Vec<T>, src: &[T], block: usize, ranges: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    fn bytes<T>(part: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), std::mem::size_of_val(part)) }
+    }
+    let common = dst.len().min(src.len());
+    let blocks = common.div_ceil(block);
+    let differs: Vec<AtomicBool> = (0..blocks).map(|_| AtomicBool::new(false)).collect();
+    {
+        let old = &dst[..common];
+        crate::pool::parallel_for(blocks, 256, |first, last| {
+            for (b, flag) in differs.iter().enumerate().take(last).skip(first) {
+                let start = b * block;
+                let end = (start + block).min(common);
+                if bytes(&old[start..end]) != bytes(&src[start..end]) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let mut written = 0usize;
+    for (b, flag) in differs.iter().enumerate() {
+        if flag.load(Ordering::Relaxed) {
+            let start = b * block;
+            let end = (start + block).min(common);
+            dst[start..end].copy_from_slice(&src[start..end]);
+            ranges.push(crate::dirty::DirtyRange::new(start as u32, (end - start) as u32));
+            written += end - start;
+        }
+    }
+    if src.len() > common {
+        dst.extend_from_slice(&src[common..]);
+        ranges.push(crate::dirty::DirtyRange::new(common as u32, (src.len() - common) as u32));
+        written += src.len() - common;
+    } else {
+        dst.truncate(common);
+    }
+    written
+}
+
+/// Makes `dst` equal to `src` where the mesh marked its vertices as changed, and adds what it wrote to
+/// `ranges`. Marks may cover vertices that did not change, so inside them only the blocks that differ
+/// are written. Vertices past the old end of `dst` are new and written too. Returns how many it wrote.
+fn copy_marked_ranges<T: Copy>(dst: &mut Vec<T>, src: &[T], marked: &[crate::dirty::DirtyRange], block: usize, ranges: &mut Vec<crate::dirty::DirtyRange>) -> usize {
+    fn bytes<T>(part: &[T]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), std::mem::size_of_val(part)) }
+    }
+    let known = dst.len().min(src.len());
+    let mut written = 0usize;
+    for r in marked {
+        let end = (r.end() as usize).min(known);
+        let mut start = (r.start as usize).min(known);
+        while start < end {
+            // Blocks sit at the same places as in a whole compare, so neighbouring ranges join up.
+            let stop = ((start / block + 1) * block).min(end);
+            if bytes(&dst[start..stop]) != bytes(&src[start..stop]) {
+                dst[start..stop].copy_from_slice(&src[start..stop]);
+                ranges.push(crate::dirty::DirtyRange::new(start as u32, (stop - start) as u32));
+                written += stop - start;
+            }
+            start = stop;
+        }
+    }
+    dst.truncate(known);
+    if src.len() > known {
+        dst.extend_from_slice(&src[known..]);
+        ranges.push(crate::dirty::DirtyRange::new(known as u32, (src.len() - known) as u32));
+        written += src.len() - known;
+    }
+    written
+}
+
+/// The vertices a mesh marked as changed since its ranges were last cleared, when they are few
+/// enough to be worth following one by one. Callers clear the ranges after every sync of this cache,
+/// which is what brush dabs already rely on.
+fn few_marked_vertices(mesh: &Mesh) -> Option<&[crate::dirty::DirtyRange]> {
+    let marked = mesh.dirty.gpu_dirty_ranges();
+    let total: usize = marked.iter().map(|r| r.count as usize).sum();
+    (!mesh.dirty.needs_full_gpu_upload() && total * 2 < mesh.geom.vertex_count()).then_some(marked)
 }
 
 impl SurfaceRenderCache {
@@ -308,6 +503,366 @@ impl SurfaceRenderCache {
         self.cached_mod_rev = u64::MAX;
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
+        self.patch.clear();
+        self.uv_seams = None;
+    }
+
+    /// Names the state of the buffers. The generations only grow, so a reader that sent the buffers
+    /// in a state with this signature holds exactly what the cache held then. It keeps the signature
+    /// to tell whether [`Self::patch`] starts from what it last sent.
+    pub fn signature(&self) -> [u64; 6] {
+        [
+            self.cached_geom_gen,
+            self.cached_topo_gen,
+            self.cached_attr_gen,
+            self.cached_mod_rev,
+            self.vertices.len() as u64,
+            self.tri_indices.len() as u64,
+        ]
+    }
+
+    /// The patch that leads from the state with signature `from` to the buffers as they are now.
+    pub fn patch_from(&self, from: [u64; 6]) -> Option<&SurfacePatch> {
+        (self.patch.valid && self.patch.from == from && self.patch.to == self.signature()).then_some(&self.patch)
+    }
+
+    /// Brings a one-to-one sculpt copy up to date after a topology change by writing only what differs
+    /// from the mesh, and records the change in [`Self::patch`]. Returns false when the copy is not
+    /// one-to-one with the mesh, so the caller rebuilds it. The caller stores the new generations and
+    /// then calls [`Self::seal_patch`].
+    fn patch_identity_copy(&mut self, mesh: &Mesh) -> bool {
+        let one_to_one = self.is_identity
+            && self.cached_smooth_sculpt
+            && self.cached_topo_gen != u64::MAX
+            && !self.vertices.is_empty()
+            && self.normal_groups.is_empty()
+            && self.vert_to_render_head.is_empty();
+        if !one_to_one {
+            return false;
+        }
+        // A patch nobody has sent yet is extended, as long as nothing else changed the buffers since.
+        self.begin_patch();
+        let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
+        let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
+        let src = &mesh.geom.moonshine_vertices[..mesh.geom.vertex_count()];
+        // A dynamic topology step marks the vertices it changed. Without such marks the whole copy is
+        // compared with the mesh.
+        let written_verts = match few_marked_vertices(mesh) {
+            Some(marked) => copy_marked_ranges(&mut self.vertices, src, marked, PATCH_VERTEX_BLOCK, &mut vertex_ranges),
+            None => copy_changed_blocks(&mut self.vertices, src, PATCH_VERTEX_BLOCK, &mut vertex_ranges),
+        };
+        debug_assert!(self.vertices == src, "a vertex changed without being marked");
+        let written_indices = copy_changed_blocks(&mut self.tri_indices, &mesh.geom.tri_indices, PATCH_INDEX_BLOCK, &mut index_ranges);
+        // Derived from the topology and filled on demand.
+        self.group_tri_offsets.clear();
+        self.group_tris.clear();
+        self.group_vert_offsets.clear();
+        self.group_verts.clear();
+        let vc = self.vertices.len();
+        self.source_verts.truncate(vc);
+        let known = self.source_verts.len();
+        self.source_verts.extend(known as u32..vc as u32);
+        // Past half of either buffer the ranges save nothing over sending it whole.
+        if self.patch.valid && written_verts * 2 < vc.max(1) && written_indices * 2 < self.tri_indices.len().max(1) {
+            settle_ranges(&mut vertex_ranges, self.vertices.len());
+            settle_ranges(&mut index_ranges, self.tri_indices.len());
+            self.patch.vertex_ranges = vertex_ranges;
+            self.patch.index_ranges = index_ranges;
+        } else {
+            self.patch.clear();
+        }
+        true
+    }
+
+    /// Starts a patch from the buffers as they are, or goes on with one nobody has sent yet.
+    fn begin_patch(&mut self) {
+        let chained = self.patch.valid && self.patch.to == self.signature();
+        if !chained {
+            self.patch.clear();
+            self.patch.valid = true;
+            self.patch.from = self.signature();
+        }
+    }
+
+    /// The render vertex of mesh vertex `v` with the given UV, made if there is none yet.
+    fn seam_vertex(&mut self, seams: &mut UvSeamState, src: &[crate::zig_ffi::MoonshineVertex48], v: u32, uv: [f32; 2], dirty: &mut Vec<bool>) -> u32 {
+        let (u_bits, v_bits) = (uv[0].to_bits(), uv[1].to_bits());
+        let mut cur = self.vert_to_render_head[v as usize];
+        while cur != u32::MAX {
+            let rv = &self.vertices[cur as usize];
+            if rv.uv0_u.to_bits() == u_bits && rv.uv0_v.to_bits() == v_bits {
+                return cur;
+            }
+            cur = self.vert_to_render_next[cur as usize];
+        }
+        let mut made = src[v as usize];
+        made.uv0_u = uv[0];
+        made.uv0_v = uv[1];
+        let id = match seams.free.pop() {
+            Some(id) => {
+                self.vertices[id as usize] = made;
+                self.source_verts[id as usize] = v;
+                self.vert_to_render_next[id as usize] = self.vert_to_render_head[v as usize];
+                id
+            }
+            None => {
+                self.vertices.push(made);
+                self.source_verts.push(v);
+                self.vert_to_render_next.push(self.vert_to_render_head[v as usize]);
+                seams.uses.push(0);
+                (self.vertices.len() - 1) as u32
+            }
+        };
+        self.vert_to_render_head[v as usize] = id;
+        if dirty.len() <= id as usize / PATCH_VERTEX_BLOCK {
+            dirty.resize(id as usize / PATCH_VERTEX_BLOCK + 1, false);
+        }
+        flag_blocks(dirty, PATCH_VERTEX_BLOCK, id as usize);
+        id
+    }
+
+    /// One corner stops using render vertex `id`. A vertex nothing uses leaves its mesh vertex's list
+    /// and waits to be used again.
+    fn release_seam_vertex(&mut self, seams: &mut UvSeamState, id: u32) {
+        let uses = &mut seams.uses[id as usize];
+        *uses -= 1;
+        if *uses > 0 {
+            return;
+        }
+        let v = self.source_verts[id as usize] as usize;
+        let next = self.vert_to_render_next[id as usize];
+        if self.vert_to_render_head[v] == id {
+            self.vert_to_render_head[v] = next;
+        } else {
+            let mut cur = self.vert_to_render_head[v];
+            while cur != u32::MAX {
+                let after = self.vert_to_render_next[cur as usize];
+                if after == id {
+                    self.vert_to_render_next[cur as usize] = next;
+                    break;
+                }
+                cur = after;
+            }
+        }
+        self.vert_to_render_next[id as usize] = u32::MAX;
+        // An unused render vertex stands as one more copy of mesh vertex 0, kept up to date like the
+        // others, so that whoever reads every render vertex finds a true vertex of the mesh in each.
+        self.source_verts[id as usize] = 0;
+        seams.free.push(id);
+        seams.released.push(id);
+    }
+
+    /// Brings the seam-split copy of a sculpt mesh up to date after a topology change by redoing only
+    /// the triangles whose corners changed, and records what it wrote in [`Self::patch`]. Render
+    /// vertices keep their numbers, so the rest of both buffers stays as it is. Returns false when the
+    /// copy has to be rebuilt.
+    fn patch_seam_copy(&mut self, mesh: &Mesh) -> bool {
+        let vc = mesh.geom.vertex_count();
+        let new_tris = &mesh.geom.tri_indices;
+        let Some(new_uvs) = mesh.attrs.uv0_corner().filter(|uvs| uvs.len() == new_tris.len()) else {
+            return false;
+        };
+        let src = &mesh.geom.moonshine_vertices;
+        let fits = self.uv_seams.as_ref().is_some_and(|seams| {
+            seams.src_tris.len() == self.tri_indices.len()
+                && seams.src_uvs.len() == self.tri_indices.len()
+                && seams.uses.len() == self.vertices.len()
+                && self.source_verts.len() == self.vertices.len()
+                && self.vert_to_render_next.len() == self.vertices.len()
+        });
+        if !fits || self.vertices.is_empty() || !self.normal_groups.is_empty() || src.len() < vc {
+            return false;
+        }
+        let Some(mut seams) = self.uv_seams.take() else {
+            return false;
+        };
+        self.begin_patch();
+
+        let (old_len, new_len) = (seams.src_tris.len(), new_tris.len());
+        let common = old_len.min(new_len);
+
+        // Blocks of triangles whose mesh indices or corner UVs differ from the last sync, found on all cores.
+        let corners = SEAM_TRI_BLOCK * 3;
+        let blocks = common.div_ceil(corners);
+        let differs: Vec<std::sync::atomic::AtomicBool> = (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        {
+            let (old_tris, old_uvs) = (&seams.src_tris[..common], &seams.src_uvs[..common]);
+            let same_uvs = |a: &[[f32; 2]], b: &[[f32; 2]]| a.iter().zip(b).all(|(x, y)| x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits());
+            crate::pool::parallel_for(blocks, 256, |first, last| {
+                for (b, flag) in differs.iter().enumerate().take(last).skip(first) {
+                    let (start, end) = (b * corners, ((b + 1) * corners).min(common));
+                    if old_tris[start..end] != new_tris[start..end] || !same_uvs(&old_uvs[start..end], &new_uvs[start..end]) {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+
+        // A mesh that was renumbered, or a copy that has gathered many unused vertices, is built anew:
+        // that costs no more than redoing most triangles here, and puts neighbours side by side again,
+        // which keeps later patches small.
+        let changed_blocks = differs.iter().filter(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)).count();
+        if changed_blocks * 3 > blocks || seams.free.len() * 4 > self.vertices.len() {
+            return false;
+        }
+        if vc > self.vert_to_render_head.len() {
+            self.vert_to_render_head.resize(vc, u32::MAX);
+        }
+
+        let mut vertex_dirty = vec![false; self.vertices.len().div_ceil(PATCH_VERTEX_BLOCK)];
+        let mut index_dirty = vec![false; new_len.div_ceil(PATCH_INDEX_BLOCK)];
+        self.tri_indices.resize(old_len.max(new_len), 0);
+        // A corner takes its new render vertex before it lets go of the old one, so a vertex both use stays.
+        let mut redo_corner = |cache: &mut Self, seams: &mut UvSeamState, c: usize, had: bool| {
+            let id = cache.seam_vertex(seams, src, new_tris[c], new_uvs[c], &mut vertex_dirty);
+            seams.uses[id as usize] += 1;
+            if had {
+                let before = cache.tri_indices[c];
+                cache.release_seam_vertex(seams, before);
+            }
+            cache.tri_indices[c] = id;
+            flag_blocks(&mut index_dirty, PATCH_INDEX_BLOCK, c);
+        };
+        for (b, flag) in differs.iter().enumerate() {
+            if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            for t in (b * SEAM_TRI_BLOCK)..((b + 1) * SEAM_TRI_BLOCK).min(common / 3) {
+                let c0 = t * 3;
+                let changed = (c0..c0 + 3).any(|c| {
+                    seams.src_tris[c] != new_tris[c]
+                        || seams.src_uvs[c][0].to_bits() != new_uvs[c][0].to_bits()
+                        || seams.src_uvs[c][1].to_bits() != new_uvs[c][1].to_bits()
+                });
+                if changed {
+                    for c in c0..c0 + 3 {
+                        redo_corner(self, &mut seams, c, true);
+                    }
+                }
+            }
+            // The record of what the copy last saw follows block by block: copying all of it would
+            // cost more than everything else here.
+            let (start, end) = (b * corners, ((b + 1) * corners).min(common));
+            seams.src_tris[start..end].copy_from_slice(&new_tris[start..end]);
+            seams.src_uvs[start..end].copy_from_slice(&new_uvs[start..end]);
+        }
+        for c in common..new_len {
+            redo_corner(self, &mut seams, c, false);
+        }
+        for c in new_len..old_len {
+            let before = self.tri_indices[c];
+            self.release_seam_vertex(&mut seams, before);
+        }
+        self.tri_indices.truncate(new_len);
+        // Every render vertex of a mesh vertex that is gone has been let go of by now.
+        self.vert_to_render_head.truncate(vc);
+        seams.src_tris.truncate(common);
+        seams.src_tris.extend_from_slice(&new_tris[common..]);
+        seams.src_uvs.truncate(common);
+        seams.src_uvs.extend_from_slice(&new_uvs[common..]);
+
+        // Positions, normals and colours follow the mesh. The unused render vertices follow mesh
+        // vertex 0.
+        let n = self.vertices.len();
+        vertex_dirty.resize(n.div_ceil(PATCH_VERTEX_BLOCK), false);
+        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
+        if let Some(marked) = few_marked_vertices(mesh) {
+            // A dynamic topology step marked the mesh vertices it changed: only their render vertices
+            // are looked at.
+            let mut follow = |vertices: &mut [crate::zig_ffi::MoonshineVertex48], rv: u32, from: &crate::zig_ffi::MoonshineVertex48| {
+                let dst = &mut vertices[rv as usize];
+                let mut want = *from;
+                (want.uv0_u, want.uv0_v) = (dst.uv0_u, dst.uv0_v);
+                if bytes(&want) != bytes(dst) {
+                    *dst = want;
+                    flag_blocks(&mut vertex_dirty, PATCH_VERTEX_BLOCK, rv as usize);
+                }
+            };
+            let mut first_marked = false;
+            for r in marked {
+                first_marked |= r.start == 0 && r.count > 0;
+                for vi in (r.start as usize).min(vc)..(r.end() as usize).min(vc) {
+                    let mut rv = self.vert_to_render_head[vi];
+                    while rv != u32::MAX {
+                        follow(&mut self.vertices, rv, &src[vi]);
+                        rv = self.vert_to_render_next[rv as usize];
+                    }
+                }
+            }
+            let unused = if first_marked { &seams.free } else { &seams.released };
+            for &rv in unused {
+                if seams.uses[rv as usize] == 0 {
+                    follow(&mut self.vertices, rv, &src[0]);
+                }
+            }
+        } else {
+            // Without such marks every render vertex is compared with its mesh vertex, on all cores.
+            let moved: Vec<std::sync::atomic::AtomicBool> = (0..vertex_dirty.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+            {
+                let out = SharedMut(self.vertices.as_mut_ptr());
+                let source_verts = &self.source_verts;
+                crate::pool::parallel_for(moved.len(), 64, |first, last| {
+                    let out = &out;
+                    for (b, flag) in moved.iter().enumerate().take(last).skip(first) {
+                        let mut any = false;
+                        for r in (b * PATCH_VERTEX_BLOCK)..((b + 1) * PATCH_VERTEX_BLOCK).min(n) {
+                            // Each block is written by one thread only.
+                            let dst = unsafe { &mut *out.0.add(r) };
+                            let mut want = src[source_verts[r] as usize];
+                            want.uv0_u = dst.uv0_u;
+                            want.uv0_v = dst.uv0_v;
+                            if bytes(&want) != bytes(dst) {
+                                *dst = want;
+                                any = true;
+                            }
+                        }
+                        if any {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            for (dirty, moved) in vertex_dirty.iter_mut().zip(&moved) {
+                *dirty |= moved.load(std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        seams.released.clear();
+        debug_assert!(
+            self.vertices.iter().zip(&self.source_verts).all(|(have, &from)| {
+                let mut want = src[from as usize];
+                (want.uv0_u, want.uv0_v) = (have.uv0_u, have.uv0_v);
+                bytes(&want) == bytes(have)
+            }),
+            "a vertex changed without being marked"
+        );
+
+        let mut vertex_ranges = std::mem::take(&mut self.patch.vertex_ranges);
+        let mut index_ranges = std::mem::take(&mut self.patch.index_ranges);
+        let written_verts = flagged_ranges(&vertex_dirty, PATCH_VERTEX_BLOCK, n, &mut vertex_ranges);
+        let written_indices = flagged_ranges(&index_dirty, PATCH_INDEX_BLOCK, new_len, &mut index_ranges);
+        // Past half of either buffer the ranges save nothing over sending it whole.
+        if written_verts * 2 < n.max(1) && written_indices * 2 < new_len.max(1) {
+            settle_ranges(&mut vertex_ranges, self.vertices.len());
+            settle_ranges(&mut index_ranges, self.tri_indices.len());
+            self.patch.vertex_ranges = vertex_ranges;
+            self.patch.index_ranges = index_ranges;
+        } else {
+            self.patch.clear();
+        }
+        self.group_tri_offsets.clear();
+        self.group_tris.clear();
+        self.group_vert_offsets.clear();
+        self.group_verts.clear();
+        self.is_identity = false;
+        self.uv_seams = Some(seams);
+        true
+    }
+
+    /// Records the state a patch leads to, once the new generations are stored.
+    fn seal_patch(&mut self) {
+        if self.patch.valid {
+            self.patch.to = self.signature();
+        }
     }
 
     /// Syncs the GPU surface buffer, evaluating enabled `ModifierStack` entries non-destructively
@@ -321,6 +876,10 @@ impl SurfaceRenderCache {
             self.sync(mesh);
             return;
         }
+        // Bringing the mesh below up to date can count as a change of its own, so it comes before its
+        // generations are read. Callers clear the marks of what moved after this, and this mesh is what
+        // shows once the modifiers are hidden or removed.
+        mesh.sync_moonshine_render_buffer();
         let mod_rev = mesh.modifiers.revision.max(1);
         let eval_ggen = mesh.dirty.geometry_generation ^ mod_rev.rotate_left(29);
         let eval_tgen = mesh.dirty.topology_generation ^ mod_rev.rotate_left(13);
@@ -340,6 +899,11 @@ impl SurfaceRenderCache {
         mesh.modifiers = stack;
         eval.mode = mesh.mode;
         eval.material_names = mesh.material_names.clone();
+        eval.hidden_backs = mesh.hidden_backs.clone();
+        eval.show_colors(!mesh.colors_hidden());
+        // The same goes for the result. A generation raised after this would be the one of the next edit,
+        // which would then look as if it was shown already.
+        eval.sync_moonshine_render_buffer();
         eval.dirty.geometry_generation = eval_ggen;
         eval.dirty.topology_generation = eval_tgen;
         eval.dirty.attribute_generation = base_agen;
@@ -348,7 +912,48 @@ impl SurfaceRenderCache {
         self.cached_mod_rev = mod_rev;
     }
 
+    /// Brings the render vertices up to date. During an edit or a drag, moved vertices keep the creases
+    /// they had, which is quick. Once it is over the shading is that of a mesh built from scratch, so
+    /// the same mesh always looks the same, whether it was just edited or came back from the history.
     pub fn sync(&mut self, mesh: &mut Mesh) {
+        self.sync_changes(mesh);
+        if self.creases_kept && !mesh.is_being_edited() {
+            let settled = self.refresh_in_place(mesh, true);
+            self.creases_kept = false;
+            if !settled {
+                // A crease opened: vertices have to be split, which readers see as a new topology.
+                mesh.dirty.topology_generation = mesh.dirty.topology_generation.wrapping_add(1);
+                self.sync_changes(mesh);
+            }
+        }
+    }
+
+    /// Makes the box as tight as the mesh.
+    fn fit_bounds(&mut self, mesh: &Mesh) {
+        let vc = mesh.geom.vertex_count();
+        if vc == 0 {
+            (self.bounds_min, self.bounds_max) = ([0.0; 3], [0.0; 3]);
+            return;
+        }
+        let geom = &mesh.geom;
+        let aabb = unsafe { crate::zig_ffi::dm_zig_compute_aabb_range(geom.px.as_ptr(), geom.py.as_ptr(), geom.pz.as_ptr(), vc) };
+        self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
+        self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
+    }
+
+    /// Names the triangles, their material slots and the vertices they point to. As long as it stays the
+    /// same, a reader that sent the indices still has the right ones.
+    pub fn layout(&self) -> u64 {
+        self.layout
+    }
+
+    /// No two layouts of any copy share a number.
+    fn renew_layout(&mut self) {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        self.layout = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    }
+
+    pub(crate) fn sync_changes(&mut self, mesh: &mut Mesh) {
         mesh.sync_moonshine_render_buffer();
         let ggen = mesh.dirty.geometry_generation;
         let tgen = mesh.dirty.topology_generation;
@@ -382,25 +987,35 @@ impl SurfaceRenderCache {
             let touched: usize = dirty_ranges.iter().map(|r| r.count as usize).sum();
             if touched > 0 && touched < vc / 2 {
                 if smooth_sculpt && self.is_identity {
+                    // A patch nobody has sent yet stays exact when the moved vertices are added to it:
+                    // a brush dab between a dynamic topology step and the next frame.
+                    let extend_patch = self.patch.valid && self.patch.to == self.signature();
+                    let mut may_shrink = false;
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
                         if e <= s {
                             continue;
                         }
+                        for (old, new) in self.vertices[s..e].iter().zip(&src_mv[s..e]) {
+                            may_shrink |= update_bounds_for_move(
+                                &mut self.bounds_min,
+                                &mut self.bounds_max,
+                                [old.px, old.py, old.pz],
+                                [new.px, new.py, new.pz],
+                            );
+                        }
                         self.vertices[s..e].copy_from_slice(&src_mv[s..e]);
                         if !self.dirty_render_full {
                             self.dirty_render_ranges
                                 .push(crate::dirty::DirtyRange::new(s as u32, (e - s) as u32));
                         }
-                        for v in &src_mv[s..e] {
-                            self.bounds_min[0] = self.bounds_min[0].min(v.px);
-                            self.bounds_min[1] = self.bounds_min[1].min(v.py);
-                            self.bounds_min[2] = self.bounds_min[2].min(v.pz);
-                            self.bounds_max[0] = self.bounds_max[0].max(v.px);
-                            self.bounds_max[1] = self.bounds_max[1].max(v.py);
-                            self.bounds_max[2] = self.bounds_max[2].max(v.pz);
+                        if extend_patch {
+                            self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(s as u32, (e - s) as u32));
                         }
+                    }
+                    if may_shrink {
+                        self.fit_bounds(mesh);
                     }
                     if !self.dirty_render_full {
                         crate::dirty::DirtyTracker::coalesce_ranges(&mut self.dirty_render_ranges);
@@ -412,20 +1027,48 @@ impl SurfaceRenderCache {
                     }
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
+                    if extend_patch {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.patch.vertex_ranges);
+                        self.seal_patch();
+                    }
                     return;
                 } else if smooth_sculpt && self.vert_to_render_head.len() == vc {
+                    // As above: a brush dab is added to a patch nobody has sent yet.
+                    let extend_patch = self.patch.valid && self.patch.to == self.signature();
+                    // Render vertices that no triangle uses stand as copies of mesh vertex 0.
+                    let unused: &[u32] = self.uv_seams.as_ref().map_or(&[], |seams| &seams.free);
+                    let mut may_shrink = false;
                     for r in dirty_ranges {
                         let s = (r.start as usize).min(vc);
                         let e = (s + r.count as usize).min(vc);
                         for vi in s..e {
                             let src = src_mv[vi];
-                            self.bounds_min[0] = self.bounds_min[0].min(src.px);
-                            self.bounds_min[1] = self.bounds_min[1].min(src.py);
-                            self.bounds_min[2] = self.bounds_min[2].min(src.pz);
-                            self.bounds_max[0] = self.bounds_max[0].max(src.px);
-                            self.bounds_max[1] = self.bounds_max[1].max(src.py);
-                            self.bounds_max[2] = self.bounds_max[2].max(src.pz);
+                            if vi == 0 {
+                                for &rv in unused {
+                                    let dst = &mut self.vertices[rv as usize];
+                                    let uv = (dst.uv0_u, dst.uv0_v);
+                                    *dst = src;
+                                    (dst.uv0_u, dst.uv0_v) = uv;
+                                    if !self.dirty_render_full {
+                                        self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                    }
+                                    if extend_patch {
+                                        self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                    }
+                                }
+                            }
                             let mut rv = self.vert_to_render_head[vi];
+                            if rv != u32::MAX {
+                                let old = self.vertices[rv as usize];
+                                may_shrink |= update_bounds_for_move(
+                                    &mut self.bounds_min,
+                                    &mut self.bounds_max,
+                                    [old.px, old.py, old.pz],
+                                    [src.px, src.py, src.pz],
+                                );
+                            } else {
+                                may_shrink = true;
+                            }
                             while rv != u32::MAX {
                                 let dst = &mut self.vertices[rv as usize];
                                 dst.px = src.px;
@@ -437,9 +1080,15 @@ impl SurfaceRenderCache {
                                 if !self.dirty_render_full {
                                     self.dirty_render_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
                                 }
+                                if extend_patch {
+                                    self.patch.vertex_ranges.push(crate::dirty::DirtyRange::new(rv, 1));
+                                }
                                 rv = self.vert_to_render_next[rv as usize];
                             }
                         }
+                    }
+                    if may_shrink {
+                        self.fit_bounds(mesh);
                     }
                     if !self.dirty_render_full {
                         crate::dirty::DirtyTracker::coalesce_ranges(&mut self.dirty_render_ranges);
@@ -451,27 +1100,23 @@ impl SurfaceRenderCache {
                     }
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
+                    if extend_patch {
+                        crate::dirty::DirtyTracker::coalesce_ranges(&mut self.patch.vertex_ranges);
+                        self.seal_patch();
+                    }
                     return;
                 } else if !smooth_sculpt && self.vert_to_render_head.len() == vc {
-                    self.sync_local_edit_dirty_ranges(src_mv, dirty_ranges, vc);
+                    if self.sync_local_edit_dirty_ranges(src_mv, dirty_ranges, vc) {
+                        self.fit_bounds(mesh);
+                    }
+                    self.creases_kept = true;
                     self.cached_geom_gen = ggen;
                     self.cached_attr_gen = agen;
                     return;
                 }
             }
 
-            if vc > 0 {
-                let aabb = unsafe {
-                    crate::zig_ffi::dm_zig_compute_aabb_range(
-                        mesh.geom.px.as_ptr(),
-                        mesh.geom.py.as_ptr(),
-                        mesh.geom.pz.as_ptr(),
-                        vc,
-                    )
-                };
-                self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
-                self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
-            }
+            self.fit_bounds(mesh);
             if smooth_sculpt {
                 for (dst, &sv) in self.vertices.iter_mut().zip(self.source_verts.iter()) {
                     let s = src_mv[sv as usize];
@@ -491,7 +1136,8 @@ impl SurfaceRenderCache {
                     dst.snorm8_tangent = s.snorm8_tangent;
                     dst.unorm8_color = s.unorm8_color;
                 }
-                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.normal_groups, self.normal_group_count);
+                recompute_split_normals(&mut self.vertices, &self.tri_indices, &self.own_normals, &self.normal_groups, self.normal_group_count);
+                self.creases_kept = true;
             }
             self.dirty_render_full = true;
             self.dirty_render_ranges.clear();
@@ -500,42 +1146,69 @@ impl SurfaceRenderCache {
             return;
         }
 
-        // Update cached local AABB via Zig SIMD for full rebuilds.
-        if vc > 0 {
-            let aabb = unsafe {
-                crate::zig_ffi::dm_zig_compute_aabb_range(
-                    mesh.geom.px.as_ptr(),
-                    mesh.geom.py.as_ptr(),
-                    mesh.geom.pz.as_ptr(),
-                    vc,
-                )
-            };
-            self.bounds_min = [aabb.min_x, aabb.min_y, aabb.min_z];
-            self.bounds_max = [aabb.max_x, aabb.max_y, aabb.max_z];
-        } else {
-            self.bounds_min = [0.0; 3];
-            self.bounds_max = [0.0; 3];
+        // A selection, new UVs, another shading or moved vertices leave the triangles alone. Many tools say that
+        // the topology changed all the same, so the triangles themselves are compared.
+        if tc > 0
+            && !smooth_sculpt
+            && !self.cached_smooth_sculpt
+            && self.refresh_in_place(mesh, false)
+        {
+            self.fit_bounds(mesh);
+            self.creases_kept = false;
+            mesh.dirty.flags = crate::dirty::DirtyFlags(mesh.dirty.flags.0 & !crate::dirty::DirtyFlags::UVS.0);
+            self.cached_geom_gen = ggen;
+            self.cached_topo_gen = tgen;
+            self.cached_attr_gen = agen;
+            self.cached_tri_count = tc;
+            return;
         }
 
+        // A smooth sculpt mesh without UV seams is copied one-to-one. After a topology change, such as a
+        // dynamic topology step, most of that copy is still right: write only what differs.
+        let patched = tc > 0
+            && smooth_sculpt
+            && mesh.geom.moonshine_vertices.len() >= vc
+            && if mesh.attrs.uv0_corner().is_none() { self.patch_identity_copy(mesh) } else { self.patch_seam_copy(mesh) };
+        // A sculpt mesh with UV seams whose topology changes once is likely to change again (dynamic
+        // topology): the rebuild below then keeps what the next change needs to be followed in place.
+        let follow_seams = !patched
+            && smooth_sculpt
+            && self.cached_smooth_sculpt
+            && self.cached_topo_gen != u64::MAX
+            && !self.vert_to_render_head.is_empty()
+            && self.normal_groups.is_empty();
+        if !patched {
+            self.uv_seams = None;
+        }
+        self.fit_bounds(mesh);
+
+        self.creases_kept = false;
         // Full topology/attribute rebuild with UV-seam + 45-degree auto-smooth crease normal splitting.
-        self.vertices.clear();
-        self.source_verts.clear();
-        self.normal_groups.clear();
-        self.normal_group_count = 0;
-        self.tri_indices.clear();
+        if !patched {
+            self.patch.clear();
+            self.vertices.clear();
+            self.source_verts.clear();
+            self.normal_groups.clear();
+            self.normal_group_count = 0;
+            self.tri_indices.clear();
+            self.vert_to_render_head.clear();
+            self.vert_to_render_next.clear();
+            self.own_normals.clear();
+            self.group_tri_offsets.clear();
+            self.group_tris.clear();
+            self.group_vert_offsets.clear();
+            self.group_verts.clear();
+            self.is_identity = false;
+            self.shading_key = None;
+        }
         self.tri_material_slots.clear();
-        self.vert_to_render_head.clear();
-        self.vert_to_render_next.clear();
-        self.group_tri_offsets.clear();
-        self.group_tris.clear();
-        self.group_vert_offsets.clear();
-        self.group_verts.clear();
-        self.is_identity = false;
 
         if tc > 0 {
             let src_mv = &mesh.geom.moonshine_vertices;
             let has_corner_uv = mesh.attrs.uv0_corner().is_some();
-            if smooth_sculpt && !has_corner_uv {
+            if patched {
+                // Brought up to date above.
+            } else if smooth_sculpt && !has_corner_uv {
                 // Direct 1:1 identity path for smooth sculpting (0 hashing, O(V) memcpy!).
                 self.vertices.extend_from_slice(src_mv);
                 self.source_verts.extend(0..(vc as u32));
@@ -584,59 +1257,26 @@ impl SurfaceRenderCache {
                 }
                 self.is_identity = self.vertices.len() == vc
                     && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
+                if follow_seams && tri_uvs.len() == mesh.geom.tri_indices.len() {
+                    let mut uses = vec![0u32; self.vertices.len()];
+                    for &id in &self.tri_indices {
+                        uses[id as usize] += 1;
+                    }
+                    self.uv_seams = Some(UvSeamState { src_tris: mesh.geom.tri_indices.clone(), src_uvs: tri_uvs, uses, free: Vec::new(), released: Vec::new() });
+                    // Updates go through each mesh vertex's list of render vertices from here on.
+                    self.is_identity = false;
+                }
             } else {
                 let tri_uvs = if has_corner_uv {
                     mesh.extract_triangle_uvs()
                 } else {
                     Vec::new()
                 };
-                let use_custom = !smooth_sculpt
-                    && mesh
-                        .attrs
-                        .get_u32(crate::attr::AttrDomain::Mesh, "use_custom_normals")
-                        .and_then(|c| c.first().copied())
-                        .unwrap_or(0)
-                        != 0;
-                let corner_normals = if use_custom && mesh.geom.nx.len() >= vc {
-                    (0..(tc * 3))
-                        .map(|c| {
-                            let vi = mesh.geom.tri_indices[c] as usize;
-                            if vi < vc {
-                                pack_oct_normal(mesh.geom.nx[vi], mesh.geom.ny[vi], mesh.geom.nz[vi])
-                            } else {
-                                pack_oct_normal(0.0, 1.0, 0.0)
-                            }
-                        })
-                        .collect()
-                } else {
-                    let crease_cos = if smooth_sculpt {
-                        -1.1
-                    } else {
-                        mesh.attrs
-                            .get_f32(crate::attr::AttrDomain::Mesh, "auto_smooth_cos")
-                            .and_then(|c| c.first().copied())
-                            .unwrap_or(0.70710678)
-                    };
-                    let face_smooth = if smooth_sculpt {
-                        None
-                    } else {
-                        mesh.attrs.get_u32(crate::attr::AttrDomain::Face, "face_smooth")
-                    };
-                    compute_auto_smooth_corner_normals(
-                        &mesh.geom.px,
-                        &mesh.geom.py,
-                        &mesh.geom.pz,
-                        &mesh.geom.tri_indices,
-                        &mesh.geom.tri_to_face,
-                        face_smooth,
-                        vc,
-                        crease_cos,
-                    )
-                };
-                let mut map: std::collections::HashMap<(u32, u32, u32, u32), u32> =
-                    std::collections::HashMap::with_capacity(vc + vc / 2);
-                let mut ngroup_map: std::collections::HashMap<(u32, u32), u32> =
-                    std::collections::HashMap::with_capacity(vc + vc / 4);
+                let corner_normals = edit_corner_normals(mesh);
+                if !uses_vertex_normals(mesh) {
+                    self.own_normals.extend_from_slice(own_normals::codes(&mesh.geom, &mesh.attrs).unwrap_or_default());
+                }
+                let mut groups = 0u32;
                 self.vert_to_render_head.resize(vc, u32::MAX);
                 self.vert_to_render_next.reserve(vc + vc / 2);
                 self.vertices.reserve(vc + vc / 2);
@@ -652,62 +1292,61 @@ impl SurfaceRenderCache {
                         [s.uv0_u, s.uv0_v]
                     };
                     let oct = corner_normals[c];
-                    let key = (vi, uv[0].to_bits(), uv[1].to_bits(), oct);
-                    let out_idx = *map.entry(key).or_insert_with(|| {
-                        let idx = self.vertices.len() as u32;
-                        let mut v = src_mv[vi as usize];
+                    let vu = vi as usize;
+                    let (u_bits, v_bits) = (uv[0].to_bits(), uv[1].to_bits());
+                    // A mesh vertex has few render vertices, so looking through them is quicker than hashing.
+                    let (mut found, mut group) = (u32::MAX, u32::MAX);
+                    let mut cur = self.vert_to_render_head[vu];
+                    while cur != u32::MAX {
+                        let rv = &self.vertices[cur as usize];
+                        if rv.oct_normal == oct {
+                            group = self.normal_groups[cur as usize];
+                            if rv.uv0_u.to_bits() == u_bits && rv.uv0_v.to_bits() == v_bits {
+                                found = cur;
+                                break;
+                            }
+                        }
+                        cur = self.vert_to_render_next[cur as usize];
+                    }
+                    if found == u32::MAX {
+                        found = self.vertices.len() as u32;
+                        if group == u32::MAX {
+                            group = groups;
+                            groups += 1;
+                        }
+                        let mut v = src_mv[vu];
                         v.uv0_u = uv[0];
                         v.uv0_v = uv[1];
                         v.oct_normal = oct;
-                        let ng_next = ngroup_map.len() as u32;
-                        let ng = *ngroup_map.entry((vi, oct)).or_insert(ng_next);
                         self.vertices.push(v);
                         self.source_verts.push(vi);
-                        self.normal_groups.push(ng);
-                        let vu = vi as usize;
+                        self.normal_groups.push(group);
                         self.vert_to_render_next.push(self.vert_to_render_head[vu]);
-                        self.vert_to_render_head[vu] = idx;
-                        idx
-                    });
-                    self.tri_indices.push(out_idx);
+                        self.vert_to_render_head[vu] = found;
+                    }
+                    self.tri_indices.push(found);
                 }
-                self.normal_group_count = ngroup_map.len();
+                self.normal_group_count = groups as usize;
+                self.shading_key = refresh::shading_key(mesh);
                 self.is_identity = self.vertices.len() == vc
                     && self.source_verts.iter().enumerate().all(|(i, &sv)| sv == i as u32);
             }
 
-            // Per-triangle material slot array (supports both U32 and I32 face slot columns).
-            self.tri_material_slots.resize(tc, 0);
-            if let Some(fslots) = mesh
-                .attrs
-                .get_u32(crate::attr::AttrDomain::Face, crate::attr::semantic::MATERIAL_SLOT)
-            {
-                for t in 0..tc {
-                    let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                    if f < fslots.len() {
-                        self.tri_material_slots[t] = fslots[f];
-                    }
-                }
-            } else if let Some(fslots) = mesh
-                .attrs
-                .get_i32(crate::attr::AttrDomain::Face, crate::attr::semantic::MATERIAL_SLOT)
-            {
-                for t in 0..tc {
-                    let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                    if f < fslots.len() {
-                        self.tri_material_slots[t] = fslots[f].max(0) as u32;
-                    }
-                }
-            }
+            self.tri_material_slots = refresh::material_slots(mesh);
         }
+        self.renew_layout();
 
         self.dirty_render_full = true;
         self.dirty_render_ranges.clear();
+        mesh.dirty.flags = crate::dirty::DirtyFlags(
+            mesh.dirty.flags.0 & !crate::dirty::DirtyFlags::UVS.0,
+        );
         self.cached_geom_gen = ggen;
         self.cached_topo_gen = tgen;
         self.cached_attr_gen = agen;
         self.cached_tri_count = tc;
         self.cached_smooth_sculpt = smooth_sculpt;
+        self.seal_patch();
     }
 
     fn ensure_split_normal_csr(&mut self) {
@@ -789,23 +1428,29 @@ impl SurfaceRenderCache {
         src_mv: &[crate::zig_ffi::MoonshineVertex48],
         dirty_ranges: &[crate::dirty::DirtyRange],
         vc: usize,
-    ) {
+    ) -> bool {
         let n = self.vertices.len();
         let use_groups = self.normal_groups.len() == n && self.normal_group_count > 0;
         let gcount = if use_groups { self.normal_group_count } else { n };
         let mut touched_groups: Vec<u32> = Vec::new();
+        let mut may_shrink = false;
         for r in dirty_ranges {
             let s = (r.start as usize).min(vc);
             let e = (s + r.count as usize).min(vc);
             for vi in s..e {
                 let src = src_mv[vi];
-                self.bounds_min[0] = self.bounds_min[0].min(src.px);
-                self.bounds_min[1] = self.bounds_min[1].min(src.py);
-                self.bounds_min[2] = self.bounds_min[2].min(src.pz);
-                self.bounds_max[0] = self.bounds_max[0].max(src.px);
-                self.bounds_max[1] = self.bounds_max[1].max(src.py);
-                self.bounds_max[2] = self.bounds_max[2].max(src.pz);
                 let mut rv = self.vert_to_render_head[vi];
+                if rv != u32::MAX {
+                    let old = self.vertices[rv as usize];
+                    may_shrink |= update_bounds_for_move(
+                        &mut self.bounds_min,
+                        &mut self.bounds_max,
+                        [old.px, old.py, old.pz],
+                        [src.px, src.py, src.pz],
+                    );
+                } else {
+                    may_shrink = true;
+                }
                 while rv != u32::MAX {
                     let rvu = rv as usize;
                     let dst = &mut self.vertices[rvu];
@@ -871,6 +1516,17 @@ impl SurfaceRenderCache {
                 let v0 = self.vertices[self.tri_indices[b] as usize];
                 let v1 = self.vertices[self.tri_indices[b + 1] as usize];
                 let v2 = self.vertices[self.tri_indices[b + 2] as usize];
+                if !self.own_normals.is_empty() {
+                    let corner = (0..3).find(|&k| {
+                        let rv = self.tri_indices[b + k];
+                        g == if use_groups { self.normal_groups[rv as usize] } else { rv }
+                    });
+                    let own = corner.and_then(|k| own_corner_normal(&self.own_normals, b, k, [v0, v1, v2]));
+                    if let Some([x, y, z]) = own {
+                        (ax, ay, az) = (ax + x, ay + y, az + z);
+                        continue;
+                    }
+                }
                 let e1x = v1.px - v0.px;
                 let e1y = v1.py - v0.py;
                 let e1z = v1.pz - v0.pz;
@@ -904,7 +1560,28 @@ impl SurfaceRenderCache {
                 self.dirty_render_ranges.clear();
             }
         }
+        may_shrink
     }
+}
+
+#[inline]
+fn update_bounds_for_move(
+    bounds_min: &mut [f32; 3],
+    bounds_max: &mut [f32; 3],
+    old_p: [f32; 3],
+    new_p: [f32; 3],
+) -> bool {
+    let mut may_shrink = false;
+    for k in 0..3 {
+        if (old_p[k] <= bounds_min[k] && new_p[k] > bounds_min[k])
+            || (old_p[k] >= bounds_max[k] && new_p[k] < bounds_max[k])
+        {
+            may_shrink = true;
+        }
+        bounds_min[k] = bounds_min[k].min(new_p[k]);
+        bounds_max[k] = bounds_max[k].max(new_p[k]);
+    }
+    may_shrink
 }
 
 #[inline]
@@ -944,53 +1621,55 @@ fn compute_auto_smooth_corner_normals(
     let tc = tri_indices.len() / 3;
     let mut tri_unit = vec![[0.0f32; 3]; tc];
     let mut tri_area_n = vec![[0.0f32; 3]; tc];
-    let mut counts = vec![0u32; vc];
-    let mut face_tri_counts: Vec<u32> = Vec::new();
-    let mut face_accum_n: Vec<[f32; 3]> = Vec::new();
-
-    for t in 0..tc {
-        let i0 = tri_indices[t * 3] as usize;
-        let i1 = tri_indices[t * 3 + 1] as usize;
-        let i2 = tri_indices[t * 3 + 2] as usize;
-        if i0 < vc { counts[i0] += 1; }
-        if i1 < vc { counts[i1] += 1; }
-        if i2 < vc { counts[i2] += 1; }
-        if i0 >= vc || i1 >= vc || i2 >= vc {
-            continue;
-        }
-        let e1x = px[i1] - px[i0];
-        let e1y = py[i1] - py[i0];
-        let e1z = pz[i1] - pz[i0];
-        let e2x = px[i2] - px[i0];
-        let e2y = py[i2] - py[i0];
-        let e2z = pz[i2] - pz[i0];
-        let cx = e1y * e2z - e1z * e2y;
-        let cy = e1z * e2x - e1x * e2z;
-        let cz = e1x * e2y - e1y * e2x;
-        tri_area_n[t] = [cx, cy, cz];
-        let len = (cx * cx + cy * cy + cz * cz).sqrt();
-        if len > 1e-12 {
-            let inv = 1.0 / len;
-            tri_unit[t] = [cx * inv, cy * inv, cz * inv];
-        }
-        if let Some(&fid) = tri_to_face.get(t) {
-            let f = fid as usize;
-            if f >= face_tri_counts.len() {
-                face_tri_counts.resize(f + 1, 0);
-                face_accum_n.resize(f + 1, [0.0; 3]);
+    {
+        let (units, areas) = (SharedMut(tri_unit.as_mut_ptr()), SharedMut(tri_area_n.as_mut_ptr()));
+        parallel_for(tc, 4096, |first, last| {
+            let (units, areas) = (&units, &areas);
+            for t in first..last {
+                let [i0, i1, i2] = [0, 1, 2].map(|k| tri_indices[t * 3 + k] as usize);
+                if i0 >= vc || i1 >= vc || i2 >= vc {
+                    continue;
+                }
+                let e1x = px[i1] - px[i0];
+                let e1y = py[i1] - py[i0];
+                let e1z = pz[i1] - pz[i0];
+                let e2x = px[i2] - px[i0];
+                let e2y = py[i2] - py[i0];
+                let e2z = pz[i2] - pz[i0];
+                let cx = e1y * e2z - e1z * e2y;
+                let cy = e1z * e2x - e1x * e2z;
+                let cz = e1x * e2y - e1y * e2x;
+                let len = (cx * cx + cy * cy + cz * cz).sqrt();
+                // SAFETY: every triangle belongs to one chunk.
+                unsafe {
+                    *areas.0.add(t) = [cx, cy, cz];
+                    if len > 1e-12 {
+                        let inv = 1.0 / len;
+                        *units.0.add(t) = [cx * inv, cy * inv, cz * inv];
+                    }
+                }
             }
-            face_tri_counts[f] += 1;
-            face_accum_n[f][0] += cx;
-            face_accum_n[f][1] += cy;
-            face_accum_n[f][2] += cz;
+        });
+    }
+    let faces = tri_to_face.iter().take(tc).max().map_or(0, |&f| f as usize + 1);
+    let mut face_tri_counts = vec![0u32; faces];
+    let mut face_accum_n: Vec<[f32; 3]> = Vec::new();
+    let is_whole = |t: usize| (0..3).all(|k| (tri_indices[t * 3 + k] as usize) < vc);
+    for (t, &f) in tri_to_face.iter().take(tc).enumerate() {
+        face_tri_counts[f as usize] += u32::from(is_whole(t));
+    }
+    if face_tri_counts.iter().any(|&count| count > 1) {
+        face_accum_n.resize(faces, [0.0; 3]);
+        for (t, &f) in tri_to_face.iter().take(tc).enumerate().filter(|&(t, _)| is_whole(t)) {
+            face_accum_n[f as usize].iter_mut().zip(tri_area_n[t]).for_each(|(sum, n)| *sum += n);
         }
     }
     // Triangles sharing a single quad or n-gon face (`face_tri_counts[f] > 1`) use the face's unified Newell normal
     // so quads and dissolved n-gons shade cleanly as one planar face instead of creased internal diagonals.
-    for t in 0..tc {
+    for t in 0..if face_accum_n.is_empty() { 0 } else { tc } {
         if let Some(&fid) = tri_to_face.get(t) {
             let f = fid as usize;
-            if f < face_tri_counts.len() && face_tri_counts[f] > 1 {
+            if face_tri_counts[f] > 1 {
                 let fn_acc = face_accum_n[f];
                 let flen = (fn_acc[0] * fn_acc[0] + fn_acc[1] * fn_acc[1] + fn_acc[2] * fn_acc[2]).sqrt();
                 if flen > 1e-12 {
@@ -1001,25 +1680,15 @@ fn compute_auto_smooth_corner_normals(
         }
     }
 
-    let mut offsets = vec![0u32; vc + 1];
-    for v in 0..vc {
-        offsets[v + 1] = offsets[v] + counts[v];
-    }
-    let mut csr_tris = vec![0u32; offsets[vc] as usize];
-    let mut cursor = offsets[..vc].to_vec();
-    for t in 0..tc {
-        for k in 0..3 {
-            let vi = tri_indices[t * 3 + k] as usize;
-            if vi < vc {
-                let pos = cursor[vi] as usize;
-                csr_tris[pos] = t as u32;
-                cursor[vi] += 1;
-            }
-        }
-    }
+    let mut around = VertexAdjacency::default();
+    around.rebuild_vert_tris(vc, tri_indices);
+    let (offsets, csr_tris) = (&around.vert_tri_offsets, &around.vert_tris);
 
     let mut out = vec![0u32; tc * 3];
-    for t in 0..tc {
+    let out_at = out.as_mut_ptr() as usize;
+    crate::pool::parallel_for(tc, 4096, |first, last| for t in first..last {
+        // Every triangle writes its own three corners only.
+        let out = unsafe { std::slice::from_raw_parts_mut((out_at as *mut u32).add(t * 3), 3) };
         let fn_t = tri_unit[t];
         let is_flat = face_smooth
             .map(|fs| {
@@ -1029,9 +1698,9 @@ fn compute_auto_smooth_corner_normals(
             .unwrap_or(false);
         if is_flat || crease_cos > 1.0 {
             let flat_oct = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
-            out[t * 3] = flat_oct;
-            out[t * 3 + 1] = flat_oct;
-            out[t * 3 + 2] = flat_oct;
+            out[0] = flat_oct;
+            out[1] = flat_oct;
+            out[2] = flat_oct;
             continue;
         }
         for k in 0..3 {
@@ -1059,19 +1728,97 @@ fn compute_auto_smooth_corner_normals(
             let len = (sx * sx + sy * sy + sz * sz).sqrt();
             if len > 1e-12 {
                 let inv = 1.0 / len;
-                out[c] = pack_oct_normal(sx * inv, sy * inv, sz * inv);
+                out[k] = pack_oct_normal(sx * inv, sy * inv, sz * inv);
             } else {
-                out[c] = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
+                out[k] = pack_oct_normal(fn_t[0], fn_t[1], fn_t[2]);
             }
         }
-    }
+    });
     out
+}
+
+/// The normal of its own of corner `k` of the triangle whose corners start at `first`, as long as twice its area.
+#[inline]
+fn own_corner_normal(own_normals: &[u32], first: usize, k: usize, tri: [crate::zig_ffi::MoonshineVertex48; 3]) -> Option<[f32; 3]> {
+    let code = *own_normals.get(first + k)?;
+    own_normals::weighted_normal(code, [0, 1, 2].map(|step| tri[(k + step) % 3]).map(|v| [v.px, v.py, v.pz]))
+}
+
+pub(crate) fn unpack_oct_normal(packed: u32) -> [f32; 3] {
+    let part = |bits: u32| f32::from(bits as u16 as i16) / 32767.0;
+    let (mut x, mut z) = (part(packed), part(packed >> 16));
+    let y = 1.0 - x.abs() - z.abs();
+    if y < 0.0 {
+        (x, z) = ((1.0 - z.abs()).copysign(x), (1.0 - x.abs()).copysign(z));
+    }
+    let length = (x * x + y * y + z * z).sqrt();
+    [x, y, z].map(|c| c / length)
+}
+
+impl Mesh {
+    /// The unit normal of every triangle corner as the mesh is shaded outside sculpt mode.
+    pub fn shown_corner_normals(&self) -> Vec<[f32; 3]> {
+        edit_corner_normals(self).into_iter().map(unpack_oct_normal).collect()
+    }
+}
+
+/// Whether the shading takes the normals of the vertices as they are.
+fn uses_vertex_normals(mesh: &Mesh) -> bool {
+    let set = mesh.attrs.get_u32(crate::attr::AttrDomain::Mesh, "use_custom_normals").and_then(|c| c.first().copied()).unwrap_or(0) != 0;
+    set && mesh.geom.nx.len() >= mesh.geom.vertex_count()
+}
+
+/// The packed normal of every triangle corner of a mesh outside sculpt mode.
+fn edit_corner_normals(mesh: &Mesh) -> Vec<u32> {
+    use crate::attr::AttrDomain;
+    let geom = &mesh.geom;
+    let vc = geom.vertex_count();
+    if uses_vertex_normals(mesh) {
+        return geom
+            .tri_indices
+            .iter()
+            .map(|&v| {
+                let vi = v as usize;
+                if vi < vc {
+                    pack_oct_normal(geom.nx[vi], geom.ny[vi], geom.nz[vi])
+                } else {
+                    pack_oct_normal(0.0, 1.0, 0.0)
+                }
+            })
+            .collect();
+    }
+    let crease_cos = mesh
+        .attrs
+        .get_f32(AttrDomain::Mesh, "auto_smooth_cos")
+        .and_then(|c| c.first().copied())
+        .unwrap_or(0.70710678);
+    let face_smooth = mesh.attrs.get_u32(AttrDomain::Face, "face_smooth");
+    let own = own_normals::read(geom, &mesh.attrs);
+    let packed = |n: &[f32; 3]| (*n != [0.0; 3]).then(|| pack_oct_normal(n[0], n[1], n[2]));
+    if let Some(all) = own.as_ref().and_then(|own| own.iter().map(packed).collect()) {
+        return all;
+    }
+    let mut shaded = compute_auto_smooth_corner_normals(
+        &geom.px,
+        &geom.py,
+        &geom.pz,
+        &geom.tri_indices,
+        &geom.tri_to_face,
+        face_smooth,
+        vc,
+        crease_cos,
+    );
+    for (shaded, own) in shaded.iter_mut().zip(own.iter().flatten()) {
+        *shaded = packed(own).unwrap_or(*shaded);
+    }
+    shaded
 }
 
 /// Fast O(V + T) normal recomputation preserving hard auto-smooth creases while keeping smooth UV seams welded.
 fn recompute_split_normals(
     verts: &mut [crate::zig_ffi::MoonshineVertex48],
     tri_indices: &[u32],
+    own_normals: &[u32],
     normal_groups: &[u32],
     group_count: usize,
 ) {
@@ -1079,7 +1826,7 @@ fn recompute_split_normals(
     let use_groups = normal_groups.len() == n && group_count > 0;
     let accum_len = if use_groups { group_count } else { n };
     let mut accum = vec![[0.0f32; 3]; accum_len];
-    for tri in tri_indices.chunks_exact(3) {
+    for (t, tri) in tri_indices.chunks_exact(3).enumerate() {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
         let i2 = tri[2] as usize;
@@ -1098,12 +1845,13 @@ fn recompute_split_normals(
         let cx = e1y * e2z - e1z * e2y;
         let cy = e1z * e2x - e1x * e2z;
         let cz = e1x * e2y - e1y * e2x;
-        for idx in [i0, i1, i2] {
+        for (k, idx) in [i0, i1, i2].into_iter().enumerate() {
             let g = if use_groups { normal_groups[idx] as usize } else { idx };
             if g < accum_len {
-                accum[g][0] += cx;
-                accum[g][1] += cy;
-                accum[g][2] += cz;
+                let [x, y, z] = own_corner_normal(own_normals, t * 3, k, [v0, v1, v2]).unwrap_or([cx, cy, cz]);
+                accum[g][0] += x;
+                accum[g][1] += y;
+                accum[g][2] += z;
             }
         }
     }
@@ -1126,10 +1874,12 @@ fn recompute_split_normals(
 pub struct UvOverlayCache {
     /// Flat `[u0, v0, u1, v1, ...]` (`edge_count * 4` floats).
     pub uv_edge_pairs: Vec<f32>,
-    /// Per-segment flag byte (`EDGE_FLAG_SELECTED | EDGE_FLAG_SEAM | EDGE_FLAG_SHARP | EDGE_FLAG_BOUNDARY`).
+    /// Per-segment flag byte (`EDGE_FLAG_*`).
     pub uv_edge_flags: Vec<u8>,
     cached_topo_gen: u64,
     cached_attr_gen: u64,
+    uv_cuts: UvCutEdges,
+    links: uv_elements::CornerEdges,
 }
 
 impl UvOverlayCache {
@@ -1156,9 +1906,8 @@ impl UvOverlayCache {
         }
 
         let tc = mesh.geom.tri_count();
-        let dense_uv_preview = tc > 100_000;
-        let uv_cuts = if dense_uv_preview { std::collections::HashSet::new() } else { collect_uv_cut_edges(mesh) };
-        let interior_stride = if dense_uv_preview { (tc / 40_000).max(1) } else { 1 };
+        self.uv_cuts.sync(mesh);
+        let uv_cuts = &self.uv_cuts;
         let use_tri_corner = corner_uvs.is_some_and(|c| c.len() == tc * 3) || mesh.topo.is_none();
         if use_tri_corner {
             let owned_tri_uvs;
@@ -1168,80 +1917,23 @@ impl UvOverlayCache {
                 owned_tri_uvs = mesh.extract_triangle_uvs();
                 &owned_tri_uvs
             };
-            let topo_ref = mesh.topo.as_ref();
-            // Detect internal triangulation diagonals of quads/n-gons so the 2D UV view stays quad-first!
-            let has_poly_faces = !dense_uv_preview
-                && topo_ref.is_none()
-                && mesh.geom.tri_to_face.len() == tc
-                && mesh.geom.tri_to_face.iter().enumerate().any(|(i, &f)| i > 0 && f == mesh.geom.tri_to_face[i - 1]);
-            let mut internal_diags: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::new();
-            if has_poly_faces {
-                let mut seen: std::collections::HashSet<(u32, u32, u32)> = std::collections::HashSet::with_capacity(tc * 2);
-                for t in 0..tc {
-                    let f = mesh.geom.tri_to_face[t];
-                    let vs = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                    for k in 0..3 {
-                        let a = vs[k];
-                        let b = vs[(k + 1) % 3];
-                        let key = if a < b { (f, a, b) } else { (f, b, a) };
-                        if !seen.insert(key) {
-                            internal_diags.insert(key);
-                        }
-                    }
+            self.links.sync(mesh);
+            let links = &self.links;
+            let triangles = &mesh.geom.tri_indices;
+            let flags_of = |c: usize| {
+                let mut fl = 0u8;
+                if uv_cuts.contains(triangles[c], triangles[uv_elements::next_corner(c)]) { fl |= EDGE_FLAG_UV_CUT; }
+                if links.rim[c] { fl |= EDGE_FLAG_BOUNDARY; }
+                if mesh.topo.is_some() {
+                    let ei = links.edge[c] as usize;
+                    if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
+                    if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
                 }
-            }
-            let est_tris = if dense_uv_preview { (tc + interior_stride - 1) / interior_stride } else { tc };
-            self.uv_edge_pairs.reserve(est_tris * 12);
-            self.uv_edge_flags.reserve(est_tris * 3);
-            for t in 0..tc {
-                let f = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32);
-                let face_selected = mesh.attrs.face_select.get(f as usize);
-                if dense_uv_preview && !face_selected && (t % interior_stride) != 0 {
-                    continue;
-                }
-                let tb = t * 3;
-                let verts = [
-                    mesh.geom.tri_indices[tb],
-                    mesh.geom.tri_indices[tb + 1],
-                    mesh.geom.tri_indices[tb + 2],
-                ];
-                let uvs = [tri_uvs[tb], tri_uvs[tb + 1], tri_uvs[tb + 2]];
-                for k in 0..3 {
-                    let nk = (k + 1) % 3;
-                    let (va, vb) = (verts[k], verts[nk]);
-                    let topo_edge = if let Some(hm) = topo_ref {
-                        let e = hm.find_edge(va, vb);
-                        if e.is_none() {
-                            // Internal triangulation diagonal of a quad/n-gon face — omit from UV wireframe.
-                            continue;
-                        }
-                        e
-                    } else {
-                        if has_poly_faces {
-                            let key = if va < vb { (f, va, vb) } else { (f, vb, va) };
-                            if internal_diags.contains(&key) {
-                                continue;
-                            }
-                        }
-                        None
-                    };
-                    self.uv_edge_pairs.extend_from_slice(&[uvs[k][0], uvs[k][1], uvs[nk][0], uvs[nk][1]]);
-                    let verts_selected = mesh.attrs.vert_select.get(va as usize) && mesh.attrs.vert_select.get(vb as usize);
-                    let mut fl = if face_selected || verts_selected { EDGE_FLAG_SELECTED } else { 0u8 };
-                    if !uv_cuts.is_empty() {
-                        let uv_key = if va < vb { (va, vb) } else { (vb, va) };
-                        if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
-                    }
-                    if let (Some(hm), Some(e)) = (topo_ref, topo_edge) {
-                        let ei = e as usize;
-                        if mesh.attrs.edge_select.get(ei) { fl |= EDGE_FLAG_SELECTED; }
-                        if mesh.attrs.edge_seam.get(ei) { fl |= EDGE_FLAG_SEAM; }
-                        if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
-                        if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
-                    }
-                    self.uv_edge_flags.push(fl);
-                }
-            }
+                fl
+            };
+            // Both sides of a seam are given, so that they can be told from an edge that is cut.
+            let repeats = |flags: u8| flags & (EDGE_FLAG_SEAM | EDGE_FLAG_UV_CUT) != 0;
+            (self.uv_edge_pairs, self.uv_edge_flags) = uv_elements::uv_lines(mesh, links, tri_uvs, flags_of, repeats);
         } else if let Some(hm) = mesh.topo.as_ref() {
             let fc = hm.live_face_count();
             self.uv_edge_pairs.reserve(fc * 16);
@@ -1281,36 +1973,13 @@ impl UvOverlayCache {
                         if mesh.attrs.edge_sharp.get(ei) { fl |= EDGE_FLAG_SHARP; }
                         if hm.edge_radial_count(e) == 1 { fl |= EDGE_FLAG_BOUNDARY; }
                     }
-                    let uv_key = if va < vb { (va as u32, vb as u32) } else { (vb as u32, va as u32) };
-                    if uv_cuts.contains(&uv_key) { fl |= EDGE_FLAG_UV_CUT; }
+                    if uv_cuts.contains(va as u32, vb as u32) { fl |= EDGE_FLAG_UV_CUT; }
                     self.uv_edge_flags.push(fl);
                     he = next;
                     guard += 1;
                     if he == start || he == crate::topology::NONE || guard > 1024 {
                         break;
                     }
-                }
-            }
-        } else {
-            let tc = mesh.geom.tri_count();
-            let tri_uvs = mesh.extract_triangle_uvs();
-            self.uv_edge_pairs.reserve(tc * 12);
-            self.uv_edge_flags.reserve(tc * 3);
-            for t in 0..tc {
-                let u0 = tri_uvs[t * 3];
-                let u1 = tri_uvs[t * 3 + 1];
-                let u2 = tri_uvs[t * 3 + 2];
-                let vs = [mesh.geom.tri_indices[t * 3], mesh.geom.tri_indices[t * 3 + 1], mesh.geom.tri_indices[t * 3 + 2]];
-                self.uv_edge_pairs.extend_from_slice(&[
-                    u0[0], u0[1], u1[0], u1[1],
-                    u1[0], u1[1], u2[0], u2[1],
-                    u2[0], u2[1], u0[0], u0[1],
-                ]);
-                for k in 0..3 {
-                    let a = vs[k];
-                    let b = vs[(k + 1) % 3];
-                    let key = if a < b { (a, b) } else { (b, a) };
-                    self.uv_edge_flags.push(if uv_cuts.contains(&key) { EDGE_FLAG_UV_CUT } else { 0 });
                 }
             }
         }
@@ -1354,7 +2023,7 @@ pub fn pick_vertex_ndc(
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if dist > 1e-4 {
                         let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
                             let ti = hit.tri_index as usize;
                             let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                             let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -1441,7 +2110,7 @@ pub fn pick_edge_ndc(
                     let eps = (dist * 2e-3).max(1e-3);
                     if dist > eps {
                         let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                        if let Some(hit) = mesh.ray_bvh.raycast(&mesh.geom, eye, dir, dist - eps) {
+                        if let Some(hit) = mesh.raycast_shown(eye, dir, dist - eps) {
                             let ti = hit.tri_index as usize;
                             let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                             let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -1734,6 +2403,18 @@ pub fn select_in_screen_lasso(
     select_screen_shape(mesh, view_proj, domain, op, xray, &shape)
 }
 
+fn clear_non_target_selection_domains(mesh: &mut Mesh, target: SelectionDomain) {
+    if target != SelectionDomain::Vertex && mesh.attrs.vert_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.vert_select.clear_all();
+    }
+    if target != SelectionDomain::Edge && mesh.attrs.edge_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.edge_select.clear_all();
+    }
+    if target != SelectionDomain::Face && mesh.attrs.face_select.as_words().iter().any(|&w| w != 0) {
+        mesh.attrs.face_select.clear_all();
+    }
+}
+
 fn select_screen_shape(
     mesh: &mut Mesh,
     view_proj: &[f32; 16],
@@ -1745,6 +2426,7 @@ fn select_screen_shape(
     if !view_proj.iter().all(|v| v.is_finite()) {
         return 0;
     }
+    clear_non_target_selection_domains(mesh, domain);
     let mvp = mul_mat4(view_proj, &mesh.transform);
     let inv_mvp = if !xray { invert_mat4(&mvp) } else { None };
     if inv_mvp.is_some() {
@@ -1759,7 +2441,6 @@ fn select_screen_shape(
             let px = &mesh.geom.px;
             let py = &mesh.geom.py;
             let pz = &mesh.geom.pz;
-            let rbvh = &mesh.ray_bvh;
             parallel_for(vc, 1024, |s, e| {
                 for i in s..e {
                     let p = [px[i], py[i], pz[i]];
@@ -1771,7 +2452,7 @@ fn select_screen_shape(
                         let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                         if dist > 1e-4 {
                             let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                            if let Some(hit) = rbvh.raycast(&mesh.geom, eye, dir, dist - 1e-3) {
+                            if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
                                 let ti = hit.tri_index as usize;
                                 let h0 = mesh.geom.tri_indices[ti * 3] as usize;
                                 let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
@@ -1803,9 +2484,10 @@ fn select_screen_shape(
             let mut hits = vec![0u8; ec];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
-            let rbvh = &mesh.ray_bvh;
-            for e in hm.edge_alive.iter_ones() {
-                let ei = e as usize;
+            let hits_p = SharedMut(hits.as_mut_ptr());
+            parallel_for(ec, 1024, |s, e| {
+            let hits_p = &hits_p;
+            for ei in (s..e).filter(|&ei| hm.edge_alive.get(ei)) {
                 let a = hm.edge_v0[ei] as usize;
                 let b = hm.edge_v1[ei] as usize;
                 let pa = [geom.px[a], geom.py[a], geom.pz[a]];
@@ -1822,7 +2504,7 @@ fn select_screen_shape(
                     let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
                     let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if dist > 1e-4 {
-                        if let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
+                        if let Some(hit) = mesh.raycast_shown(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) {
                             let ti = hit.tri_index as usize;
                             let h0 = geom.tri_indices[ti * 3] as usize;
                             let h1 = geom.tri_indices[ti * 3 + 1] as usize;
@@ -1835,8 +2517,10 @@ fn select_screen_shape(
                         }
                     }
                 }
-                hits[ei] = 1;
+                // SAFETY: every edge belongs to one chunk.
+                unsafe { *hits_p.0.add(ei) = 1 };
             }
+            });
             mesh.attrs.edge_select.resize(ec, false);
             if op == SelectOpMode::Replace { mesh.attrs.edge_select.clear_all(); }
             let mut count = 0u32;
@@ -1855,10 +2539,12 @@ fn select_screen_shape(
             let mut hits = vec![0u8; fc];
             let hm = mesh.topo.as_ref().unwrap();
             let geom = &mesh.geom;
-            let rbvh = &mesh.ray_bvh;
+            let hits_p = SharedMut(hits.as_mut_ptr());
+            parallel_for(fc, 1024, |s, e| {
+            let hits_p = &hits_p;
             let mut ring = Vec::with_capacity(8);
             let mut proj_ring: Vec<[f32; 2]> = Vec::with_capacity(8);
-            for f in hm.face_alive.iter_ones() {
+            for f in (s as u32..e as u32).filter(|&f| hm.face_alive.get(f as usize)) {
                 hm.face_vertices(f, &mut ring);
                 if ring.is_empty() { continue; }
                 proj_ring.clear();
@@ -1891,7 +2577,7 @@ fn select_screen_shape(
                         if dist <= 1e-4 {
                             return true;
                         }
-                        let Some(hit) = rbvh.raycast(geom, eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) else {
+                        let Some(hit) = mesh.raycast_shown(eye, [d[0] / dist, d[1] / dist, d[2] / dist], dist - 1e-3) else {
                             return true;
                         };
                         if hit.face_index == f {
@@ -1928,8 +2614,10 @@ fn select_screen_shape(
                         continue;
                     }
                 }
-                hits[f as usize] = 1;
+                // SAFETY: every face belongs to one chunk.
+                unsafe { *hits_p.0.add(f as usize) = 1 };
             }
+            });
             mesh.attrs.face_select.resize(fc, false);
             if op == SelectOpMode::Replace { mesh.attrs.face_select.clear_all(); }
             let mut count = 0u32;
@@ -1950,7 +2638,7 @@ fn select_screen_shape(
 // ============================================================================
 
 #[inline]
-fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -2098,6 +2786,276 @@ mod surface_cache_tests {
     use crate::primitives::make_icosphere;
     use crate::MeshMode;
 
+    /// Buffers of a reader that sends the cache to a graphics card: whole after a rebuild, only the
+    /// patch when the cache offers one that starts from what the reader last sent.
+    #[derive(Default)]
+    struct PatchReader {
+        vertices: Vec<crate::zig_ffi::MoonshineVertex48>,
+        indices: Vec<u32>,
+        signature: [u64; 6],
+        patched: usize,
+        whole: usize,
+        elements_sent: usize,
+    }
+
+    impl PatchReader {
+        fn read(&mut self, cache: &mut SurfaceRenderCache) {
+            if let Some(patch) = cache.patch_from(self.signature) {
+                self.vertices.resize(cache.vertices.len(), Default::default());
+                self.indices.resize(cache.tri_indices.len(), 0);
+                for r in &patch.vertex_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.vertices[a..b].copy_from_slice(&cache.vertices[a..b]);
+                    self.elements_sent += b - a;
+                }
+                for r in &patch.index_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.indices[a..b].copy_from_slice(&cache.tri_indices[a..b]);
+                    self.elements_sent += b - a;
+                }
+                self.patched += 1;
+            } else if cache.dirty_render_full {
+                self.vertices.clone_from(&cache.vertices);
+                self.indices.clone_from(&cache.tri_indices);
+                self.whole += 1;
+            } else {
+                for r in &cache.dirty_render_ranges {
+                    let (a, b) = (r.start as usize, (r.start + r.count) as usize);
+                    self.vertices[a..b].copy_from_slice(&cache.vertices[a..b]);
+                }
+            }
+            self.signature = cache.signature();
+            cache.dirty_render_full = false;
+            cache.dirty_render_ranges.clear();
+            cache.patch.clear();
+        }
+    }
+
+    #[test]
+    fn after_dyntopo_steps_a_reader_that_sends_only_the_patch_holds_the_whole_mesh() {
+        use crate::primitives::make_icosphere;
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let mut cache = SurfaceRenderCache::default();
+        let mut reader = PatchReader::default();
+        // What every caller does: bring the cache up to date, then forget the mesh's moved vertices.
+        let sync = |cache: &mut SurfaceRenderCache, mesh: &mut crate::Mesh| {
+            cache.sync(mesh);
+            mesh.clear_gpu_dirty_ranges();
+        };
+        sync(&mut cache, &mut mesh);
+        reader.read(&mut cache);
+        assert_eq!(reader.whole, 1, "the first read sends the whole mesh");
+
+        let brush = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let (mut grew, mut shrank, mut stale, mut extended) = (0, 0, 0, 0);
+        for step in 0..48usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            // Fine detail splits edges, coarse detail on the way back collapses what was split.
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let (tris_before, verts_before) = (mesh.geom.tri_count(), mesh.geom.vertex_count());
+            let topology_before = mesh.dirty.topology_generation;
+            mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            grew += usize::from(mesh.geom.tri_count() > tris_before);
+            shrank += usize::from(mesh.geom.vertex_count() < verts_before);
+            let changed = mesh.dirty.topology_generation != topology_before;
+
+            // Every fifth step the cache is brought up to date between the refine and the dab, as an app
+            // does that syncs after each call: the dab's vertices are added to the unread patch.
+            let synced_between = step % 5 == 4;
+            if synced_between {
+                sync(&mut cache, &mut mesh);
+            }
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            mesh.sculpt_dab(center, center, brush);
+            mesh.end_sculpt_stroke();
+            sync(&mut cache, &mut mesh);
+            if changed {
+                assert!(cache.dirty_render_full, "step {step}: readers that send whole buffers after a topology change must still be told to");
+                extended += usize::from(synced_between && cache.patch_from(reader.signature).is_some());
+            }
+            // Every eleventh step a dab as large as the mesh follows before the reader comes. The cache
+            // then rewrites all vertices, and the patch from before must not be offered.
+            if step % 11 == 10 {
+                mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+                mesh.sculpt_dab(center, center, BrushParams { radius: 3.0, strength: 0.02, ..brush });
+                mesh.end_sculpt_stroke();
+                sync(&mut cache, &mut mesh);
+                assert!(cache.patch_from(reader.signature).is_none(), "step {step}: a patch from before the whole-mesh dab must not be offered");
+                stale += 1;
+            }
+            // Every seventh step two refines pass before the reader comes: their patches are joined.
+            if step % 7 == 6 {
+                mesh.dyntopo_refine_in_sphere([-center[0], center[1], center[2]], 0.22, 0.022);
+                sync(&mut cache, &mut mesh);
+            }
+            reader.read(&mut cache);
+
+            let vc = mesh.geom.vertex_count();
+            assert!(cache.vertices == mesh.geom.moonshine_vertices[..vc], "step {step}: the render copy differs from the mesh");
+            assert!(cache.tri_indices == mesh.geom.tri_indices, "step {step}: the render indices differ from the mesh");
+            assert!(reader.vertices == cache.vertices, "step {step}: the reader's vertices differ after {} patches", reader.patched);
+            assert!(reader.indices == cache.tri_indices, "step {step}: the reader's indices differ after {} patches", reader.patched);
+            assert_eq!(cache.source_verts.len(), vc);
+            assert!(cache.source_verts.iter().enumerate().all(|(i, &v)| v == i as u32), "step {step}: the copy is one-to-one");
+        }
+        assert!(grew >= 10 && shrank >= 5, "the stroke must both split ({grew}) and collapse ({shrank})");
+        assert!(stale >= 4, "stale patches must have been refused, got {stale}");
+        assert!(extended >= 5, "a dab after an unread patch must extend it, got {extended}");
+        assert!(reader.patched >= 30, "most steps must be sent as a patch, got {} of 48 ({} whole)", reader.patched, reader.whole);
+        let whole_mesh = cache.vertices.len() + cache.tri_indices.len();
+        assert!(
+            reader.elements_sent / reader.patched < whole_mesh / 4,
+            "a patch must be a small part of the mesh: {} of {whole_mesh} elements per patch",
+            reader.elements_sent / reader.patched
+        );
+    }
+
+    /// The seam-split copy must draw what a copy built from scratch draws, and its own records must
+    /// add up: use counts, each mesh vertex's list of render vertices, and the free ones.
+    fn assert_seam_copy_is_sound(cache: &SurfaceRenderCache, mesh: &crate::Mesh, when: &str) {
+        let mut fresh_mesh = mesh.clone();
+        let mut fresh = SurfaceRenderCache::default();
+        fresh.sync(&mut fresh_mesh);
+        assert_eq!(cache.tri_indices.len(), fresh.tri_indices.len(), "{when}: triangle count");
+        let bytes = |v: &crate::zig_ffi::MoonshineVertex48| unsafe { *(v as *const crate::zig_ffi::MoonshineVertex48).cast::<[u8; 48]>() };
+        let differing = cache
+            .tri_indices
+            .iter()
+            .zip(&fresh.tri_indices)
+            .filter(|&(&a, &b)| bytes(&cache.vertices[a as usize]) != bytes(&fresh.vertices[b as usize]))
+            .count();
+        assert_eq!(differing, 0, "{when}: {differing} triangle corners draw another vertex than a fresh copy");
+
+        let Some(seams) = cache.uv_seams.as_ref() else {
+            return;
+        };
+        let vc = mesh.geom.vertex_count();
+        let mut uses = vec![0u32; cache.vertices.len()];
+        for &id in &cache.tri_indices {
+            uses[id as usize] += 1;
+        }
+        assert!(uses == seams.uses, "{when}: the use counts are off");
+        assert_eq!(cache.vert_to_render_head.len(), vc, "{when}: one list per mesh vertex");
+        let mut listed = vec![0u32; cache.vertices.len()];
+        for v in 0..vc {
+            let mut cur = cache.vert_to_render_head[v];
+            while cur != u32::MAX {
+                assert_eq!(cache.source_verts[cur as usize] as usize, v, "{when}: render vertex {cur} is in the list of another mesh vertex");
+                listed[cur as usize] += 1;
+                cur = cache.vert_to_render_next[cur as usize];
+            }
+        }
+        for id in 0..cache.vertices.len() {
+            let expected = u32::from(uses[id] > 0);
+            assert_eq!(listed[id], expected, "{when}: render vertex {id} with {} uses is listed {} times", uses[id], listed[id]);
+            assert!((cache.source_verts[id] as usize) < vc, "{when}: render vertex {id} points past the mesh");
+        }
+        let mut free = seams.free.clone();
+        free.sort_unstable();
+        let unused: Vec<u32> = (0..cache.vertices.len() as u32).filter(|&id| uses[id as usize] == 0).collect();
+        assert!(free == unused, "{when}: the free list is not the unused vertices");
+        // Every render vertex is a true copy of its mesh vertex, the unused ones of mesh vertex 0.
+        for (id, vertex) in cache.vertices.iter().enumerate() {
+            let mut expected = mesh.geom.moonshine_vertices[cache.source_verts[id] as usize];
+            (expected.uv0_u, expected.uv0_v) = (vertex.uv0_u, vertex.uv0_v);
+            assert!(bytes(&expected) == bytes(vertex), "{when}: render vertex {id} with {} uses is not a copy of its mesh vertex", uses[id]);
+        }
+    }
+
+    #[test]
+    fn dyntopo_on_a_mesh_with_uv_seams_updates_the_render_copy_in_place() {
+        use crate::primitives::make_icosphere;
+        use crate::sculpt::{BrushKind, BrushParams, FalloffCurve};
+
+        let mut mesh = make_icosphere(1.0, 5);
+        mesh.geom.recompute_normals_full();
+        mesh.uv_project_box(1.0);
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(true);
+        let mut cache = SurfaceRenderCache::default();
+        let mut reader = PatchReader::default();
+        let sync = |cache: &mut SurfaceRenderCache, mesh: &mut crate::Mesh| {
+            cache.sync(mesh);
+            mesh.clear_gpu_dirty_ranges();
+        };
+        sync(&mut cache, &mut mesh);
+        reader.read(&mut cache);
+        assert!(cache.vertices.len() > mesh.geom.vertex_count(), "the box projection must leave UV seams");
+
+        let brush = BrushParams { kind: BrushKind::Draw, radius: 0.22, strength: 0.4, falloff: FalloffCurve::Smooth, ..Default::default() };
+        let (mut grew, mut shrank, mut extended) = (0, 0, 0);
+        for step in 0..48usize {
+            let angle = step as f32 * 0.21;
+            let center = [angle.sin() * 0.6, 0.25 * (angle * 0.7).cos(), (1.0 - 0.36 * angle.sin().powi(2) - 0.0625 * (angle * 0.7).cos().powi(2)).sqrt()];
+            let detail = if step % 3 == 2 { 0.11 } else { 0.022 };
+            let (tris_before, verts_before) = (mesh.geom.tri_count(), mesh.geom.vertex_count());
+            mesh.dyntopo_refine_in_sphere(center, 0.22, detail);
+            grew += usize::from(mesh.geom.tri_count() > tris_before);
+            shrank += usize::from(mesh.geom.vertex_count() < verts_before);
+            assert_eq!(mesh.attrs.uv0_corner().map(<[_]>::len), Some(mesh.geom.tri_indices.len()), "step {step}: dyntopo keeps a UV per corner");
+
+            // Every fifth step the cache is synced between the refine and the dab, as an app does that
+            // syncs after each call: the dab's vertices are added to the unread patch.
+            let synced_between = step % 5 == 4;
+            if synced_between {
+                sync(&mut cache, &mut mesh);
+                assert_seam_copy_is_sound(&cache, &mesh, &format!("step {step} after the refine"));
+            }
+            let offered_before_dab = cache.patch_from(reader.signature).is_some();
+            mesh.begin_sculpt_stroke(BrushKind::Draw, center);
+            mesh.sculpt_dab(center, center, brush);
+            mesh.end_sculpt_stroke();
+            sync(&mut cache, &mut mesh);
+            extended += usize::from(synced_between && offered_before_dab && cache.patch_from(reader.signature).is_some());
+            reader.read(&mut cache);
+
+            assert_seam_copy_is_sound(&cache, &mesh, &format!("step {step}"));
+            assert!(reader.vertices == cache.vertices, "step {step}: the reader's vertices differ after {} patches", reader.patched);
+            assert!(reader.indices == cache.tri_indices, "step {step}: the reader's indices differ after {} patches", reader.patched);
+        }
+        assert!(grew >= 10 && shrank >= 5, "the stroke must both split ({grew}) and collapse ({shrank})");
+        assert!(cache.uv_seams.is_some(), "the copy must still be followed in place at the end");
+
+        // Render vertices that nothing uses stand as copies of mesh vertex 0: a dab that moves it,
+        // with no topology change, must move them too and tell the reader.
+        let coarse_at = [0.6 * 1.0f32.sin(), 0.25 * 0.7f32.cos(), 0.8];
+        for _ in 0..6 {
+            if cache.uv_seams.as_ref().is_some_and(|seams| !seams.free.is_empty()) {
+                break;
+            }
+            mesh.dyntopo_refine_in_sphere(coarse_at, 0.22, 0.2);
+            sync(&mut cache, &mut mesh);
+        }
+        reader.read(&mut cache);
+        assert!(cache.uv_seams.as_ref().is_some_and(|seams| !seams.free.is_empty()), "collapsing must leave unused render vertices");
+        let first = [mesh.geom.px[0], mesh.geom.py[0], mesh.geom.pz[0]];
+        mesh.begin_sculpt_stroke(BrushKind::Draw, first);
+        mesh.sculpt_dab(first, first, BrushParams { radius: 0.1, ..brush });
+        mesh.end_sculpt_stroke();
+        assert!(first != [mesh.geom.px[0], mesh.geom.py[0], mesh.geom.pz[0]], "the dab must move mesh vertex 0");
+        sync(&mut cache, &mut mesh);
+        assert!(cache.patch_from(reader.signature).is_none(), "nothing is pending after a read, so the dab reports its vertices the usual way");
+        reader.read(&mut cache);
+        assert_seam_copy_is_sound(&cache, &mesh, "after a dab on mesh vertex 0");
+        assert!(reader.vertices == cache.vertices, "the reader's vertices differ after a dab on mesh vertex 0");
+        assert!(extended >= 3, "a dab after an unread patch must extend it, got {extended}");
+        assert!(reader.patched >= 30, "most steps must be sent as a patch, got {} of 48 ({} whole)", reader.patched, reader.whole);
+        let whole_mesh = cache.vertices.len() + cache.tri_indices.len();
+        assert!(
+            reader.elements_sent / reader.patched < whole_mesh / 4,
+            "a patch must be a small part of the mesh: {} of {whole_mesh} elements per patch",
+            reader.elements_sent / reader.patched
+        );
+        let unused = cache.uv_seams.as_ref().map_or(0, |seams| seams.free.len());
+        assert!(unused * 4 < cache.vertices.len(), "unused render vertices must not pile up: {unused} of {}", cache.vertices.len());
+    }
+
     #[test]
     fn edit_mode_local_drag_emits_partial_dirty_ranges_with_exact_split_normals() {
         let mut mesh = make_icosphere(1.0, 3);
@@ -2118,6 +3076,7 @@ mod surface_cache_tests {
             mesh.attrs.vert_select.set(v, true);
         }
         let mut sess = EditTransformSession::default();
+        mesh.begin_edit();
         assert_eq!(sess.begin(&mesh), 3);
         let delta: [f32; 16] = [
             1.0, 0.0, 0.0, 0.0,
@@ -2135,7 +3094,7 @@ mod surface_cache_tests {
 
         // Compare incremental split normals against a fresh full recompute_split_normals!
         let mut reference = sc.vertices.clone();
-        recompute_split_normals(&mut reference, &sc.tri_indices, &sc.normal_groups, sc.normal_group_count);
+        recompute_split_normals(&mut reference, &sc.tri_indices, &[], &sc.normal_groups, sc.normal_group_count);
         for (i, (got, want)) in sc.vertices.iter().zip(reference.iter()).enumerate() {
             assert_eq!(got.px.to_bits(), want.px.to_bits(), "px mismatch at render vert {i}");
             assert_eq!(got.py.to_bits(), want.py.to_bits(), "py mismatch at render vert {i}");
@@ -2224,6 +3183,116 @@ mod surface_cache_tests {
         assert!(
             picked_back_v.is_none(),
             "Obscured back vertex must never be picked through the solid front face! got {picked_back_v:?}"
+        );
+    }
+
+    #[test]
+    fn marquee_select_in_edge_domain_clears_stale_vertex_and_face_selections() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        mesh.set_mode(MeshMode::Edit);
+        mesh.attrs.vert_select.set(0, true);
+        mesh.attrs.vert_select.set(3, true);
+        mesh.attrs.face_select.set(0, true);
+        mesh.attrs.face_select.set(1, true);
+
+        let id16 = Mesh::IDENTITY_MAT4;
+        let selected_edges = select_in_screen_box(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Edge,
+            [-1.5, -1.5],
+            [1.5, 1.5],
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_edges > 0);
+        assert_eq!(mesh.attrs.vert_select.count_ones(), 0, "vert_select must be cleared when selecting edges");
+        assert_eq!(mesh.attrs.face_select.count_ones(), 0, "face_select must be cleared when selecting edges");
+        assert_eq!(mesh.attrs.edge_select.count_ones() as u32, selected_edges);
+
+        // Circle and lasso in Face domain must similarly clear stale Edge selections.
+        let selected_faces = select_in_screen_circle(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Face,
+            [0.0, 0.0],
+            2.0,
+            1.0,
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_faces > 0);
+        assert_eq!(mesh.attrs.vert_select.count_ones(), 0);
+        assert_eq!(mesh.attrs.edge_select.count_ones(), 0);
+
+        let lasso = [[-1.5f32, -1.5], [1.5, -1.5], [1.5, 1.5], [-1.5, 1.5]];
+        let selected_verts = select_in_screen_lasso(
+            &mut mesh,
+            &id16,
+            SelectionDomain::Vertex,
+            &lasso,
+            SelectOpMode::Replace,
+            true,
+        );
+        assert!(selected_verts > 0);
+        assert_eq!(mesh.attrs.edge_select.count_ones(), 0);
+        assert_eq!(mesh.attrs.face_select.count_ones(), 0);
+    }
+
+    #[test]
+    fn partial_sculpt_and_undo_keep_surface_bounds_tight() {
+        let mut mesh = crate::primitives::make_uv_sphere(1.0, 24, 16);
+        mesh.set_mode(crate::MeshMode::Sculpt);
+        mesh.ensure_pbvh(false);
+        let mut cache = SurfaceRenderCache::default();
+        cache.sync(&mut mesh);
+        let (orig_min, orig_max) = mesh.local_bounds();
+        assert!((cache.bounds_max[2] - orig_max[2]).abs() < 1e-5);
+
+        // Push the +Z pole outward with Draw, then undo: bounds must expand then shrink back exactly.
+        mesh.begin_sculpt_stroke(crate::BrushKind::Draw, [0.0, 0.0, 1.0]);
+        let draw = crate::BrushParams {
+            kind: crate::BrushKind::Draw,
+            radius: 0.35,
+            strength: 0.5,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], draw);
+        mesh.end_sculpt_stroke();
+        cache.sync(&mut mesh);
+        let (drawn_min, drawn_max) = mesh.local_bounds();
+        assert!(drawn_max[2] > orig_max[2] + 0.02);
+        assert!(
+            (cache.bounds_max[2] - drawn_max[2]).abs() < 1e-5 && (cache.bounds_min[2] - drawn_min[2]).abs() < 1e-5,
+            "cache bounds {:?}..{:?} must match mesh bounds {:?}..{:?} after Draw",
+            cache.bounds_min, cache.bounds_max, drawn_min, drawn_max
+        );
+
+        assert!(mesh.undo());
+        cache.sync(&mut mesh);
+        assert!(
+            (cache.bounds_max[2] - orig_max[2]).abs() < 1e-5 && (cache.bounds_min[2] - orig_min[2]).abs() < 1e-5,
+            "cache bounds {:?}..{:?} must shrink back to {:?}..{:?} after Draw undo",
+            cache.bounds_min, cache.bounds_max, orig_min, orig_max
+        );
+
+        // Pull the +Z pole inward with negative Draw: bounds must tighten immediately on partial sync.
+        mesh.begin_sculpt_stroke(crate::BrushKind::Draw, [0.0, 0.0, 1.0]);
+        let indent = crate::BrushParams {
+            kind: crate::BrushKind::Draw,
+            radius: 0.35,
+            strength: -0.5,
+            ..Default::default()
+        };
+        mesh.sculpt_dab([0.0, 0.0, 1.0], [0.0, 0.0, 1.0], indent);
+        mesh.end_sculpt_stroke();
+        cache.sync(&mut mesh);
+        let (indent_min, indent_max) = mesh.local_bounds();
+        assert!(indent_max[2] < orig_max[2] - 0.02);
+        assert!(
+            (cache.bounds_max[2] - indent_max[2]).abs() < 1e-5 && (cache.bounds_min[2] - indent_min[2]).abs() < 1e-5,
+            "cache bounds {:?}..{:?} must tighten to {:?}..{:?} on inward sculpt",
+            cache.bounds_min, cache.bounds_max, indent_min, indent_max
         );
     }
 }

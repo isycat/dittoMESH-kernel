@@ -558,6 +558,9 @@ pub export fn dm_zig_sphere_aabb_cull(
     return hit_count;
 }
 
+/// How far past its edges a triangle counts as hit by a pick ray, as a part of its size.
+const EDGE_ALLOWANCE: f32 = 2.5e-4;
+
 /// Tests `count` SoA leaf AABBs against a ray `(ox, oy, oz) + t * (dx, dy, dz)` in 8-wide SIMD.
 /// Outputs hit leaf indices and their entry `t_near` values for front-to-back traversal.
 pub export fn dm_zig_ray_aabb_cull(
@@ -640,6 +643,10 @@ pub export fn dm_zig_ray_aabb_cull(
 }
 
 /// Möller–Trumbore ray-triangle intersection over a list of triangle indices inside a PBVH leaf.
+///
+/// A triangle reaches `EDGE_ALLOWANCE` of its size past each edge. Two triangles that share an edge
+/// round a ray near it in their own ways, and with exact edges both can call it outside: the ray
+/// then slips between them. The reported `u` and `v` stay inside the triangle.
 pub export fn dm_zig_ray_tris_subset(
     px: [*]const f32,
     py: [*]const f32,
@@ -687,19 +694,20 @@ pub export fn dm_zig_ray_tris_subset(
         const sy = oy - ay;
         const sz = oz - az;
         const u = (sx * hx + sy * hy + sz * hz) * inv_det;
-        if (u < 0.0 or u > 1.0) continue;
+        if (u < -EDGE_ALLOWANCE or u > 1.0 + EDGE_ALLOWANCE) continue;
 
         const qx = sy * e1z - sz * e1y;
         const qy = sz * e1x - sx * e1z;
         const qz = sx * e1y - sy * e1x;
         const v = (dx * qx + dy * qy + dz * qz) * inv_det;
-        if (v < 0.0 or u + v > 1.0) continue;
+        if (v < -EDGE_ALLOWANCE or u + v > 1.0 + EDGE_ALLOWANCE) continue;
 
         const t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
         if (t > 1e-6 and t < best.t) {
+            const u_in = @min(@max(u, 0.0), 1.0);
             best.t = t;
-            best.u = u;
-            best.v = v;
+            best.u = u_in;
+            best.v = @min(@max(v, 0.0), 1.0 - u_in);
             best.tri_index = tid;
         }
     }

@@ -58,6 +58,14 @@ pub unsafe extern "C" fn dm_gpu_remove_mesh(gpu: *mut DmGpuContext, mesh_id: u64
     }
 }
 
+/// Says that a texture holds sRGB colour (base colour, emissive) and not plain numbers. Call it before the first upload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_mark_colour_texture(gpu: *mut DmGpuContext, tex_key: u64) {
+    if !gpu.is_null() {
+        unsafe { (*gpu).inner.mark_colour_texture(tex_key) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_gpu_upload_texture_bgra(
     gpu: *mut DmGpuContext,
@@ -99,6 +107,48 @@ pub unsafe extern "C" fn dm_gpu_upload_texture_rect_bgra(
         (*gpu)
             .inner
             .upload_texture_rect_bgra(tex_key, full_width, full_height, x, y, rw, rh, pixels, revision)
+    }))
+}
+
+/// Batched sparse sub-rect upload: uploads `rect_count` `[x, y, rw, rh]` dirty rects in one FFI call,
+/// tightly packing mip-0 rows and coalescing CPU/GPU mip-chain updates once per mip level.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_upload_texture_rects_bgra(
+    gpu: *mut DmGpuContext,
+    tex_key: u64,
+    full_width: u32,
+    full_height: u32,
+    rects_xywh: *const u32,
+    rect_count: u32,
+    full_pixels_argb: *const u32,
+    revision: u64,
+) -> i32 {
+    if gpu.is_null() || full_pixels_argb.is_null() || full_width == 0 || full_height == 0 {
+        return 0;
+    }
+    if rect_count == 0 {
+        return 1;
+    }
+    if rects_xywh.is_null() {
+        return 0;
+    }
+    let count = (full_width as usize).saturating_mul(full_height as usize);
+    let pixels = unsafe { slice::from_raw_parts(full_pixels_argb, count) };
+    let rc = (rect_count as usize).min(256);
+    let raw_rects = unsafe { slice::from_raw_parts(rects_xywh, rc * 4) };
+    let mut rects = Vec::with_capacity(rc);
+    for i in 0..rc {
+        rects.push([
+            raw_rects[i * 4],
+            raw_rects[i * 4 + 1],
+            raw_rects[i * 4 + 2],
+            raw_rects[i * 4 + 3],
+        ]);
+    }
+    i32::from(catch_ffi_panic("dm_gpu_upload_texture_rects_bgra", false, || unsafe {
+        (*gpu)
+            .inner
+            .upload_texture_rects_bgra(tex_key, full_width, full_height, &rects, pixels, revision)
     }))
 }
 
@@ -214,6 +264,31 @@ pub unsafe extern "C" fn dm_gpu_flush_readback(
     let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
     catch_ffi_panic("dm_gpu_flush_readback", -1, || {
         match unsafe { (*gpu).inner.flush_readback(out_buf) } {
+            Ok(written) => written as i32,
+            Err(err) => {
+                set_last_error(err);
+                -1
+            }
+        }
+    })
+}
+
+/// Copies a frame that finished since the last harvest into `out_bgra` without waiting or drawing.
+/// Returns the bytes written, `0` while no newer frame is ready, or `-1` on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dm_gpu_take_ready_frame(
+    gpu: *mut DmGpuContext,
+    out_bgra: *mut u8,
+    out_cap: u32,
+) -> i32 {
+    clear_last_error();
+    if gpu.is_null() || out_bgra.is_null() {
+        set_last_error("dm_gpu_take_ready_frame: null required argument");
+        return -1;
+    }
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_bgra, out_cap as usize) };
+    catch_ffi_panic("dm_gpu_take_ready_frame", -1, || {
+        match unsafe { (*gpu).inner.take_ready_frame(out_buf) } {
             Ok(written) => written as i32,
             Err(err) => {
                 set_last_error(err);

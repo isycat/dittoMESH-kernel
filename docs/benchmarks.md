@@ -31,7 +31,6 @@ cargo run --release -p dittomesh-bench
 | Catmull-Clark Level 7 (98.3K quads) | 11.20 ms | **0.99–1.35 ms** | **8.3–11.3× faster** |
 | Catmull-Clark Level 6 (24.5K quads) | 4.15 ms | **0.38–0.65 ms** | **6.4–10.9× faster** |
 | Voxel Remesh (5,120 tris, v=0.05 → ~7.6K quads) | 31.75 ms | **2.76–3.99 ms** | **8.0–11.5× faster** |
-| Smart UV Project (5,120 / 20,480 tris, Corner UVs) | 2.57 / 9.43 ms | **0.32 / 1.09 ms** | **8.0× / 8.7× faster** |
 | Raycast (100K / 1M / 4M verts) | 1.37 / 2.78 / 4.03 µs | **0.16 / 0.44 / 0.67 µs** | **6.0–8.6× faster** |
 
 ## Layered PBR, Substance Graph, Mesh Map Baking & Interactive Painting Breakdown

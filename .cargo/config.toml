@@ -1,0 +1,5 @@
+# The Zig half of the kernel is built for x86_64_v3 (crates/dittomesh-core/build.rs), so every
+# x86-64 build outside macOS already needs AVX2. Giving Rust the same baseline lets its loops use
+# the wide registers too, with identical results.
+[target.'cfg(all(target_arch = "x86_64", not(target_os = "macos")))']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

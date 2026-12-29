@@ -15,7 +15,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::Mutex;
 
 use crate::geometry::GeometryStore;
@@ -43,23 +43,50 @@ pub struct IslandPlacement {
     pub ty: f32,
 }
 
+/// Precomputed 2D affine form of [`IslandPlacement`] folding `sin_cos`, scale, and quarter rotation once per island.
+#[derive(Debug, Clone, Copy)]
+pub struct IslandAffine {
+    m00: f32,
+    m01: f32,
+    tx: f32,
+    m10: f32,
+    m11: f32,
+    ty: f32,
+}
+
+impl IslandAffine {
+    #[inline(always)]
+    pub fn apply(self, uv: [f32; 2]) -> [f32; 2] {
+        [
+            self.m00 * uv[0] + self.m01 * uv[1] + self.tx,
+            self.m10 * uv[0] + self.m11 * uv[1] + self.ty,
+        ]
+    }
+}
+
 impl IslandPlacement {
     #[inline]
-    pub fn transform_uv(&self, uv: [f32; 2], scale: f32, base_u: f32, base_v: f32) -> [f32; 2] {
+    pub fn affine(&self, scale: f32, base_u: f32, base_v: f32) -> IslandAffine {
         let (s, c) = self.pre_angle.sin_cos();
-        let ru = uv[0] * c - uv[1] * s;
-        let rv = uv[0] * s + uv[1] * c;
-        let lu = (ru - self.min_u) * scale;
-        let lv = (rv - self.min_v) * scale;
+        let cs = c * scale;
+        let ss = s * scale;
+        let ou = -self.min_u * scale;
+        let ov = -self.min_v * scale;
         let bw = self.rot_w * scale;
         let bh = self.rot_h * scale;
-        let (qx, qy) = match self.rot_quarter & 3 {
-            1 => (bh - lv, lu),
-            2 => (bw - lu, bh - lv),
-            3 => (lv, bw - lu),
-            _ => (lu, lv),
-        };
-        [base_u + self.tx + qx, base_v + self.ty + qy]
+        let bu = base_u + self.tx;
+        let bv = base_v + self.ty;
+        match self.rot_quarter & 3 {
+            1 => IslandAffine { m00: -ss, m01: -cs, tx: bu + bh - ov, m10: cs, m11: -ss, ty: bv + ou },
+            2 => IslandAffine { m00: -cs, m01: ss, tx: bu + bw - ou, m10: -ss, m11: -cs, ty: bv + bh - ov },
+            3 => IslandAffine { m00: ss, m01: cs, tx: bu + ov, m10: -cs, m11: ss, ty: bv + bw - ou },
+            _ => IslandAffine { m00: cs, m01: -ss, tx: bu + ou, m10: ss, m11: cs, ty: bv + ov },
+        }
+    }
+
+    #[inline]
+    pub fn transform_uv(&self, uv: [f32; 2], scale: f32, base_u: f32, base_v: f32) -> [f32; 2] {
+        self.affine(scale, base_u, base_v).apply(uv)
     }
 }
 
@@ -130,34 +157,31 @@ pub fn find_min_area_angle(tris: &[u32], corner_uvs: &[[f32; 2]]) -> f32 {
     let mut best_angle = 0.0f32;
     let mut best_area = base_area * 0.99;
 
-    // Evaluate area-weighted PCA principal-axis orientation (ideal for smooth/organic/curved pelts).
-    let (mut mx, mut my, mut w_sum) = (0.0f64, 0.0f64, 0.0f64);
+    // Single-pass area-weighted PCA principal-axis orientation via parallel-axis covariance identity.
+    let (mut sx, mut sy, mut sxx, mut sxy, mut syy, mut w_sum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for &ti in tris.iter().step_by(step) {
         let tb = ti as usize * 3;
         let (a, b, c) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
         let area = 0.5 * ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (c[0] - a[0]) as f64 * (b[1] - a[1]) as f64).abs();
-        let w = area.max(1e-8);
-        mx += w * (a[0] as f64 + b[0] as f64 + c[0] as f64) / 3.0;
-        my += w * (a[1] as f64 + b[1] as f64 + c[1] as f64) / 3.0;
-        w_sum += w;
+        let w = area.max(1e-8) * (1.0 / 3.0);
+        for p in [a, b, c] {
+            let x = p[0] as f64;
+            let y = p[1] as f64;
+            sx += w * x;
+            sy += w * y;
+            sxx += w * x * x;
+            sxy += w * x * y;
+            syy += w * y * y;
+        }
+        w_sum += w * 3.0;
     }
     if w_sum > 1e-12 {
-        mx /= w_sum;
-        my /= w_sum;
-        let (mut cxx, mut cxy, mut cyy) = (0.0f64, 0.0f64, 0.0f64);
-        for &ti in tris.iter().step_by(step) {
-            let tb = ti as usize * 3;
-            let (a, b, c) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
-            let area = 0.5 * ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (c[0] - a[0]) as f64 * (b[1] - a[1]) as f64).abs();
-            let w = area.max(1e-8) / 3.0;
-            for p in [a, b, c] {
-                let dx = p[0] as f64 - mx;
-                let dy = p[1] as f64 - my;
-                cxx += w * dx * dx;
-                cxy += w * dx * dy;
-                cyy += w * dy * dy;
-            }
-        }
+        let inv_w = 1.0 / w_sum;
+        let mx = sx * inv_w;
+        let my = sy * inv_w;
+        let cxx = sxx - w_sum * mx * mx;
+        let cxy = sxy - w_sum * mx * my;
+        let cyy = syy - w_sum * my * my;
         let pca_ang = (-0.5 * (2.0 * cxy).atan2(cxx - cyy) as f32).rem_euclid(std::f32::consts::FRAC_PI_2);
         let pca_area = eval_hull_area(pca_ang);
         if pca_area < best_area {
@@ -166,22 +190,109 @@ pub fn find_min_area_angle(tris: &[u32], corner_uvs: &[[f32; 2]]) -> f32 {
         }
     }
 
-    for i in 0..hull.len() {
+    let h = hull.len();
+    let dot_u = |p: [f32; 2], tx: f32, ty: f32| p[0] * tx + p[1] * ty;
+    let dot_v = |p: [f32; 2], nx: f32, ny: f32| p[0] * nx + p[1] * ny;
+
+    // Exact O(H) rotating calipers over CCW convex hull (replaces O(H^2) edge x vertex scan + per-edge atan2/sin_cos).
+    let (mut p_max_u, mut p_min_u, mut p_max_v) = (0usize, 0usize, 0usize);
+    let mut calipers_ready = false;
+    let mut best_edge: Option<(f32, f32)> = None;
+
+    for i in 0..h {
         let a = hull[i];
-        let b = hull[(i + 1) % hull.len()];
+        let b = hull[(i + 1) % h];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
-        if dx * dx + dy * dy < 1e-12 {
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-12 {
             continue;
         }
-        let ang = (-dy.atan2(dx)).rem_euclid(std::f32::consts::FRAC_PI_2);
-        let area = eval_hull_area(ang);
+        let inv_len = 1.0 / len2.sqrt();
+        let (tx, ty) = (dx * inv_len, dy * inv_len);
+        let (nx, ny) = (-ty, tx);
+
+        if !calipers_ready {
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_u = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for (k, &p) in hull.iter().enumerate() {
+                let u = dot_u(p, tx, ty);
+                let v = dot_v(p, nx, ny);
+                if u > max_u {
+                    max_u = u;
+                    p_max_u = k;
+                }
+                if u < min_u {
+                    min_u = u;
+                    p_min_u = k;
+                }
+                if v > max_v {
+                    max_v = v;
+                    p_max_v = k;
+                }
+            }
+            calipers_ready = true;
+        } else {
+            let mut cur_u = dot_u(hull[p_max_u], tx, ty);
+            for _ in 0..h {
+                let nxt = (p_max_u + 1) % h;
+                let nu = dot_u(hull[nxt], tx, ty);
+                if nu >= cur_u - 1e-7 && nu > cur_u {
+                    cur_u = nu;
+                    p_max_u = nxt;
+                } else {
+                    break;
+                }
+            }
+            let mut cur_v = dot_v(hull[p_max_v], nx, ny);
+            for _ in 0..h {
+                let nxt = (p_max_v + 1) % h;
+                let nv = dot_v(hull[nxt], nx, ny);
+                if nv >= cur_v - 1e-7 && nv > cur_v {
+                    cur_v = nv;
+                    p_max_v = nxt;
+                } else {
+                    break;
+                }
+            }
+            let mut cur_min_u = dot_u(hull[p_min_u], tx, ty);
+            for _ in 0..h {
+                let nxt = (p_min_u + 1) % h;
+                let nu = dot_u(hull[nxt], tx, ty);
+                if nu <= cur_min_u + 1e-7 && nu < cur_min_u {
+                    cur_min_u = nu;
+                    p_min_u = nxt;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let min_v = dot_v(a, nx, ny);
+        let w = (dot_u(hull[p_max_u], tx, ty) - dot_u(hull[p_min_u], tx, ty)).max(1e-5);
+        let hh = (dot_v(hull[p_max_v], nx, ny) - min_v).max(1e-5);
+        let area = w * hh;
         if area < best_area {
             best_area = area;
-            best_angle = ang;
+            best_edge = Some((dx, dy));
         }
     }
+    if let Some((dx, dy)) = best_edge {
+        best_angle = (-dy.atan2(dx)).rem_euclid(std::f32::consts::FRAC_PI_2);
+    }
     best_angle
+}
+
+/// Exact branchless sum of bit indices of all set bits in `x` (6 popcnts, zero loops).
+#[inline(always)]
+fn bit_position_sum_u64(x: u64) -> usize {
+    ((x & 0xAAAA_AAAA_AAAA_AAAA).count_ones()
+        + ((x & 0xCCCC_CCCC_CCCC_CCCC).count_ones() << 1)
+        + ((x & 0xF0F0_F0F0_F0F0_F0F0).count_ones() << 2)
+        + ((x & 0xFF00_FF00_FF00_FF00).count_ones() << 3)
+        + ((x & 0xFFFF_0000_FFFF_0000).count_ones() << 4)
+        + ((x >> 32).count_ones() << 5)) as usize
 }
 
 struct IslandMask {
@@ -255,29 +366,33 @@ fn build_dense_island_proxy(
         }
         let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
         let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
+        let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
+            let a = p[k];
+            let b = p[(k + 1) % 3];
+            let dy = b[1] - a[1];
+            let has_dy = dy.abs() > 1e-6;
+            let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
+            (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
+        });
         for cy in min_y..=max_y {
             let y0 = cy as f32;
             let y1 = y0 + 1.0;
             let mut sx_min = f32::INFINITY;
             let mut sx_max = f32::NEG_INFINITY;
-            for k in 0..3 {
-                let a = p[k];
-                let b = p[(k + 1) % 3];
-                if a[1] >= y0 && a[1] <= y1 {
-                    sx_min = sx_min.min(a[0]);
-                    sx_max = sx_max.max(a[0]);
+            for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
+                if ay >= y0 && ay <= y1 {
+                    sx_min = sx_min.min(ax);
+                    sx_max = sx_max.max(ax);
                 }
-                let dy = b[1] - a[1];
-                if dy.abs() > 1e-6 {
-                    let lo = a[1].min(b[1]);
-                    let hi = a[1].max(b[1]);
+                if has_dy {
+                    let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
                     if lo <= y0 && hi >= y0 {
-                        let x = a[0] + (b[0] - a[0]) * ((y0 - a[1]) / dy).clamp(0.0, 1.0);
+                        let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
                         sx_min = sx_min.min(x);
                         sx_max = sx_max.max(x);
                     }
                     if lo <= y1 && hi >= y1 {
-                        let x = a[0] + (b[0] - a[0]) * ((y1 - a[1]) / dy).clamp(0.0, 1.0);
+                        let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
                         sx_min = sx_min.min(x);
                         sx_max = sx_max.max(x);
                     }
@@ -305,17 +420,28 @@ fn build_dense_island_proxy(
         let row = &rows[cy * wpr..(cy + 1) * wpr];
         let mut x = 0usize;
         while x < w {
-            if (row[x >> 6] & (1u64 << (x & 63))) == 0 {
-                x += 1;
+            let word = row[x >> 6] >> (x & 63);
+            if word == 0 {
+                x = ((x >> 6) + 1) << 6;
                 continue;
             }
-            let x0 = x;
-            while x < w && (row[x >> 6] & (1u64 << (x & 63))) != 0 {
-                x += 1;
+            let tz = word.trailing_zeros() as usize;
+            x += tz;
+            if x >= w {
+                break;
             }
+            let x0 = x;
+            while x < w {
+                let ones = (row[x >> 6] >> (x & 63)).trailing_ones() as usize;
+                x += ones;
+                if ones == 0 || (x & 63) != 0 {
+                    break;
+                }
+            }
+            let x_end = x.min(w);
             let p00 = to_raw(x0 as f32, cy as f32);
-            let p10 = to_raw(x as f32, cy as f32);
-            let p11 = to_raw(x as f32, (cy + 1) as f32);
+            let p10 = to_raw(x_end as f32, cy as f32);
+            let p11 = to_raw(x_end as f32, (cy + 1) as f32);
             let p01 = to_raw(x0 as f32, (cy + 1) as f32);
             out.push([p00, p10, p11]);
             out.push([p00, p11, p01]);
@@ -351,25 +477,35 @@ fn rasterize_exact_island_mask(
     let words_per_row = (w + 63) / 64;
     let mut rows = vec![0u64; h * words_per_row];
     let (s, c) = angle_rad.sin_cos();
+    let cs = c * scale_to_cells;
+    let ss = s * scale_to_cells;
+    let ou = -min_u * scale_to_cells;
+    let ov = -min_v * scale_to_cells;
+    let (m00, m01, tx, m10, m11, ty) = match rot_q & 3 {
+        1 => (-ss, -cs, bh - ov, cs, -ss, ou),
+        2 => (-cs, ss, bw - ou, -ss, -cs, bh - ov),
+        3 => (ss, cs, ov, -cs, ss, bw - ou),
+        _ => (cs, -ss, ou, ss, cs, ov),
+    };
     let w_max = (w - 1) as isize;
     let h_max = (h - 1) as isize;
 
     let mut stamp_tri = |raw_tri: [[f32; 2]; 3]| {
-        let mut p = [[0.0f32; 2]; 3];
-        for k in 0..3 {
-            let raw = raw_tri[k];
-            let ru = (raw[0] * c - raw[1] * s - min_u) * scale_to_cells;
-            let rv = (raw[0] * s + raw[1] * c - min_v) * scale_to_cells;
-            let (qx, qy) = match rot_q & 3 {
-                1 => (bh - rv, ru),
-                2 => (bw - ru, bh - rv),
-                3 => (rv, bw - ru),
-                _ => (ru, rv),
-            };
-            p[k] = [qx, qy];
-        }
+        let p = [
+            [m00 * raw_tri[0][0] + m01 * raw_tri[0][1] + tx, m10 * raw_tri[0][0] + m11 * raw_tri[0][1] + ty],
+            [m00 * raw_tri[1][0] + m01 * raw_tri[1][1] + tx, m10 * raw_tri[1][0] + m11 * raw_tri[1][1] + ty],
+            [m00 * raw_tri[2][0] + m01 * raw_tri[2][1] + tx, m10 * raw_tri[2][0] + m11 * raw_tri[2][1] + ty],
+        ];
         let min_y = (p[0][1].min(p[1][1]).min(p[2][1]).floor() as isize).clamp(0, h_max);
         let max_y = ((p[0][1].max(p[1][1]).max(p[2][1]) - 1e-4).floor() as isize).clamp(min_y, h_max);
+        let edges: [(f32, f32, f32, f32, f32, f32, bool); 3] = std::array::from_fn(|k| {
+            let a = p[k];
+            let b = p[(k + 1) % 3];
+            let dy = b[1] - a[1];
+            let has_dy = dy.abs() > 1e-6;
+            let slope_x = if has_dy { (b[0] - a[0]) / dy } else { 0.0 };
+            (a[0], a[1], b[0], a[1].min(b[1]), a[1].max(b[1]), slope_x, has_dy)
+        });
         for cy in min_y..=max_y {
             // Exact conservative strip rasterization over [cy, cy + 1]: guarantees sharp acute tips and
             // thin diagonal triangles never poke outside their occupancy mask or violate tight margins!
@@ -377,24 +513,20 @@ fn rasterize_exact_island_mask(
             let y1 = y0 + 1.0;
             let mut sx_min = f32::INFINITY;
             let mut sx_max = f32::NEG_INFINITY;
-            for k in 0..3 {
-                let a = p[k];
-                let b = p[(k + 1) % 3];
-                if a[1] >= y0 && a[1] <= y1 {
-                    sx_min = sx_min.min(a[0]);
-                    sx_max = sx_max.max(a[0]);
+            for &(ax, ay, bx, lo, hi, slope_x, has_dy) in &edges {
+                if ay >= y0 && ay <= y1 {
+                    sx_min = sx_min.min(ax);
+                    sx_max = sx_max.max(ax);
                 }
-                let dy = b[1] - a[1];
-                if dy.abs() > 1e-6 {
-                    let lo = a[1].min(b[1]);
-                    let hi = a[1].max(b[1]);
+                if has_dy {
+                    let (x_lo, x_hi) = if ax < bx { (ax, bx) } else { (bx, ax) };
                     if lo <= y0 && hi >= y0 {
-                        let x = a[0] + (b[0] - a[0]) * ((y0 - a[1]) / dy).clamp(0.0, 1.0);
+                        let x = (ax + (y0 - ay) * slope_x).clamp(x_lo, x_hi);
                         sx_min = sx_min.min(x);
                         sx_max = sx_max.max(x);
                     }
                     if lo <= y1 && hi >= y1 {
-                        let x = a[0] + (b[0] - a[0]) * ((y1 - a[1]) / dy).clamp(0.0, 1.0);
+                        let x = (ax + (y1 - ay) * slope_x).clamp(x_lo, x_hi);
                         sx_min = sx_min.min(x);
                         sx_max = sx_max.max(x);
                     }
@@ -442,14 +574,8 @@ fn rasterize_exact_island_mask(
                 if pop > best_probe.3 {
                     best_probe = (my, mw, bits, pop);
                 }
-                let mut rem = bits;
-                while rem != 0 {
-                    let tz = rem.trailing_zeros() as usize;
-                    let cx = (mw << 6) + tz;
-                    corner_moment += cx + my;
-                    total_bits += 1;
-                    rem &= rem - 1;
-                }
+                corner_moment += (pop as usize) * ((mw << 6) + my) + bit_position_sum_u64(bits);
+                total_bits += pop as usize;
             }
             // Scan contiguous 1-runs across word boundaries to find the widest solid horizontal core!
             if bits == !0u64 {
@@ -593,7 +719,39 @@ fn mask_fits<const GRID: usize, const WORDS: usize>(
 
     let wpr = mask.words_per_row;
     let mrows = mask.rows.as_slice();
+    if wpr == 1 {
+        if bshift == 0 {
+            for &my in &mask.check_order[1..] {
+                if (occ[oy + my][wshift] & mrows[my]) != 0 {
+                    return false;
+                }
+            }
+        } else {
+            for &my in &mask.check_order[1..] {
+                let bits = mrows[my];
+                if bits == 0 {
+                    continue;
+                }
+                let occ_row = &occ[oy + my];
+                if (occ_row[wshift] & (bits << bshift)) != 0 {
+                    return false;
+                }
+                if wshift + 1 < WORDS && (occ_row[wshift + 1] & (bits >> inv_shift)) != 0 {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Check remaining words on `probe_y` before scanning the rest of `check_order`.
+    let p_mbase = mask.probe_y * wpr;
     if bshift == 0 {
+        for mw in 0..wpr {
+            if mw != mask.probe_word && (p_row[wshift + mw] & mrows[p_mbase + mw]) != 0 {
+                return false;
+            }
+        }
         for &my in &mask.check_order[1..] {
             let occ_row = &occ[oy + my];
             let mbase = my * wpr;
@@ -604,6 +762,22 @@ fn mask_fits<const GRID: usize, const WORDS: usize>(
             }
         }
     } else {
+        for mw in 0..wpr {
+            if mw == mask.probe_word {
+                continue;
+            }
+            let bits = mrows[p_mbase + mw];
+            if bits == 0 {
+                continue;
+            }
+            let tw = wshift + mw;
+            if (p_row[tw] & (bits << bshift)) != 0 {
+                return false;
+            }
+            if tw + 1 < WORDS && (p_row[tw + 1] & (bits >> inv_shift)) != 0 {
+                return false;
+            }
+        }
         for &my in &mask.check_order[1..] {
             let occ_row = &occ[oy + my];
             let mbase = my * wpr;
@@ -721,20 +895,6 @@ fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
     let last_word = (grid_w - 1) >> 6;
     let last_mask = if (grid_w & 63) == 0 { !0u64 } else { (1u64 << (grid_w & 63)) - 1 };
 
-    let dilate_row_1 = |row: &mut [u64; WORDS]| {
-        let prev = *row;
-        for w in 0..WORDS {
-            let cur = prev[w];
-            let left_carry = if w > 0 { prev[w - 1] >> 63 } else { 0 };
-            let right_carry = if w + 1 < WORDS { prev[w + 1] << 63 } else { 0 };
-            row[w] = cur | (cur << 1) | left_carry | (cur >> 1) | right_carry;
-        }
-        row[last_word] &= last_mask;
-        for w in (last_word + 1)..WORDS {
-            row[w] = 0;
-        }
-    };
-
     // Precompute exact horizontal disk radius `rx(dy) = floor(sqrt(r^2 - dy^2))` for each `dy = 0..=r`.
     let r = margin_cells.min(24);
     let r2 = (r * r) as i32;
@@ -744,43 +904,61 @@ fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
         rx_for_dy[dy] = rem.sqrt().floor() as usize;
     }
 
+    let w_lo = ox.saturating_sub(r) >> 6;
+    let w_hi = ((ox + mask.w + r).saturating_sub(1) >> 6).min(last_word);
+    let mut h_step = [[0u64; WORDS]; 25];
+
     for my in 0..mask.h {
-        let mut base_row = [0u64; WORDS];
         let mbase = my * wpr;
+        let mut any = 0u64;
+        for w in w_lo..=w_hi {
+            h_step[0][w] = 0;
+        }
         for mw in 0..wpr {
             let bits = mrows[mbase + mw];
             if bits == 0 {
                 continue;
             }
+            any |= bits;
             let tw = wshift + mw;
-            base_row[tw] |= bits << bshift;
+            h_step[0][tw] |= bits << bshift;
             if bshift > 0 && tw + 1 < WORDS {
-                base_row[tw + 1] |= bits >> inv_shift;
+                h_step[0][tw + 1] |= bits >> inv_shift;
             }
-        }
-        let mut any = 0u64;
-        for w in 0..WORDS {
-            any |= base_row[w];
         }
         if any == 0 {
             continue;
         }
-        // Build progressive horizontal dilations `h_step[0..=r]` ONCE per row (O(r) shifts!).
-        let mut h_step = [[0u64; WORDS]; 25];
-        h_step[0] = base_row;
+        if r == 0 {
+            let dst = &mut occ_dilated[oy + my];
+            for w in w_lo..=w_hi {
+                dst[w] |= h_step[0][w];
+            }
+            continue;
+        }
+        // Build progressive horizontal dilations `h_step[0..=r]` in place over touched words only.
         for k in 1..=r {
-            let mut next = h_step[k - 1];
-            dilate_row_1(&mut next);
-            h_step[k] = next;
+            let (prev_slice, cur_slice) = h_step.split_at_mut(k);
+            let prev = &prev_slice[k - 1];
+            let dst = &mut cur_slice[0];
+            for w in w_lo..=w_hi {
+                let cur = prev[w];
+                let left_carry = if w > w_lo { prev[w - 1] >> 63 } else { 0 };
+                let right_carry = if w < w_hi { prev[w + 1] << 63 } else { 0 };
+                dst[w] = cur | (cur << 1) | left_carry | (cur >> 1) | right_carry;
+            }
+            if w_hi == last_word {
+                dst[last_word] &= last_mask;
+            }
         }
         let cy = oy + my;
         let y0 = cy.saturating_sub(r).max(min_y);
         let y1 = (cy + r + 1).min(max_y_excl);
         for dst_y in y0..y1 {
             let dy = dst_y.abs_diff(cy);
-            let row = h_step[rx_for_dy[dy]];
+            let row = &h_step[rx_for_dy[dy]];
             let dst = &mut occ_dilated[dst_y];
-            for w in 0..WORDS {
+            for w in w_lo..=w_hi {
                 dst[w] |= row[w];
             }
         }
@@ -870,6 +1048,29 @@ enum PackScoreMode {
     Wavefront,
 }
 
+/// Runs attempts in parallel and returns what the first one in order that succeeds gives, so that the result doesn't
+/// depend on which thread is faster. The function passed to an attempt tells whether an earlier one has succeeded.
+fn first_success<T: Send>(attempts: usize, run: impl Fn(usize, &dyn Fn() -> bool) -> Option<T> + Sync) -> Option<T> {
+    let first = AtomicUsize::new(usize::MAX);
+    let winner: Mutex<Option<(usize, T)>> = Mutex::new(None);
+    parallel_for(attempts, 1, |from, to| {
+        for attempt in from..to {
+            let outrun = || first.load(AtomicOrd::Relaxed) < attempt;
+            if outrun() {
+                return;
+            }
+            let Some(result) = run(attempt, &outrun) else { continue };
+            let mut winner = winner.lock().unwrap();
+            if winner.as_ref().is_none_or(|(best, _)| attempt < *best) {
+                *winner = Some((attempt, result));
+                first.store(attempt, AtomicOrd::Relaxed);
+            }
+            return;
+        }
+    });
+    winner.into_inner().unwrap().map(|(_, result)| result)
+}
+
 /// Runs one greedy exact-shape placement pass over `order` using `mode`.
 /// Returns `Ok(placements)` on success, or `Err((placed_count, failing_island_idx))` for Guided Local Search!
 #[allow(clippy::too_many_arguments)]
@@ -886,7 +1087,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     cell_to_v: f32,
     usable_w: f32,
     usable_h: f32,
-    abort: &AtomicBool,
+    outrun: &dyn Fn() -> bool,
 ) -> Result<Vec<IslandPlacement>, (usize, usize)> {
     let n = order.len();
     let mut occ_dilated = [[0u64; WORDS]; GRID];
@@ -896,7 +1097,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     let mut used_h = 0usize;
 
     for (rank, &i) in order.iter().enumerate() {
-        if abort.load(AtomicOrd::Relaxed) {
+        if outrun() {
             return Err((rank, i));
         }
         let cands = &masks_per_island[i];
@@ -1044,9 +1245,11 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
 
     // Step A: Pre-rasterize ALL islands' orientation masks ONCE in parallel across CPU cores!
     let masks_per_island: Vec<Vec<(usize, u8, IslandMask)>> = {
-        let slots: Vec<Mutex<Vec<(usize, u8, IslandMask)>>> = (0..n).map(|_| Mutex::new(Vec::new())).collect();
+        let mut slots: Vec<Vec<(usize, u8, IslandMask)>> = (0..n).map(|_| Vec::new()).collect();
+        let slots_p = slots.as_mut_ptr() as usize;
         let any_impossible = AtomicBool::new(false);
         parallel_for(n, 2, |s, e| {
+            let dst = slots_p as *mut Vec<(usize, u8, IslandMask)>;
             for i in s..e {
                 if any_impossible.load(AtomicOrd::Relaxed) {
                     return;
@@ -1083,55 +1286,41 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
                     any_impossible.store(true, AtomicOrd::Relaxed);
                     return;
                 }
-                *slots[i].lock().unwrap() = local;
+                unsafe {
+                    *dst.add(i) = local;
+                }
             }
         });
         if any_impossible.load(AtomicOrd::Relaxed) {
             return None;
         }
-        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+        slots
     };
 
     // Step B: Race ALL complementary strategies in parallel sharing the exact same L1-cached bitset masks!
-    let found_any = AtomicBool::new(false);
-    let winner: Mutex<Option<Vec<IslandPlacement>>> = Mutex::new(None);
     let failures: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new()); // (placed_count, fail_idx, strat_idx)
-    parallel_for(strategies.len(), 1, |s, e| {
-        for si in s..e {
-            if found_any.load(AtomicOrd::Relaxed) {
-                return;
-            }
-            let (order, mode) = strategies[si];
-            match run_single_strategy::<GRID, WORDS>(
-                order,
-                mode,
-                &masks_per_island,
-                geoms,
-                scale,
-                margin_cells,
-                grid_w,
-                grid_h,
-                cell_to_u,
-                cell_to_v,
-                usable_w,
-                usable_h,
-                &found_any,
-            ) {
-                Ok(out) => {
-                    if !found_any.swap(true, AtomicOrd::AcqRel) {
-                        *winner.lock().unwrap() = Some(out);
-                    }
-                }
-                Err((placed_cnt, fail_idx)) => {
-                    if use_guided_local_search && !found_any.load(AtomicOrd::Relaxed) {
-                        failures.lock().unwrap().push((placed_cnt, fail_idx, si));
-                    }
-                }
-            }
-        }
+    let won = first_success(strategies.len(), |si, outrun| {
+        let (order, mode) = strategies[si];
+        run_single_strategy::<GRID, WORDS>(
+            order,
+            mode,
+            &masks_per_island,
+            geoms,
+            scale,
+            margin_cells,
+            grid_w,
+            grid_h,
+            cell_to_u,
+            cell_to_v,
+            usable_w,
+            usable_h,
+            outrun,
+        )
+        .map_err(|(placed_cnt, fail_idx)| failures.lock().unwrap().push((placed_cnt, fail_idx, si)))
+        .ok()
     });
-    if let Some(w) = winner.into_inner().unwrap() {
-        return Some(w);
+    if won.is_some() {
+        return won;
     }
 
     // Step C: Guided Blocker-First Local Search (Burke–Kendall / RizomUV):
@@ -1141,7 +1330,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
         return None;
     }
     let mut fail_list = failures.into_inner().unwrap();
-    fail_list.sort_by(|a, b| b.0.cmp(&a.0));
+    fail_list.sort_unstable_by_key(|&(placed_cnt, _, si)| (std::cmp::Reverse(placed_cnt), si));
     let min_progress = (n * 3) / 4;
     let mut retries: Vec<(Vec<usize>, PackScoreMode)> = Vec::with_capacity(4);
     for &(placed_cnt, fail_idx, si) in fail_list.iter().take(6) {
@@ -1181,36 +1370,25 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
         return None;
     }
 
-    let found_gls = AtomicBool::new(false);
-    let winner_gls: Mutex<Option<Vec<IslandPlacement>>> = Mutex::new(None);
-    parallel_for(retries.len(), 1, |s, e| {
-        for ri in s..e {
-            if found_gls.load(AtomicOrd::Relaxed) {
-                return;
-            }
-            let (ref order, mode) = retries[ri];
-            if let Ok(out) = run_single_strategy::<GRID, WORDS>(
-                order,
-                mode,
-                &masks_per_island,
-                geoms,
-                scale,
-                margin_cells,
-                grid_w,
-                grid_h,
-                cell_to_u,
-                cell_to_v,
-                usable_w,
-                usable_h,
-                &found_gls,
-            ) {
-                if !found_gls.swap(true, AtomicOrd::AcqRel) {
-                    *winner_gls.lock().unwrap() = Some(out);
-                }
-            }
-        }
-    });
-    winner_gls.into_inner().unwrap()
+    first_success(retries.len(), |ri, outrun| {
+        let (ref order, mode) = retries[ri];
+        run_single_strategy::<GRID, WORDS>(
+            order,
+            mode,
+            &masks_per_island,
+            geoms,
+            scale,
+            margin_cells,
+            grid_w,
+            grid_h,
+            cell_to_u,
+            cell_to_v,
+            usable_w,
+            usable_h,
+            outrun,
+        )
+        .ok()
+    })
 }
 
 /// **Beyond-RizomUV 2-Level Coarse-to-Fine Parallel Multi-Angle Exact-Shape Bitset Nesting Packer**:
@@ -1584,23 +1762,25 @@ fn cut_island_seam_tree(
     let mut he_list: Vec<(u64, u32)> = Vec::with_capacity(nt * 3);
     for (ti, &vs) in local_tris.iter().enumerate() {
         let g = [l2g[vs[0] as usize] as usize, l2g[vs[1] as usize] as usize, l2g[vs[2] as usize] as usize];
-        let ps = [
-            [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]],
-            [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]],
-            [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]],
-        ];
-        for k in 0..3 {
-            let a = vs[k];
-            let b = vs[(k + 1) % 3];
-            let pa = ps[k];
-            let pb = ps[(k + 1) % 3];
-            let pc = ps[(k + 2) % 3];
-            let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
-            let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
-            let l1 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt().max(1e-6);
-            let l2 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt().max(1e-6);
-            let cos_a = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-1.0, 1.0);
-            angle_sum[a as usize] += cos_a.acos();
+        let p0 = [geom.px[g[0]], geom.py[g[0]], geom.pz[g[0]]];
+        let p1 = [geom.px[g[1]], geom.py[g[1]], geom.pz[g[1]]];
+        let p2 = [geom.px[g[2]], geom.py[g[2]], geom.pz[g[2]]];
+        let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+        let e20 = [p0[0] - p2[0], p0[1] - p2[1], p0[2] - p2[2]];
+        let inv01 = 1.0 / (e01[0] * e01[0] + e01[1] * e01[1] + e01[2] * e01[2]).sqrt().max(1e-6);
+        let inv12 = 1.0 / (e12[0] * e12[0] + e12[1] * e12[1] + e12[2] * e12[2]).sqrt().max(1e-6);
+        let inv20 = 1.0 / (e20[0] * e20[0] + e20[1] * e20[1] + e20[2] * e20[2]).sqrt().max(1e-6);
+        let u01 = [e01[0] * inv01, e01[1] * inv01, e01[2] * inv01];
+        let u12 = [e12[0] * inv12, e12[1] * inv12, e12[2] * inv12];
+        let u20 = [e20[0] * inv20, e20[1] * inv20, e20[2] * inv20];
+        let ang0 = (-(u01[0] * u20[0] + u01[1] * u20[1] + u01[2] * u20[2])).clamp(-1.0, 1.0).acos();
+        let ang1 = (-(u12[0] * u01[0] + u12[1] * u01[1] + u12[2] * u01[2])).clamp(-1.0, 1.0).acos();
+        let ang2 = (std::f32::consts::PI - ang0 - ang1).max(0.0);
+        angle_sum[vs[0] as usize] += ang0;
+        angle_sum[vs[1] as usize] += ang1;
+        angle_sum[vs[2] as usize] += ang2;
+        for (a, b) in [(vs[0], vs[1]), (vs[1], vs[2]), (vs[2], vs[0])] {
             let (lo, hi) = if a < b { (a, b) } else { (b, a) };
             he_list.push((((lo as u64) << 32) | (hi as u64), ti as u32));
         }
@@ -1809,7 +1989,7 @@ fn cut_island_seam_tree(
     // Case 2: Genus-0 closed shell -> back-biased spine + incremental multi-source cone branch cuts!
     let (pole_a, _, _) = run_dijkstra(min_z_lv);
     let (pole_b, _, prev) = run_dijkstra(pole_a);
-    let mut seam_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    let mut seam_edges: crate::det_hash::DetHashSet<(u32, u32)> = crate::det_hash::DetHashSet::default();
     let mut seam_verts: Vec<u32> = Vec::new();
     let mut cur = pole_b;
     let mut guard = 0usize;
@@ -1939,7 +2119,19 @@ fn cut_island_seam_tree(
 mod tests {
     use super::*;
     use crate::uv::UvIsland;
+    use crate::attr::{AttrDomain, semantic};
     use std::time::Instant;
+
+    #[test]
+    fn smart_project_gives_the_same_mesh_the_same_layout() {
+        let layout = || {
+            let mut mesh = crate::primitives::make_icosphere(1.0, 4);
+            mesh.uv_smart_project(66.0f32.to_radians(), 0.02);
+            mesh.attrs.get_vec2(AttrDomain::Corner, semantic::UV0).unwrap().to_vec()
+        };
+        let first = layout();
+        assert!((0..4).all(|_| layout() == first));
+    }
 
     #[test]
     fn concave_l_shape_nests_small_island_tighter_than_aabb_skyline() {
@@ -2329,8 +2521,9 @@ mod tests {
     #[test]
     fn smart_project_rizom_grade_has_zero_flips_and_high_utilization() {
         let mut mesh = crate::primitives::make_icosphere(1.0, 3);
-        let islands = crate::uv::uv_smart_project(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.01);
-        assert!(islands >= 6 && islands <= 24, "Expected clean dominant-plane charts on icosphere, got {islands}");
+        mesh.ensure_topology();
+        let islands = crate::uv::uv_smart_project(&mesh.geom, mesh.topo.as_ref().unwrap(), &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.01);
+        assert_eq!(islands, 2, "A sphere must come out as two halves");
         let uvs = mesh.attrs.get_vec2(crate::attr::AttrDomain::Corner, crate::attr::semantic::UV0).expect("corner UVs");
         let flipped = count_flipped_uv_tris(&mesh.geom, uvs);
         assert_eq!(flipped, 0, "Upgraded Smart Project must have 0 flipped UV triangles!");
@@ -2342,7 +2535,8 @@ mod tests {
             assert!(a[0] >= -1e-3 && a[0] <= 1.001 && a[1] >= -1e-3 && a[1] <= 1.001, "UV out of bounds: {a:?}");
             uv_area += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
         }
-        assert!(uv_area > 0.62, "Smart Project with exact-shape concave packing should achieve >62% utilization on curved sphere, got {:.1}%", uv_area * 100.0);
+        // Two equal discs fill at most 53.9% of a square.
+        assert!(uv_area > 0.49, "Two halves of a sphere should fill about half of the square, got {:.1}%", uv_area * 100.0);
     }
 
     #[test]
@@ -2392,7 +2586,8 @@ mod tests {
     fn weld_seam_edges_stitches_split_islands_and_clears_uv_cuts() {
         let mut mesh = crate::primitives::make_cube(2.0);
         mesh.ensure_topology();
-        let before_islands = crate::uv::uv_smart_project(&mesh.geom, &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.02);
+        mesh.ensure_topology();
+        let before_islands = crate::uv::uv_smart_project(&mesh.geom, mesh.topo.as_ref().unwrap(), &mut mesh.attrs, &mut mesh.dirty, 55.0f32.to_radians(), 0.02);
         assert_eq!(before_islands, 6, "Cube Smart Project should produce 6 separate UV islands");
         // Mark all UV island borders as seams, select one seam edge, and weld it!
         let topo = mesh.topo.as_ref().unwrap();
@@ -2841,7 +3036,8 @@ mod tests {
 
             let mut m_smart = make_icosphere(1.0, 6);
             let t0 = Instant::now();
-            let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
+            m_smart.ensure_topology();
+            let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, m_smart.topo.as_ref().unwrap(), &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
             let smart_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let t0 = Instant::now();
@@ -2901,7 +3097,7 @@ mod tests {
         }
 
         // 4. Real anglerfish.fbx asset if present!
-        if let Ok(bytes) = std::fs::read("F:/zWitchy/3D_1/anglerfish/anglerfish.fbx") {
+        if let Ok(bytes) = std::env::var("ANGLERFISH_DIR").and_then(|d| std::fs::read(format!("{d}/anglerfish.fbx")).map_err(|_| std::env::VarError::NotPresent)) {
             let t0 = Instant::now();
             if let Ok(scene) = crate::io_scene::import_fbx_auto(&bytes) {
                 let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2912,7 +3108,8 @@ mod tests {
 
                 let mut m_smart = m.clone();
                 let t1 = Instant::now();
-                let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
+                m_smart.ensure_topology();
+                let smart_isl = crate::uv::uv_smart_project(&m_smart.geom, m_smart.topo.as_ref().unwrap(), &mut m_smart.attrs, &mut m_smart.dirty, 55.0f32.to_radians(), 0.01);
                 let smart_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
                 let t2 = Instant::now();
@@ -2932,6 +3129,90 @@ mod tests {
                     "[ANGLERFISH UV] smart={smart_ms:.1}ms(isl={smart_isl}) topo={topo_ms:.1}ms autoseam={autoseam_ms:.1}ms(seams={seams}) slim={slim_ms:.1}ms(isl={slim_isl})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bit_position_sum_and_rotating_calipers_match_reference() {
+        for &mask in &[
+            0u64,
+            1u64,
+            1u64 << 63,
+            !0u64,
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            0xAAAA_5555_FFFF_0001,
+        ] {
+            let mut expected = 0usize;
+            for b in 0..64 {
+                if (mask & (1u64 << b)) != 0 {
+                    expected += b;
+                }
+            }
+            assert_eq!(bit_position_sum_u64(mask), expected, "mismatch for {mask:#x}");
+        }
+
+        // Verify O(H) rotating calipers finds the exact minimum-area orientation for rotated rectangles & polygons.
+        for deg in [15.0f32, 33.0, 45.0, 72.0] {
+            let theta = deg.to_radians();
+            let (s, c) = theta.sin_cos();
+            let rect = [[0.0f32, 0.0], [3.0, 0.0], [3.0, 0.5], [0.0, 0.5]];
+            let rot = |p: [f32; 2]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+            let corner_uvs = vec![
+                rot(rect[0]), rot(rect[1]), rot(rect[2]),
+                rot(rect[0]), rot(rect[2]), rot(rect[3]),
+            ];
+            let ang = find_min_area_angle(&[0, 1], &corner_uvs);
+            let (_, (w, h)) = measure_points_at_angle(&corner_uvs, ang);
+            assert!(
+                (w * h - 1.5).abs() < 1e-3,
+                "deg={deg}: expected min-area box 1.5, got {}x{}={} at ang={ang}",
+                w,
+                h,
+                w * h
+            );
+        }
+
+        // Verify dense island proxy handles solid runs ending right on 64-bit word boundaries (x=64, 128).
+        let proxy_uvs = vec![
+            [0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0],
+            [0.0, 0.0], [1.0, 1.0], [0.0, 1.0],
+            [0.0, 0.0], [0.335, 0.0], [0.335, 0.5],
+            [0.0, 0.0], [0.335, 0.5], [0.0, 0.5],
+        ];
+        let proxy_all = build_dense_island_proxy(&[0, 1], &proxy_uvs, 0.0, (0.0, 0.0), (1.0, 1.0));
+        assert!(!proxy_all.is_empty(), "full-square proxy must produce triangles");
+        let proxy_word_edge = build_dense_island_proxy(&[2, 3], &proxy_uvs, 0.0, (0.0, 0.0), (1.0, 1.0));
+        assert!(!proxy_word_edge.is_empty(), "word-boundary proxy must terminate and produce triangles");
+    }
+
+    #[test]
+    fn mask_fits_detects_probe_row_collisions_outside_probe_word() {
+        let mask = IslandMask {
+            w: 96,
+            h: 2,
+            words_per_row: 2,
+            // Row 0 (probe_y): word 0 has 64 bits (probe_word), word 1 has bit 10 set (cell x=74).
+            // Row 1: empty in word 1.
+            rows: vec![!0u64, 1u64 << 10, 0xFFFFu64, 0u64],
+            check_order: vec![0, 1],
+            probe_y: 0,
+            probe_word: 0,
+            probe_bits: !0u64,
+            span_y: 0,
+            span_x0: 0,
+            span_mask: !0u64,
+            corner_score: 0,
+        };
+        for &(ox, oy) in &[(0usize, 0usize), (13usize, 5usize), (58usize, 2usize)] {
+            let mut occ = [[0u64; 4]; 16];
+            assert!(mask_fits(&occ, &mask, ox, oy), "empty canvas must fit at ({ox}, {oy})");
+            let hit_x = ox + 74;
+            occ[oy][hit_x >> 6] |= 1u64 << (hit_x & 63);
+            assert!(
+                !mask_fits(&occ, &mask, ox, oy),
+                "collision on probe_y outside probe_word must be rejected at ({ox}, {oy})"
+            );
         }
     }
 }

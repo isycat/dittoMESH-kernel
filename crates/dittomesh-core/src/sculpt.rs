@@ -1,9 +1,9 @@
 //! Multi-threaded Zig-SIMD Sculpting Engine with X/Y/Z Symmetry, Masking, Grab Snapshots, and O(touched) Undo.
 
-use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::det_hash::DetHashMap;
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::geometry::{Aabb, GeometryStore};
 use crate::pbvh::Pbvh;
@@ -11,8 +11,8 @@ use crate::pool::parallel_for;
 use crate::undo::{LeafPosDelta, LeafScalarDelta, UndoEntry, UndoStack};
 use crate::zig_ffi::{
     ZigAabbResult, dm_zig_paint_scalar_range, dm_zig_sample_brush_area, dm_zig_sculpt_draw,
-    dm_zig_sculpt_draw_textured, dm_zig_sculpt_elastic, dm_zig_sculpt_grab, dm_zig_sculpt_inflate,
-    dm_zig_sculpt_pinch_crease, dm_zig_sculpt_plane, dm_zig_sculpt_slide_relax,
+    dm_zig_compute_aabb_range, dm_zig_sculpt_draw_textured, dm_zig_sculpt_elastic, dm_zig_sculpt_grab,
+    dm_zig_sculpt_inflate, dm_zig_sculpt_layer, dm_zig_sculpt_pinch_crease, dm_zig_sculpt_plane, dm_zig_sculpt_slide_relax,
     dm_zig_sculpt_smooth_vert_tris, dm_zig_sculpt_twist,
 };
 
@@ -49,7 +49,23 @@ pub enum BrushKind {
     PaintSmear = 27,
     MultiPlaneScrape = 28,
     SceneProject = 29,
+    /// Only merges edges, until they are longer than `secondary`.
     Simplify = 30,
+    /// Merges and splits edges until they are about as long as `secondary`.
+    Remesh = 31,
+}
+
+impl BrushKind {
+    /// Whether the brush drags what lies under the start of the stroke. Its center follows the pointer
+    /// and is often off the surface.
+    pub fn drags(self) -> bool {
+        self.moves_from_start() || matches!(self, Self::SnakeHook | Self::Thumb | Self::Nudge)
+    }
+
+    /// Whether each dab makes the shape anew from how the stroke found it.
+    fn moves_from_start(self) -> bool {
+        matches!(self, Self::Grab | Self::Elastic | Self::Pose)
+    }
 }
 
 /// Optional 2D grayscale alpha stencil texture (`width * height` floats in `[0, 1]`) for stamp sculpting.
@@ -130,11 +146,11 @@ pub struct SculptStroke {
     /// Active Sculpt Auto-Masking bitmask (`AutoMaskFlags`: Topology, Front Faces, Face Sets, Boundary, Cavity).
     pub auto_mask_flags: crate::sculpt_filters::AutoMaskFlags,
     /// Original pre-stroke leaf positions (keyed by leaf_index -> used both for Grab/Elastic and Undo!).
-    saved_pos_leaves: HashMap<u32, LeafPosDelta>,
+    saved_pos_leaves: DetHashMap<u32, LeafPosDelta>,
     /// Original pre-stroke mask leaf snapshots.
-    saved_mask_leaves: HashMap<u32, LeafScalarDelta>,
-    /// Pre-captured leaf IDs for Grab/Elastic brush (per symmetry pass).
-    grab_leaves: Vec<Vec<u32>>,
+    saved_mask_leaves: DetHashMap<u32, LeafScalarDelta>,
+    /// Where a dragging brush took hold, for each symmetry pass.
+    holds: Vec<Hold>,
     /// Reusable scratch buffer for sphere AABB queries (zero per-dab heap alloc).
     query_scratch: Vec<u32>,
     /// Reusable scratch buffers for O(k) per-dab dirty tracking, PBVH refit, and Smooth/SlideRelax slabs.
@@ -148,6 +164,22 @@ pub struct SculptStroke {
     smooth_offsets_scratch: Vec<usize>,
     /// True once Dyntopo modified topology during this stroke (pre-stroke FullSnapshot is already on UndoStack).
     pub dyntopo_snapshot_pushed: bool,
+    /// How many entries the undo stack held right after that snapshot went onto it.
+    pub dyntopo_snapshot_at: usize,
+    /// Whether the mesh's copy for dynamic topology undo equalled the mesh when the stroke began.
+    pub shadow_matches: bool,
+}
+
+/// Where a dragging brush took hold of the surface in one symmetry pass.
+#[derive(Debug, Default)]
+struct Hold {
+    start: [f32; 3],
+    normal: [f32; 3],
+    /// The leaves that a brush which moves from the start has reached so far, and its largest reach.
+    leaves: Vec<u32>,
+    reach: f32,
+    /// See [`least_radius`].
+    least: f32,
 }
 
 /// Summary returned from a sculpt dab.
@@ -166,8 +198,10 @@ impl SculptStroke {
         self.last_center = start_center;
         self.saved_pos_leaves.clear();
         self.saved_mask_leaves.clear();
-        self.grab_leaves.clear();
+        self.holds.clear();
         self.dyntopo_snapshot_pushed = false;
+        self.dyntopo_snapshot_at = 0;
+        self.shadow_matches = false;
     }
 
     /// Clears per-leaf stroke snapshots when topology changes mid-stroke (e.g. Dyntopo refine)
@@ -175,13 +209,18 @@ impl SculptStroke {
     pub fn on_topology_changed(&mut self) {
         self.saved_pos_leaves.clear();
         self.saved_mask_leaves.clear();
-        self.grab_leaves.clear();
+        for hold in &mut self.holds {
+            hold.leaves.clear();
+            hold.reach = 0.0;
+        }
     }
 
     /// Restores pre-stroke vertex positions into a cloned `GeometryStore` before pushing a lazy
-    /// mid-stroke Dyntopo `FullSnapshot` so Ctrl+Z still reverts to exact stroke start.
+    /// mid-stroke Dyntopo `FullSnapshot` so Ctrl+Z still reverts to exact stroke start. The normals
+    /// are worked out again from them.
     pub fn restore_saved_pos_leaves_into(&self, geom: &mut GeometryStore) {
         let vc = geom.vertex_count();
+        let mut ranges = Vec::with_capacity(self.saved_pos_leaves.len());
         for delta in self.saved_pos_leaves.values() {
             let s = delta.start as usize;
             let e = s + delta.count as usize;
@@ -189,7 +228,51 @@ impl SculptStroke {
                 geom.px[s..e].copy_from_slice(&delta.px);
                 geom.py[s..e].copy_from_slice(&delta.py);
                 geom.pz[s..e].copy_from_slice(&delta.pz);
+                ranges.push(DirtyRange::new(delta.start, delta.count));
             }
+        }
+        DirtyTracker::coalesce_ranges(&mut ranges);
+        geom.recompute_normals_for_ranges_with_boundary(&ranges, None);
+    }
+
+    /// Notes where the vertices of `leaves` are, unless the stroke has noted them already.
+    fn save_positions(&mut self, geom: &GeometryStore, pbvh: &Pbvh, leaves: &[u32]) {
+        for &li in leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            if s + cnt > geom.vertex_count() {
+                continue;
+            }
+            let stale = self.saved_pos_leaves.get(&li).is_none_or(|d| {
+                d.start != leaf.vert_start
+                    || d.count != leaf.vert_count
+                    || d.px.len() != cnt
+                    || d.py.len() != cnt
+                    || d.pz.len() != cnt
+            });
+            if stale {
+                self.saved_pos_leaves.insert(
+                    li,
+                    LeafPosDelta {
+                        leaf_index: li,
+                        start: leaf.vert_start,
+                        count: leaf.vert_count,
+                        px: geom.px[s..s + cnt].to_vec(),
+                        py: geom.py[s..s + cnt].to_vec(),
+                        pz: geom.pz[s..s + cnt].to_vec(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Notes where the vertices are that something other than a dab is about to move in a sphere.
+    pub(crate) fn save_sphere(&mut self, geom: &GeometryStore, pbvh: &Pbvh, center: [f32; 3], radius: f32) {
+        if self.active && !self.dyntopo_snapshot_pushed && pbvh.is_consistent_with(geom) {
+            let mut leaves = Vec::new();
+            pbvh.query_sphere(center, radius, &mut leaves);
+            self.save_positions(geom, pbvh, &leaves);
         }
     }
 
@@ -200,13 +283,8 @@ impl SculptStroke {
         }
         self.active = false;
         if !self.dyntopo_snapshot_pushed {
-            if !self.saved_pos_leaves.is_empty() {
-                let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
-                undo.push(UndoEntry::SculptPositions {
-                    label: "Sculpt Stroke",
-                    leaves,
-                });
-            } else if !self.saved_mask_leaves.is_empty() {
+            // A stroke whose brush changed on the way can have both.
+            if !self.saved_mask_leaves.is_empty() {
                 let leaves: Vec<LeafScalarDelta> =
                     self.saved_mask_leaves.drain().map(|(_, v)| v).collect();
                 undo.push(UndoEntry::SculptMask {
@@ -214,13 +292,22 @@ impl SculptStroke {
                     leaves,
                 });
             }
+            if !self.saved_pos_leaves.is_empty() {
+                let leaves: Vec<LeafPosDelta> = self.saved_pos_leaves.drain().map(|(_, v)| v).collect();
+                undo.push(UndoEntry::SculptPositions {
+                    label: "Sculpt Stroke",
+                    leaves,
+                });
+            }
         } else {
             self.saved_pos_leaves.clear();
             self.saved_mask_leaves.clear();
         }
-        self.grab_leaves.clear();
+        self.holds.clear();
         self.kind = None;
         self.dyntopo_snapshot_pushed = false;
+        self.dyntopo_snapshot_at = 0;
+        self.shadow_matches = false;
     }
 
     /// Applies one sculpt dab at `center` (with optional symmetry passes) using Zig 8-wide SIMD
@@ -266,7 +353,9 @@ impl SculptStroke {
         let mut smooth_z = std::mem::take(&mut self.smooth_scratch_z);
         let mut smooth_offsets = std::mem::take(&mut self.smooth_offsets_scratch);
 
-        if matches!(params.kind, BrushKind::Smooth | BrushKind::SlideRelax) || self.auto_mask_flags.0 != 0 {
+        // The front faces are told by the normals alone. Dynamic topology puts the table out of date with
+        // every step, so a stroke that can do without it must not build it.
+        if matches!(params.kind, BrushKind::Smooth | BrushKind::SlideRelax) || self.auto_mask_flags.need_neighbors() {
             geom.ensure_vert_tris();
         }
 
@@ -282,13 +371,14 @@ impl SculptStroke {
                     | BrushKind::MultiPlaneScrape
                     | BrushKind::SceneProject
                     | BrushKind::Simplify
+                    | BrushKind::Remesh
                     | BrushKind::FaceSet
                     | BrushKind::Mask
                     | BrushKind::WeightPaint
             );
-        let mut sym_leaf_base: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>)> = HashMap::new();
-        let mut sym_accum: HashMap<u32, (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u16>)> = HashMap::new();
+        let mut sym_leaves: DetHashMap<u32, SymLeaf> = DetHashMap::default();
         let mut sym_touched_leaves: Vec<u32> = Vec::new();
+        let mut stamp_normal: Option<[f32; 3]> = None;
 
         let live_aabb = pbvh.root_aabb().unwrap_or(geom.aabb);
         let mesh_ext = live_aabb.extent();
@@ -316,48 +406,68 @@ impl SculptStroke {
             };
             let c_raw = xform_pt(center);
             let n_raw = apply_sym(xform, normal_hint);
-            let (c, n_hint) = if pass_idx > 0 {
-                project_symmetry_point_pbvh(geom, pbvh, c_raw, n_raw, mesh_diag, params.radius)
+            let mut hit_leaves_buf = std::mem::take(&mut self.query_scratch);
+            let (c, start_c, last_c, n_hint, pose_normal) = if params.kind.drags() {
+                if self.holds.len() <= pass_idx {
+                    let start_raw = xform_pt(self.start_center);
+                    let (start, normal) = if pass_idx > 0 {
+                        project_symmetry_point_pbvh(geom, pbvh, start_raw, n_raw, mesh_diag, params.radius)
+                    } else {
+                        (start_raw, n_raw)
+                    };
+                    let normal = if params.kind == BrushKind::Pose {
+                        pbvh.query_sphere(start, params.radius, &mut hit_leaves_buf);
+                        safe_unit_normal(sample_area(geom, pbvh, &hit_leaves_buf, start, params.radius, normal).1, normal)
+                    } else {
+                        normal
+                    };
+                    let least = least_radius(geom, pbvh, start_raw, n_raw, mesh_diag, params.radius);
+                    self.holds.push(Hold { start, normal, least, ..Hold::default() });
+                }
+                // Only the start lies on the surface. What the pointer moved since is carried over as it is.
+                let hold = &self.holds[pass_idx];
+                let from_start = |p: [f32; 3]| {
+                    let moved = apply_sym(xform, [0, 1, 2].map(|k| p[k] - self.start_center[k]));
+                    [0, 1, 2].map(|k| hold.start[k] + moved[k])
+                };
+                (from_start(center), hold.start, from_start(self.last_center), n_raw, hold.normal)
             } else {
-                (c_raw, n_raw)
-            };
-            let start_c_raw = xform_pt(self.start_center);
-            let last_c_raw = xform_pt(self.last_center);
-            let start_c = if pass_idx > 0 {
-                project_symmetry_point_pbvh(geom, pbvh, start_c_raw, n_raw, mesh_diag, params.radius).0
-            } else {
-                start_c_raw
-            };
-            let last_c = if pass_idx > 0 {
-                project_symmetry_point_pbvh(geom, pbvh, last_c_raw, n_raw, mesh_diag, params.radius).0
-            } else {
-                last_c_raw
+                let project = |p: [f32; 3]| {
+                    if pass_idx > 0 {
+                        project_symmetry_point_pbvh(geom, pbvh, p, n_raw, mesh_diag, params.radius)
+                    } else {
+                        (p, n_raw)
+                    }
+                };
+                let (c, n_hint) = project(c_raw);
+                // Only a scrape asks where the dab before this one was.
+                let last_c = if params.kind == BrushKind::MultiPlaneScrape { project(xform_pt(self.last_center)).0 } else { c };
+                (c, c, last_c, n_hint, n_hint)
             };
 
-            // For Grab/Elastic/Pose, reuse the initial leaf set captured at stroke start (guarded against stale indices).
-            let mut hit_leaves_buf = std::mem::take(&mut self.query_scratch);
-            if matches!(params.kind, BrushKind::Grab | BrushKind::Elastic | BrushKind::Pose) {
-                let need_capture = self.grab_leaves.len() <= pass_idx
-                    || self.grab_leaves[pass_idx]
-                        .iter()
-                        .any(|&li| (li as usize) >= leaf_total);
-                if need_capture {
-                    let query_r = if params.kind == BrushKind::Elastic {
-                        params.radius * 2.5
-                    } else {
-                        params.radius
-                    };
-                    pbvh.query_sphere(start_c, query_r, &mut hit_leaves_buf);
-                    if self.grab_leaves.len() <= pass_idx {
-                        self.grab_leaves.push(hit_leaves_buf.clone());
-                    } else {
-                        self.grab_leaves[pass_idx].clear();
-                        self.grab_leaves[pass_idx].extend_from_slice(&hit_leaves_buf);
-                    }
-                } else {
-                    hit_leaves_buf.clear();
-                    hit_leaves_buf.extend_from_slice(&self.grab_leaves[pass_idx]);
+            let asked_radius = params.radius;
+            let least = if params.kind.drags() { self.holds[pass_idx].least } else { least_radius(geom, pbvh, c, n_hint, mesh_diag, asked_radius) };
+            let params = BrushParams { radius: asked_radius.max(least), ..params };
+            if params.kind.moves_from_start() {
+                let (around, reach) = match params.kind {
+                    BrushKind::Elastic => (start_c, params.radius * 2.5),
+                    BrushKind::Pose => (pose_pivot(start_c, pose_normal, params.radius), params.radius * 1.5),
+                    _ => (start_c, params.radius),
+                };
+                let hold = &mut self.holds[pass_idx];
+                if hold.leaves.iter().any(|&li| li as usize >= leaf_total) {
+                    (hold.leaves, hold.reach) = (Vec::new(), 0.0);
                 }
+                // With pen pressure the brush can grow while it drags. Leaves it has let go of stay in
+                // the list, because what it moved in them goes back.
+                if reach > hold.reach {
+                    pbvh.query_sphere(around, reach, &mut hit_leaves_buf);
+                    hit_leaves_buf.retain(|li| !hold.leaves.contains(li));
+                    hold.leaves.append(&mut hit_leaves_buf);
+                    hold.reach = reach;
+                }
+                hit_leaves_buf.clear();
+                hit_leaves_buf.extend_from_slice(&hold.leaves);
             } else {
                 pbvh.query_sphere(c, params.radius, &mut hit_leaves_buf);
             }
@@ -380,8 +490,10 @@ impl SculptStroke {
             let effective_auto_mask: Option<Vec<Vec<f32>>> = if self.auto_mask_flags.0 != 0
                 && !matches!(params.kind, BrushKind::Mask | BrushKind::FaceSet)
             {
-                let seed_vert = closest_vertex_in_leaves(geom, pbvh, hit_leaves, c);
+                let flags = self.auto_mask_flags;
+                let seed_vert = flags.need_seed().then(|| closest_vertex_in_leaves(geom, pbvh, hit_leaves, start_c)).flatten();
                 let active_face_set = seed_vert
+                    .filter(|_| flags.0 & crate::sculpt_filters::AutoMaskFlags::FACE_SETS.0 != 0)
                     .map(|sv| seed_vertex_face_set(geom, attrs, sv))
                     .unwrap_or(0);
                 crate::sculpt_filters::compute_auto_mask_for_leaves(
@@ -508,6 +620,7 @@ impl SculptStroke {
                     params.radius,
                     params.strength,
                     3,
+                    effective_auto_mask.as_deref().map(|masks| LeafMasks { leaves: hit_leaves, masks }),
                 );
                 total_modified += m;
                 self.query_scratch = hit_leaves_buf;
@@ -519,48 +632,23 @@ impl SculptStroke {
                 let angle = (params.secondary.clamp(0.1, 2.8)).max(0.7);
                 let r = crate::sculpt_b5::sculpt_multi_plane_scrape_dab(
                     geom, attrs, pbvh, dirty, c, n_hint, sdir, angle, params,
+                    effective_auto_mask.as_deref().map(|masks| LeafMasks { leaves: hit_leaves, masks }),
                 );
                 total_modified += r.modified_vertices;
                 self.query_scratch = hit_leaves_buf;
                 continue;
             }
 
-            if matches!(params.kind, BrushKind::SceneProject | BrushKind::Simplify) {
+            if matches!(params.kind, BrushKind::SceneProject | BrushKind::Simplify | BrushKind::Remesh) {
                 self.query_scratch = hit_leaves_buf;
                 continue;
             }
 
-            // FaceSet paint brush: assigns `FACE_SET` ID (`params.secondary as u32`) to faces intersecting brush sphere!
+            // The Face Set brush gives the faces under it the group `params.secondary`, or takes them out of
+            // theirs when inverted.
             if params.kind == BrushKind::FaceSet {
-                let fset_id = (params.secondary.max(1.0) as u32).max(1);
-                let fc = geom.tri_count().max(attrs.face_select.len());
-                let r2 = params.radius * params.radius;
-                if let AttrColumn::U32(col) =
-                    attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::U32, fc)
-                {
-                    for &li in hit_leaves {
-                        for &tid in pbvh.leaf_tris_slice(li as usize) {
-                            let base = tid as usize * 3;
-                            if base + 2 >= geom.tri_indices.len() {
-                                continue;
-                            }
-                            let a = geom.tri_indices[base] as usize;
-                            if a >= vc {
-                                continue;
-                            }
-                            let dx = geom.px[a] - c[0];
-                            let dy = geom.py[a] - c[1];
-                            let dz = geom.pz[a] - c[2];
-                            if dx * dx + dy * dy + dz * dz <= r2 {
-                                let fi = geom.tri_to_face.get(tid as usize).copied().unwrap_or(tid) as usize;
-                                if fi < col.len() && col[fi] != fset_id {
-                                    col[fi] = fset_id;
-                                    total_modified += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                let group = if params.invert != 0 { 0 } else { params.secondary.max(1.0) as i32 };
+                total_modified += crate::face_sets::paint(geom, attrs, pbvh, hit_leaves, c, params.radius, group);
                 self.query_scratch = hit_leaves_buf;
                 continue;
             }
@@ -573,8 +661,10 @@ impl SculptStroke {
                 } else {
                     params.secondary.clamp(0.0, 1.0).max(if params.kind == BrushKind::Mask { 1.0 } else { 0.0 })
                 };
-                if params.kind == BrushKind::Mask {
+                if params.kind == BrushKind::Mask && !attrs.is_mask_enabled() {
+                    // What was masked before shows and counts again, on all of the mesh.
                     attrs.set_mask_enabled(true);
+                    dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
                 }
                 let mask_slice = attrs.ensure_sculpt_mask(n);
                 for &li in hit_leaves {
@@ -598,23 +688,47 @@ impl SculptStroke {
                             },
                         );
                     }
-                    let m = unsafe {
-                        dm_zig_paint_scalar_range(
-                            geom.px.as_ptr().add(s),
-                            geom.py.as_ptr().add(s),
-                            geom.pz.as_ptr().add(s),
-                            mask_slice.as_mut_ptr().add(s),
+                }
+                let mut leaf_mods = vec![0u32; hit_leaves.len()];
+                let px_addr = geom.px.as_ptr() as usize;
+                let py_addr = geom.py.as_ptr() as usize;
+                let pz_addr = geom.pz.as_ptr() as usize;
+                let mask_addr = mask_slice.as_mut_ptr() as usize;
+                let mask_len = mask_slice.len();
+                let mods_addr = leaf_mods.as_mut_ptr() as usize;
+                let r2 = params.radius * params.radius;
+                parallel_for(hit_leaves.len(), 4, |beg, end| unsafe {
+                    let px_p = px_addr as *const f32;
+                    let py_p = py_addr as *const f32;
+                    let pz_p = pz_addr as *const f32;
+                    let mp = mask_addr as *mut f32;
+                    let out = mods_addr as *mut u32;
+                    for idx in beg..end {
+                        let leaf = pbvh.leaves[hit_leaves[idx] as usize];
+                        let s = leaf.vert_start as usize;
+                        let cnt = leaf.vert_count as usize;
+                        if s + cnt > n || s + cnt > mask_len {
+                            continue;
+                        }
+                        *out.add(idx) = dm_zig_paint_scalar_range(
+                            px_p.add(s),
+                            py_p.add(s),
+                            pz_p.add(s),
+                            mp.add(s),
                             cnt,
                             c[0],
                             c[1],
                             c[2],
-                            params.radius * params.radius,
+                            r2,
                             target_val,
                             params.strength,
                             falloff_code,
-                        )
-                    };
+                        );
+                    }
+                });
+                for (&li, &m) in hit_leaves.iter().zip(&leaf_mods) {
                     if m > 0 {
+                        let leaf = pbvh.leaves[li as usize];
                         total_modified += m;
                         dirty.mark_attribute_dirty(
                             DirtyFlags::MASK,
@@ -627,31 +741,7 @@ impl SculptStroke {
             }
 
             // Capture pre-stroke position snapshot ONCE per touched leaf (O(touched) undo + Grab origin!).
-            for &li in hit_leaves {
-                let leaf = pbvh.leaves[li as usize];
-                let s = leaf.vert_start as usize;
-                let cnt = leaf.vert_count as usize;
-                let stale = self.saved_pos_leaves.get(&li).is_none_or(|d| {
-                    d.start != leaf.vert_start
-                        || d.count != leaf.vert_count
-                        || d.px.len() != cnt
-                        || d.py.len() != cnt
-                        || d.pz.len() != cnt
-                });
-                if stale {
-                    self.saved_pos_leaves.insert(
-                        li,
-                        LeafPosDelta {
-                            leaf_index: li,
-                            start: leaf.vert_start,
-                            count: leaf.vert_count,
-                            px: geom.px[s..s + cnt].to_vec(),
-                            py: geom.py[s..s + cnt].to_vec(),
-                            pz: geom.pz[s..s + cnt].to_vec(),
-                        },
-                    );
-                }
-            }
+            self.save_positions(geom, pbvh, hit_leaves);
 
             // Sample area average position & normal when needed.
             let (area_pos, area_norm_raw) = if matches!(
@@ -668,7 +758,6 @@ impl SculptStroke {
                     | BrushKind::Fill
                     | BrushKind::Crease
                     | BrushKind::Twist
-                    | BrushKind::Pose
             ) {
                 sample_area(geom, pbvh, hit_leaves, c, params.radius, n_hint)
             } else {
@@ -682,23 +771,20 @@ impl SculptStroke {
                 params.strength
             };
             // Radius-proportional displacement for surface-sculpting brushes (matches Clay's scale).
-            let disp_strength = signed_strength * params.radius * 0.22;
+            let disp_strength = signed_strength * asked_radius * 0.22;
 
-            // Capture pre-dab leaf positions ONLY for touched leaves (O(touched), never full-mesh clone!).
+            let from_start = params.kind.moves_from_start();
             if simultaneous_sym {
                 for &li in hit_leaves {
-                    sym_leaf_base.entry(li).or_insert_with(|| {
-                        let leaf = pbvh.leaves[li as usize];
-                        let s = leaf.vert_start as usize;
-                        let cnt = leaf.vert_count as usize;
-                        (
-                            geom.px[s..s + cnt].to_vec(),
-                            geom.py[s..s + cnt].to_vec(),
-                            geom.pz[s..s + cnt].to_vec(),
-                        )
+                    sym_leaves.entry(li).or_insert_with(|| {
+                        sym_touched_leaves.push(li);
+                        SymLeaf::of(geom, pbvh, li, self.saved_pos_leaves.get(&li).filter(|_| from_start))
                     });
                 }
             }
+            let mirrored = determinant(xform) < 0.0;
+            // The stamp of every pass is that of the first, mirrored or turned.
+            let stamp = *stamp_normal.get_or_insert_with(|| apply_sym(transposed(xform), area_norm));
 
             dispatch_leaves_parallel(
                 geom,
@@ -708,11 +794,16 @@ impl SculptStroke {
                 hit_leaves,
                 &self.saved_pos_leaves,
                 self.alpha_stencil.as_ref(),
-                c,
-                start_c,
-                last_c,
-                area_pos,
-                area_norm,
+                &Pass {
+                    center: c,
+                    start_center: start_c,
+                    last_center: last_c,
+                    area_pos,
+                    area_norm,
+                    pose_normal,
+                    tangent: apply_sym(xform, orthonormal_basis(stamp).0),
+                    mirrored,
+                },
                 params,
                 falloff_code,
                 signed_strength,
@@ -725,33 +816,12 @@ impl SculptStroke {
             );
 
             if simultaneous_sym {
-                for (idx, &res) in results_buf.iter().enumerate() {
-                    let li = hit_leaves[idx];
-                    let leaf = pbvh.leaves[li as usize];
-                    let s = leaf.vert_start as usize;
-                    let cnt = leaf.vert_count as usize;
-                    if res.modified_count > 0 {
-                        let Some((bpx, bpy, bpz)) = sym_leaf_base.get(&li) else { continue; };
-                        let entry = sym_accum.entry(li).or_insert_with(|| {
-                            sym_touched_leaves.push(li);
-                            (vec![0.0; cnt], vec![0.0; cnt], vec![0.0; cnt], vec![0u16; cnt])
-                        });
-                        for k in 0..cnt {
-                            let vi = s + k;
-                            let dx = geom.px[vi] - bpx[k];
-                            let dy = geom.py[vi] - bpy[k];
-                            let dz = geom.pz[vi] - bpz[k];
-                            if dx.is_finite() && dy.is_finite() && dz.is_finite() && (dx != 0.0 || dy != 0.0 || dz != 0.0) {
-                                entry.0[k] += dx;
-                                entry.1[k] += dy;
-                                entry.2[k] += dz;
-                                entry.3[k] = entry.3[k].saturating_add(1);
-                            }
-                        }
-                        // Restore pre-dab coordinates so subsequent symmetry passes read the exact same surface.
-                        geom.px[s..s + cnt].copy_from_slice(bpx);
-                        geom.py[s..s + cnt].copy_from_slice(bpy);
-                        geom.pz[s..s + cnt].copy_from_slice(bpz);
+                for (&res, &li) in results_buf.iter().zip(hit_leaves) {
+                    if res.modified_count > 0
+                        && let Some(leaf) = sym_leaves.get_mut(&li)
+                    {
+                        // The next passes read the same surface.
+                        leaf.take(geom);
                     }
                 }
             } else {
@@ -788,30 +858,8 @@ impl SculptStroke {
 
         if simultaneous_sym {
             for li in sym_touched_leaves {
-                let Some((adx, ady, adz, acnt)) = sym_accum.get(&li) else { continue; };
-                let Some((bpx, bpy, bpz)) = sym_leaf_base.get(&li) else { continue; };
                 let leaf = pbvh.leaves[li as usize];
-                let s = leaf.vert_start as usize;
-                let cnt = leaf.vert_count as usize;
-                let mut leaf_mod = 0u32;
-                let mut aabb = Aabb::EMPTY;
-                for k in 0..cnt {
-                    let vi = s + k;
-                    let c_hits = acnt[k];
-                    if c_hits > 0 {
-                        let inv = 1.0 / c_hits as f32;
-                        let nx = bpx[k] + adx[k] * inv;
-                        let ny = bpy[k] + ady[k] * inv;
-                        let nz = bpz[k] + adz[k] * inv;
-                        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
-                            geom.px[vi] = nx;
-                            geom.py[vi] = ny;
-                            geom.pz[vi] = nz;
-                            leaf_mod += 1;
-                        }
-                    }
-                    aabb.expand_point([geom.px[vi], geom.py[vi], geom.pz[vi]]);
-                }
+                let Some((leaf_mod, mut aabb)) = sym_leaves.get(&li).map(|sums| sums.put(geom)) else { continue };
                 if leaf_mod > 0 {
                     total_modified += leaf_mod;
                     let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
@@ -837,6 +885,29 @@ impl SculptStroke {
         }
 
         if total_modified > 0 {
+            if !matches!(
+                params.kind,
+                BrushKind::Mask
+                    | BrushKind::WeightPaint
+                    | BrushKind::FaceSet
+                    | BrushKind::VertexPaint
+                    | BrushKind::PaintSmear
+            ) && attrs.get_f32(AttrDomain::Mesh, "auto_smooth_cos").is_none()
+            {
+                if let AttrColumn::F32(col) = attrs.ensure_column(
+                    AttrDomain::Mesh,
+                    "auto_smooth_cos",
+                    AttrType::F32,
+                    1,
+                ) {
+                    if col.is_empty() {
+                        col.push(-1.1);
+                    } else {
+                        col[0] = -1.1;
+                    }
+                }
+                dirty.attribute_generation = dirty.attribute_generation.wrapping_add(1);
+            }
             pbvh.refit_leaves(&touched_leaves);
             DirtyTracker::coalesce_ranges(&mut dirty_ranges);
             let boundary_ranges = if geom.adjacency.vert_tris_valid
@@ -844,7 +915,6 @@ impl SculptStroke {
             {
                 geom.recompute_normals_for_ranges_with_boundary(
                     &dirty_ranges,
-                    &[],
                     Some(&dirty_boundary_verts),
                 )
             } else {
@@ -897,7 +967,7 @@ impl SculptStroke {
         {
             return DabResult::default();
         }
-        if !self.active || matches!(params.kind, BrushKind::Grab | BrushKind::Elastic) {
+        if !self.active || params.kind.moves_from_start() {
             return self.apply_dab(geom, attrs, pbvh, dirty, target_center, normal_hint, params);
         }
         let from = self.last_center;
@@ -905,8 +975,15 @@ impl SculptStroke {
         let dy = target_center[1] - from[1];
         let dz = target_center[2] - from[2];
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        let step = (params.radius * spacing_ratio.max(0.05)).max(1e-4);
-        let steps = ((dist / step).ceil() as usize).clamp(1, 64);
+        let ext = pbvh.root_aabb().unwrap_or(geom.aabb).extent();
+        let mesh_diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-3);
+        let reach = params.radius.max(least_radius(geom, pbvh, target_center, normal_hint, mesh_diag, params.radius));
+        let step = (reach * spacing_ratio.max(0.05)).max(1e-6);
+        // A fast stroke of a small brush gets as many dabs as it takes to leave no gaps.
+        let unbroken = ((dist / (reach * 0.5)).ceil() as usize).min(MOST_DABS);
+        let steps = ((dist / step).ceil() as usize).clamp(1, unbroken.max(64));
+        // Between two places far apart for the brush, the surface can bulge out of its reach.
+        let bulges = dist > params.radius && !params.kind.drags();
 
         // Normalize displacement per dab by spacing so dragging smoothly builds clay without exploding.
         let mut step_params = params;
@@ -927,7 +1004,12 @@ impl SculptStroke {
         let mut agg = DabResult::default();
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
-            let p = [from[0] + dx * t, from[1] + dy * t, from[2] + dz * t];
+            let mut p = [from[0] + dx * t, from[1] + dy * t, from[2] + dz * t];
+            if bulges && s < steps {
+                let on_surface = project_symmetry_point_pbvh(geom, pbvh, p, normal_hint, mesh_diag, params.radius).0;
+                let off: f32 = (0..3).map(|k| (on_surface[k] - p[k]).powi(2)).sum();
+                p = if off <= dist * dist * 0.25 { on_surface } else { p };
+            }
             let r = self.apply_dab(geom, attrs, pbvh, dirty, p, normal_hint, step_params);
             agg.touched_leaves += r.touched_leaves;
             agg.modified_vertices += r.modified_vertices;
@@ -947,6 +1029,132 @@ fn apply_sym(m: SymMat3, v: [f32; 3]) -> [f32; 3] {
         m.0[1][0] * v[0] + m.0[1][1] * v[1] + m.0[1][2] * v[2],
         m.0[2][0] * v[0] + m.0[2][1] * v[1] + m.0[2][2] * v[2],
     ]
+}
+
+fn transposed(m: SymMat3) -> SymMat3 {
+    SymMat3([0, 1, 2].map(|i| [0, 1, 2].map(|j| m.0[j][i])))
+}
+
+fn determinant(m: SymMat3) -> f32 {
+    let [a, b, c] = m.0;
+    a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
+/// What one symmetry pass of a dab works with.
+struct Pass {
+    center: [f32; 3],
+    start_center: [f32; 3],
+    last_center: [f32; 3],
+    area_pos: [f32; 3],
+    area_norm: [f32; 3],
+    /// The normal where Pose took hold.
+    pose_normal: [f32; 3],
+    /// The horizontal axis of a stencil, before it is laid on the surface.
+    tangent: [f32; 3],
+    mirrored: bool,
+}
+
+/// The point behind the surface around which Pose turns.
+fn pose_pivot(start: [f32; 3], normal: [f32; 3], radius: f32) -> [f32; 3] {
+    [0, 1, 2].map(|k| start[k] - normal[k] * radius * 0.8)
+}
+
+/// What the passes of a symmetric dab do to one leaf.
+struct SymLeaf {
+    first: usize,
+    /// The places before the dab, and those that the moves are measured from.
+    live: [Vec<f32>; 3],
+    from: Option<[Vec<f32>; 3]>,
+    /// The moves of all passes, each weighted by its length, and the sum of the lengths.
+    moves: [Vec<f32>; 3],
+    lengths: Vec<f32>,
+}
+
+impl SymLeaf {
+    fn of(geom: &GeometryStore, pbvh: &Pbvh, li: u32, start: Option<&LeafPosDelta>) -> Self {
+        let leaf = pbvh.leaves[li as usize];
+        let (first, count) = (leaf.vert_start as usize, leaf.vert_count as usize);
+        let from = start.filter(|start| start.px.len() == count).map(|start| [start.px.clone(), start.py.clone(), start.pz.clone()]);
+        Self {
+            first,
+            live: [&geom.px, &geom.py, &geom.pz].map(|p| p[first..first + count].to_vec()),
+            from,
+            moves: [const { Vec::new() }; 3],
+            lengths: Vec::new(),
+        }
+    }
+
+    /// Takes the move of one pass off the mesh and adds it to the sums.
+    fn take(&mut self, geom: &mut GeometryStore) {
+        let count = self.live[0].len();
+        self.lengths.resize(count, 0.0);
+        self.moves.iter_mut().for_each(|sum| sum.resize(count, 0.0));
+        let range = self.first..self.first + count;
+        let [fx, fy, fz] = self.from.as_ref().unwrap_or(&self.live);
+        let (px, py, pz) = (&mut geom.px[range.clone()], &mut geom.py[range.clone()], &mut geom.pz[range]);
+        let [mx, my, mz] = &mut self.moves;
+        for k in 0..count {
+            let (dx, dy, dz) = (px[k] - fx[k], py[k] - fy[k], pz[k] - fz[k]);
+            let length = (dx * dx + dy * dy + dz * dz).sqrt();
+            let length = if length.is_finite() { length } else { continue };
+            mx[k] += dx * length;
+            my[k] += dy * length;
+            mz[k] += dz * length;
+            self.lengths[k] += length;
+        }
+        px.copy_from_slice(&self.live[0]);
+        py.copy_from_slice(&self.live[1]);
+        pz.copy_from_slice(&self.live[2]);
+    }
+
+    /// Moves the vertices. Where passes overlap, the longer move counts for more: a plain average
+    /// would leave a step where the faint rim of one pass begins. Gives the number of vertices moved
+    /// and the box around the leaf.
+    fn put(&self, geom: &mut GeometryStore) -> (u32, Aabb) {
+        let from = self.from.as_ref().unwrap_or(&self.live);
+        let mut moved = 0;
+        let mut aabb = Aabb::EMPTY;
+        for k in 0..self.live[0].len() {
+            let length = self.lengths.get(k).copied().unwrap_or(0.0);
+            let share = if length > 0.0 { 1.0 / length } else { 0.0 };
+            let to = [0, 1, 2].map(|axis| from[axis][k] + self.moves[axis].get(k).map_or(0.0, |sum| sum * share));
+            let was = [0, 1, 2].map(|axis| self.live[axis][k]);
+            let to = if to.iter().all(|x| x.is_finite()) { to } else { was };
+            if to != was {
+                (geom.px[self.first + k], geom.py[self.first + k], geom.pz[self.first + k]) = (to[0], to[1], to[2]);
+                moved += 1;
+            }
+            aabb.expand_point(to);
+        }
+        (moved, aabb)
+    }
+}
+
+/// The protection of the vertices of some leaves, for brushes that find the leaves themselves.
+#[derive(Clone, Copy)]
+pub struct LeafMasks<'a> {
+    pub leaves: &'a [u32],
+    pub masks: &'a [Vec<f32>],
+}
+
+impl<'a> LeafMasks<'a> {
+    pub fn of(&self, leaf: u32) -> Option<&'a [f32]> {
+        let at = self.leaves.iter().position(|&li| li == leaf)?;
+        self.masks.get(at).map(Vec::as_slice)
+    }
+}
+
+/// `center` and its copies on every side of the symmetry of `params` around `origin`, `center` first.
+pub(crate) fn symmetry_centers(params: &BrushParams, origin: [f32; 3], center: [f32; 3]) -> Vec<[f32; 3]> {
+    let origin = if origin.iter().all(|v| v.is_finite()) { origin } else { [0.0; 3] };
+    let from_origin = [0, 1, 2].map(|k| center[k] - origin[k]);
+    symmetry_transforms(params.symmetry, params.radial_symmetry)
+        .into_iter()
+        .map(|side| {
+            let at = apply_sym(side, from_origin);
+            [0, 1, 2].map(|k| at[k] + origin[k])
+        })
+        .collect()
 }
 
 fn symmetry_transforms(sym: SymmetryFlags, radial: [u32; 3]) -> Vec<SymMat3> {
@@ -1019,32 +1227,82 @@ fn sample_area(
     let mut snz = 0.0f32;
     let mut sw = 0.0f32;
 
-    for &li in hit_leaves {
-        let leaf = pbvh.leaves[li as usize];
-        let s = leaf.vert_start as usize;
-        let cnt = leaf.vert_count as usize;
-        let sample = unsafe {
-            dm_zig_sample_brush_area(
-                geom.px.as_ptr().add(s),
-                geom.py.as_ptr().add(s),
-                geom.pz.as_ptr().add(s),
-                geom.nx.as_ptr().add(s),
-                geom.ny.as_ptr().add(s),
-                geom.nz.as_ptr().add(s),
-                cnt,
-                center[0],
-                center[1],
-                center[2],
-                r2,
-            )
-        };
-        spx += sample.avg_px;
-        spy += sample.avg_py;
-        spz += sample.avg_pz;
-        snx += sample.avg_nx;
-        sny += sample.avg_ny;
-        snz += sample.avg_nz;
-        sw += sample.weight_sum;
+    if hit_leaves.len() >= 16 {
+        let mut samples = vec![[0.0f32; 7]; hit_leaves.len()];
+        let out_p = samples.as_mut_ptr() as usize;
+        let px_p = geom.px.as_ptr() as usize;
+        let py_p = geom.py.as_ptr() as usize;
+        let pz_p = geom.pz.as_ptr() as usize;
+        let nx_p = geom.nx.as_ptr() as usize;
+        let ny_p = geom.ny.as_ptr() as usize;
+        let nz_p = geom.nz.as_ptr() as usize;
+        parallel_for(hit_leaves.len(), 4, |beg, end| unsafe {
+            let out = out_p as *mut [f32; 7];
+            for idx in beg..end {
+                let leaf = pbvh.leaves[hit_leaves[idx] as usize];
+                let s = leaf.vert_start as usize;
+                let cnt = leaf.vert_count as usize;
+                let sample = dm_zig_sample_brush_area(
+                    (px_p as *const f32).add(s),
+                    (py_p as *const f32).add(s),
+                    (pz_p as *const f32).add(s),
+                    (nx_p as *const f32).add(s),
+                    (ny_p as *const f32).add(s),
+                    (nz_p as *const f32).add(s),
+                    cnt,
+                    center[0],
+                    center[1],
+                    center[2],
+                    r2,
+                );
+                *out.add(idx) = [
+                    sample.avg_px,
+                    sample.avg_py,
+                    sample.avg_pz,
+                    sample.avg_nx,
+                    sample.avg_ny,
+                    sample.avg_nz,
+                    sample.weight_sum,
+                ];
+            }
+        });
+        for s in &samples {
+            spx += s[0];
+            spy += s[1];
+            spz += s[2];
+            snx += s[3];
+            sny += s[4];
+            snz += s[5];
+            sw += s[6];
+        }
+    } else {
+        for &li in hit_leaves {
+            let leaf = pbvh.leaves[li as usize];
+            let s = leaf.vert_start as usize;
+            let cnt = leaf.vert_count as usize;
+            let sample = unsafe {
+                dm_zig_sample_brush_area(
+                    geom.px.as_ptr().add(s),
+                    geom.py.as_ptr().add(s),
+                    geom.pz.as_ptr().add(s),
+                    geom.nx.as_ptr().add(s),
+                    geom.ny.as_ptr().add(s),
+                    geom.nz.as_ptr().add(s),
+                    cnt,
+                    center[0],
+                    center[1],
+                    center[2],
+                    r2,
+                )
+            };
+            spx += sample.avg_px;
+            spy += sample.avg_py;
+            spz += sample.avg_pz;
+            snx += sample.avg_nx;
+            sny += sample.avg_ny;
+            snz += sample.avg_nz;
+            sw += sample.weight_sum;
+        }
     }
 
     if sw > 1e-12 {
@@ -1125,13 +1383,9 @@ fn dispatch_leaves_parallel(
     override_leaf_masks: Option<&[Vec<f32>]>,
     pbvh: &Pbvh,
     hit_leaves: &[u32],
-    saved_pos: &HashMap<u32, LeafPosDelta>,
+    saved_pos: &DetHashMap<u32, LeafPosDelta>,
     alpha_stencil: Option<&BrushAlpha>,
-    center: [f32; 3],
-    start_center: [f32; 3],
-    last_center: [f32; 3],
-    area_pos: [f32; 3],
-    area_norm: [f32; 3],
+    pass: &Pass,
     params: BrushParams,
     falloff_code: u32,
     signed_strength: f32,
@@ -1142,6 +1396,7 @@ fn dispatch_leaves_parallel(
     smooth_z: &mut Vec<f32>,
     smooth_offsets: &mut Vec<usize>,
 ) {
+    let &Pass { center, start_center, last_center, area_pos, area_norm, pose_normal, tangent, mirrored } = pass;
     results_out.clear();
     results_out.resize(hit_leaves.len(), ZigAabbResult::default());
     let r2 = params.radius * params.radius;
@@ -1251,57 +1506,76 @@ fn dispatch_leaves_parallel(
             }
         });
 
-        for (idx, &li) in hit_leaves.iter().enumerate() {
-            let leaf = pbvh.leaves[li as usize];
-            let s = leaf.vert_start as usize;
-            let cnt = leaf.vert_count as usize;
-            let slab_s = smooth_offsets[idx];
-            let dx = &smooth_x[slab_s..slab_s + cnt];
-            let dy = &smooth_y[slab_s..slab_s + cnt];
-            let dz = &smooth_z[slab_s..slab_s + cnt];
-            let res = results_out[idx];
-            if res.modified_count > 0 && s + cnt <= vc {
-                if let Some(lmasks) = override_leaf_masks.filter(|m| idx < m.len() && m[idx].len() == cnt) {
-                    let lm = &lmasks[idx];
-                    let mut aabb = Aabb::EMPTY;
-                    let mut mod_cnt = 0u32;
-                    for k in 0..cnt {
-                        let v = s + k;
-                        let mf = (1.0 - lm[k]).clamp(0.0, 1.0);
-                        if mf > 0.0 && dx[k].is_finite() && dy[k].is_finite() && dz[k].is_finite() {
-                            let nx = geom.px[v] + (dx[k] - geom.px[v]) * mf;
-                            let ny = geom.py[v] + (dy[k] - geom.py[v]) * mf;
-                            let nz = geom.pz[v] + (dz[k] - geom.pz[v]) * mf;
-                            if nx != geom.px[v] || ny != geom.py[v] || nz != geom.pz[v] {
-                                geom.px[v] = nx;
-                                geom.py[v] = ny;
-                                geom.pz[v] = nz;
-                                mod_cnt += 1;
+        let px_w = geom.px.as_mut_ptr() as usize;
+        let py_w = geom.py.as_mut_ptr() as usize;
+        let pz_w = geom.pz.as_mut_ptr() as usize;
+        let sx_r = smooth_x.as_ptr() as usize;
+        let sy_r = smooth_y.as_ptr() as usize;
+        let sz_r = smooth_z.as_ptr() as usize;
+        parallel_for(hit_leaves.len(), 4, |beg, end| unsafe {
+            let px = px_w as *mut f32;
+            let py = py_w as *mut f32;
+            let pz = pz_w as *mut f32;
+            let s_x = sx_r as *const f32;
+            let s_y = sy_r as *const f32;
+            let s_z = sz_r as *const f32;
+            let off_p = off_ro as *const usize;
+            let res_p = res_ptr as *mut ZigAabbResult;
+            for idx in beg..end {
+                let leaf = pbvh.leaves[hit_leaves[idx] as usize];
+                let s = leaf.vert_start as usize;
+                let cnt = leaf.vert_count as usize;
+                let slab_s = *off_p.add(idx);
+                let dx = std::slice::from_raw_parts(s_x.add(slab_s), cnt);
+                let dy = std::slice::from_raw_parts(s_y.add(slab_s), cnt);
+                let dz = std::slice::from_raw_parts(s_z.add(slab_s), cnt);
+                let res = *res_p.add(idx);
+                if res.modified_count > 0 && s + cnt <= vc {
+                    if let Some(lmasks) = override_leaf_masks.filter(|m| idx < m.len() && m[idx].len() == cnt) {
+                        let lm = &lmasks[idx];
+                        let mut aabb = Aabb::EMPTY;
+                        let mut mod_cnt = 0u32;
+                        for k in 0..cnt {
+                            let v = s + k;
+                            let mf = (1.0 - lm[k]).clamp(0.0, 1.0);
+                            if mf > 0.0 && dx[k].is_finite() && dy[k].is_finite() && dz[k].is_finite() {
+                                let vx = *px.add(v);
+                                let vy = *py.add(v);
+                                let vz = *pz.add(v);
+                                let nx = vx + (dx[k] - vx) * mf;
+                                let ny = vy + (dy[k] - vy) * mf;
+                                let nz = vz + (dz[k] - vz) * mf;
+                                if nx != vx || ny != vy || nz != vz {
+                                    *px.add(v) = nx;
+                                    *py.add(v) = ny;
+                                    *pz.add(v) = nz;
+                                    mod_cnt += 1;
+                                }
                             }
+                            aabb.expand_point([*px.add(v), *py.add(v), *pz.add(v)]);
                         }
-                        aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
-                    }
-                    results_out[idx] = ZigAabbResult {
-                        min_x: aabb.min[0],
-                        min_y: aabb.min[1],
-                        min_z: aabb.min[2],
-                        max_x: aabb.max[0],
-                        max_y: aabb.max[1],
-                        max_z: aabb.max[2],
-                        modified_count: mod_cnt,
-                        _pad: 0,
-                    };
-                } else {
-                    for k in 0..cnt {
-                        if dx[k].is_finite() && dy[k].is_finite() && dz[k].is_finite() {
-                            geom.px[s + k] = dx[k];
-                            geom.py[s + k] = dy[k];
-                            geom.pz[s + k] = dz[k];
+                        *res_p.add(idx) = ZigAabbResult {
+                            min_x: aabb.min[0],
+                            min_y: aabb.min[1],
+                            min_z: aabb.min[2],
+                            max_x: aabb.max[0],
+                            max_y: aabb.max[1],
+                            max_z: aabb.max[2],
+                            modified_count: mod_cnt,
+                            _pad: 0,
+                        };
+                    } else {
+                        for k in 0..cnt {
+                            if dx[k].is_finite() && dy[k].is_finite() && dz[k].is_finite() {
+                                *px.add(s + k) = dx[k];
+                                *py.add(s + k) = dy[k];
+                                *pz.add(s + k) = dz[k];
+                            }
                         }
                     }
                 }
             }
-        }
+        });
         return;
     }
 
@@ -1331,21 +1605,33 @@ fn dispatch_leaves_parallel(
             } else {
                 std::ptr::null()
             };
-            match params.kind {
+            let orig = saved_pos.get(&li).filter(|o| o.px.len() == cnt && o.py.len() == cnt && o.pz.len() == cnt);
+            // A brush that moves from the start also takes back what it no longer reaches.
+            let mut took_back = false;
+            if let Some(orig) = orig.filter(|_| params.kind.moves_from_start()) {
+                for (now, then) in [(px, &orig.px), (py, &orig.py), (pz, &orig.pz)] {
+                    let now = std::slice::from_raw_parts_mut(now, cnt);
+                    if now != then.as_slice() {
+                        now.copy_from_slice(then);
+                        took_back = true;
+                    }
+                }
+            }
+            let result = match params.kind {
                 BrushKind::Draw => {
                     if let Some(alpha) = alpha_stencil
                         && alpha.width >= 2
                         && alpha.height >= 2
                         && alpha.data.len() >= (alpha.width as usize) * (alpha.height as usize)
                     {
-                        let (tan, bit) = orthonormal_basis(area_norm);
+                        let (tan, bit) = stamp_axes(area_norm, tangent, mirrored);
                         dm_zig_sculpt_draw_textured(
                             px, py, pz, mask, cnt,
                             center[0], center[1], center[2],
                             area_norm[0], area_norm[1], area_norm[2],
                             tan[0], tan[1], tan[2],
                             bit[0], bit[1], bit[2],
-                            params.radius, signed_strength, falloff_code,
+                            params.radius, disp_strength, falloff_code,
                             alpha.data.as_ptr(), alpha.width, alpha.height,
                         )
                     } else {
@@ -1358,10 +1644,7 @@ fn dispatch_leaves_parallel(
                     }
                 }
                 BrushKind::Elastic => {
-                    let Some(orig) = saved_pos
-                        .get(&li)
-                        .filter(|o| o.px.len() >= cnt && o.py.len() >= cnt && o.pz.len() >= cnt)
-                    else {
+                    let Some(orig) = orig else {
                         return ZigAabbResult::default();
                     };
                     dm_zig_sculpt_elastic(
@@ -1396,7 +1679,7 @@ fn dispatch_leaves_parallel(
                     px, py, pz, mask, cnt,
                     center[0], center[1], center[2],
                     area_norm[0], area_norm[1], area_norm[2],
-                    r2, signed_strength, falloff_code,
+                    r2, if mirrored { -signed_strength } else { signed_strength }, falloff_code,
                 ),
                 BrushKind::Inflate => dm_zig_sculpt_inflate(
                     px,
@@ -1470,10 +1753,7 @@ fn dispatch_leaves_parallel(
                     )
                 }
                 BrushKind::Grab => {
-                    let Some(orig) = saved_pos
-                        .get(&li)
-                        .filter(|o| o.px.len() >= cnt && o.py.len() >= cnt && o.pz.len() >= cnt)
-                    else {
+                    let Some(orig) = orig else {
                         return ZigAabbResult::default();
                     };
                     dm_zig_sculpt_grab(
@@ -1546,22 +1826,17 @@ fn dispatch_leaves_parallel(
                     r2, disp_strength, FalloffCurve::Sphere as u32,
                 ),
                 BrushKind::Layer => {
-                    // Height-capped clay layer from stroke-start `orig`!
-                    let Some(orig) = saved_pos
-                        .get(&li)
-                        .filter(|o| o.px.len() >= cnt && o.py.len() >= cnt && o.pz.len() >= cnt)
-                    else {
+                    // Raised to one height above the shape the stroke found, wherever it has been.
+                    let Some(orig) = orig else {
                         return ZigAabbResult::default();
                     };
-                    dm_zig_sculpt_grab(
+                    dm_zig_sculpt_layer(
                         px, py, pz,
                         orig.px.as_ptr(), orig.py.as_ptr(), orig.pz.as_ptr(),
                         mask, cnt,
                         center[0], center[1], center[2],
-                        area_norm[0] * disp_strength,
-                        area_norm[1] * disp_strength,
-                        area_norm[2] * disp_strength,
-                        r2, 1.0, falloff_code,
+                        area_norm[0], area_norm[1], area_norm[2],
+                        r2, disp_strength, falloff_code,
                     )
                 }
                 BrushKind::Thumb | BrushKind::Nudge => {
@@ -1586,12 +1861,7 @@ fn dispatch_leaves_parallel(
                     }
                 }
                 BrushKind::Pose => {
-                    // IK-style rotation around pivot offset behind brush center along -normal!
-                    let pivot = [
-                        start_center[0] - area_norm[0] * params.radius * 0.8,
-                        start_center[1] - area_norm[1] * params.radius * 0.8,
-                        start_center[2] - area_norm[2] * params.radius * 0.8,
-                    ];
+                    let pivot = pose_pivot(start_center, pose_normal, params.radius);
                     let v0 = [start_center[0] - pivot[0], start_center[1] - pivot[1], start_center[2] - pivot[2]];
                     let v1 = [center[0] - pivot[0], center[1] - pivot[1], center[2] - pivot[2]];
                     let ax = v0[1] * v1[2] - v0[2] * v1[1];
@@ -1626,8 +1896,13 @@ fn dispatch_leaves_parallel(
                 | BrushKind::PaintSmear
                 | BrushKind::MultiPlaneScrape
                 | BrushKind::SceneProject
-                | BrushKind::Simplify => ZigAabbResult::default(),
+                | BrushKind::Simplify
+                | BrushKind::Remesh => ZigAabbResult::default(),
+            };
+            if took_back && result.modified_count == 0 {
+                return ZigAabbResult { modified_count: 1, ..dm_zig_compute_aabb_range(px, py, pz, cnt) };
             }
+            result
         }
     };
 
@@ -1653,6 +1928,18 @@ fn orthonormal_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         n[2] * t[0] - n[0] * t[2],
         n[0] * t[1] - n[1] * t[0],
     ];
+    (t, b)
+}
+
+/// The axes of a stencil on a surface with the normal `n`, given its horizontal axis before it was
+/// laid there.
+fn stamp_axes(n: [f32; 3], tangent: [f32; 3], mirrored: bool) -> ([f32; 3], [f32; 3]) {
+    let along = n[0] * tangent[0] + n[1] * tangent[1] + n[2] * tangent[2];
+    let flat = [0, 1, 2].map(|k| tangent[k] - n[k] * along);
+    let length = (flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2]).sqrt();
+    let t = if length > 1e-4 { flat.map(|x| x / length) } else { orthonormal_basis(n).0 };
+    let side = if mirrored { -1.0 } else { 1.0 };
+    let b = [n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0]].map(|x| x * side);
     (t, b)
 }
 
@@ -1736,6 +2023,29 @@ pub fn mask_grow_or_shrink(
         mask.copy_from_slice(&tmp);
     }
     dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
+}
+
+/// The most dabs that one step of a stroke lays.
+const MOST_DABS: usize = 1024;
+
+/// How large a brush of `radius` has to be at `at` to reach a vertex wherever it is: the longest edge of the triangle there.
+/// Zero on meshes that are coarse there, where the next vertex has nothing to do with so small a brush.
+fn least_radius(geom: &GeometryStore, pbvh: &Pbvh, at: [f32; 3], normal: [f32; 3], mesh_diag: f32, radius: f32) -> f32 {
+    let coarse = mesh_diag / 64.0;
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    // A brush much larger than the usual edge needs no look at the one here.
+    let usual = mesh_diag / (geom.tri_count().max(1) as f32).sqrt();
+    if radius >= coarse.min(usual * 8.0) || length < 1e-5 {
+        return 0.0;
+    }
+    let lift = mesh_diag * 1e-3;
+    let up = normal.map(|n| n / length);
+    let Some(hit) = pbvh.raycast(geom, [0, 1, 2].map(|k| at[k] + up[k] * lift), up.map(|n| -n), lift * 2.0) else { return 0.0 };
+    let base = hit.tri_index as usize * 3;
+    let corners = [0, 1, 2].map(|k| geom.tri_indices[base + k] as usize).map(|v| [geom.px[v], geom.py[v], geom.pz[v]]);
+    let edge = |a: usize, b: usize| (0..3).map(|k| (corners[a][k] - corners[b][k]).powi(2)).sum::<f32>();
+    let longest = edge(0, 1).max(edge(1, 2)).max(edge(2, 0)).sqrt();
+    if longest <= coarse { longest } else { 0.0 }
 }
 
 /// Projects a mirrored or radially rotated sculpt point `raw_pt` onto the nearest matching outer
@@ -2180,6 +2490,183 @@ mod sculpt_symmetry_tests {
                     && mesh.geom.nz[v].is_finite(),
                 "Non-finite vertex/normal at {v}"
             );
+        }
+    }
+
+    #[test]
+    fn sculpted_steep_bump_keeps_smooth_normals_across_all_modes_and_cube_stays_sharp() {
+        use std::collections::HashMap;
+        use crate::MeshMode;
+        use crate::primitives::{make_cube, make_quad_sphere};
+        use crate::viewport::SurfaceRenderCache;
+
+        let decode_oct = |packed: u32| -> [f32; 3] {
+            let ix = (packed & 0xFFFF) as u16 as i16;
+            let iz = ((packed >> 16) & 0xFFFF) as u16 as i16;
+            let mut ex = (ix as f32 / 32767.0).clamp(-1.0, 1.0);
+            let mut ez = (iz as f32 / 32767.0).clamp(-1.0, 1.0);
+            let ny = 1.0 - ex.abs() - ez.abs();
+            if ny < 0.0 {
+                let sx = if ex >= 0.0 { 1.0 } else { -1.0 };
+                let sz = if ez >= 0.0 { 1.0 } else { -1.0 };
+                let tx = (1.0 - ez.abs()) * sx;
+                let tz = (1.0 - ex.abs()) * sz;
+                ex = tx;
+                ez = tz;
+            }
+            let len = (ex * ex + ny * ny + ez * ez).sqrt();
+            if len > 1e-6 {
+                [ex / len, ny / len, ez / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+
+        let max_adjacent_face_angle_deg = |g: &GeometryStore| -> f32 {
+            let tc = g.tri_count();
+            let mut tri_n = vec![[0.0f32; 3]; tc];
+            let mut edge_map: HashMap<(u32, u32), Vec<usize>> = HashMap::with_capacity(tc * 2);
+            for t in 0..tc {
+                let b = t * 3;
+                let (a, bb, c) = (g.tri_indices[b], g.tri_indices[b + 1], g.tri_indices[b + 2]);
+                let p0 = [g.px[a as usize], g.py[a as usize], g.pz[a as usize]];
+                let p1 = [g.px[bb as usize], g.py[bb as usize], g.pz[bb as usize]];
+                let p2 = [g.px[c as usize], g.py[c as usize], g.pz[c as usize]];
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let n = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                tri_n[t] = [n[0] / l, n[1] / l, n[2] / l];
+                for (u, v) in [(a, bb), (bb, c), (c, a)] {
+                    let k = if u < v { (u, v) } else { (v, u) };
+                    edge_map.entry(k).or_default().push(t);
+                }
+            }
+            let mut max_deg = 0.0f32;
+            for tris in edge_map.values() {
+                if tris.len() == 2 {
+                    let n0 = tri_n[tris[0]];
+                    let n1 = tri_n[tris[1]];
+                    let d = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
+                    max_deg = max_deg.max(d.acos().to_degrees());
+                }
+            }
+            max_deg
+        };
+
+        for use_dyntopo in [false, true] {
+            let mut mesh = make_quad_sphere(1.0, 16);
+            // Align initial untouched normals to exact area-weighted reference so every vertex can be verified to < 1e-4.
+            mesh.geom.recompute_normals_full();
+            mesh.set_mode(MeshMode::Sculpt);
+            mesh.ensure_pbvh(true);
+            let mut sc = SurfaceRenderCache::default();
+            sc.sync(&mut mesh);
+            mesh.clear_gpu_dirty_ranges();
+
+            // Sculpt a steep protruding bump (> 60° adjacent face angle!) at +Z pole.
+            mesh.begin_sculpt_stroke(BrushKind::Draw, [0.0, 0.0, 1.0]);
+            for _step in 0..14 {
+                let tip_z = mesh.geom.pz.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let c = [0.0, 0.0, tip_z];
+                if use_dyntopo {
+                    let _ = mesh.dyntopo_refine_in_sphere(c, 0.32, 0.06);
+                }
+                let res = mesh.sculpt_dab(
+                    c,
+                    [0.0, 0.0, 1.0],
+                    BrushParams {
+                        kind: BrushKind::Draw,
+                        radius: 0.30,
+                        strength: 0.95,
+                        falloff: FalloffCurve::Sharp,
+                        ..Default::default()
+                    },
+                );
+                assert!(res.modified_vertices > 0);
+                sc.sync(&mut mesh);
+                mesh.clear_gpu_dirty_ranges();
+            }
+            mesh.end_sculpt_stroke();
+
+            let max_ang = max_adjacent_face_angle_deg(&mesh.geom);
+            assert!(
+                max_ang > 60.0,
+                "use_dyntopo={use_dyntopo}: sculpted bump must exceed 60° dihedral angle to test crease splitting, got {max_ang:.1}°"
+            );
+
+            // Reference full area-weighted normals.
+            let mut ref_geom = mesh.geom.clone();
+            ref_geom.recompute_normals_full();
+
+            for mode in [MeshMode::Sculpt, MeshMode::Object, MeshMode::Edit, MeshMode::Paint] {
+                mesh.set_mode(mode);
+                sc.sync(&mut mesh);
+                assert_eq!(sc.vertices.len(), sc.source_verts.len());
+
+                // 1. ZERO sharp/split normals: every render vertex sharing the same mesh vertex MUST have identical oct_normal!
+                let mut seen_oct: HashMap<u32, u32> = HashMap::with_capacity(mesh.geom.vertex_count());
+                for (rv, &sv) in sc.source_verts.iter().enumerate() {
+                    let oct = sc.vertices[rv].oct_normal;
+                    if let Some(&prev_oct) = seen_oct.get(&sv) {
+                        assert_eq!(
+                            oct, prev_oct,
+                            "use_dyntopo={use_dyntopo}, mode={mode:?}: sharp/split normal detected at source vert {sv}!"
+                        );
+                    } else {
+                        seen_oct.insert(sv, oct);
+                    }
+                    let n = decode_oct(oct);
+                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    assert!(
+                        len > 0.99,
+                        "use_dyntopo={use_dyntopo}, mode={mode:?}: non-unit normal at rv {rv} (len={len})"
+                    );
+                    let vi = sv as usize;
+                    let rx = ref_geom.nx[vi];
+                    let ry = ref_geom.ny[vi];
+                    let rz = ref_geom.nz[vi];
+                    let err = (n[0] - rx).abs().max((n[1] - ry).abs()).max((n[2] - rz).abs());
+                    assert!(
+                        err < 1e-4,
+                        "use_dyntopo={use_dyntopo}, mode={mode:?}: render normal mismatch at vert {vi}: got {n:?} vs ref [{rx}, {ry}, {rz}] (err={err})"
+                    );
+                }
+            }
+        }
+
+        // Regression check: hard-surface cube MUST keep crisp 90° split normals in Object & Edit modes!
+        let mut cube = make_cube(1.0);
+        let mut cube_sc = SurfaceRenderCache::default();
+        for mode in [MeshMode::Object, MeshMode::Edit] {
+            cube.set_mode(mode);
+            cube_sc.sync(&mut cube);
+            assert_eq!(
+                cube_sc.vertices.len(),
+                24,
+                "Hard-surface cube in {mode:?} mode must keep 24 split render vertices (3 crisp normals per corner), got {}",
+                cube_sc.vertices.len()
+            );
+            let mut per_vert: HashMap<u32, Vec<u32>> = HashMap::new();
+            for (rv, &sv) in cube_sc.source_verts.iter().enumerate() {
+                per_vert.entry(sv).or_default().push(cube_sc.vertices[rv].oct_normal);
+            }
+            for (sv, octs) in &per_vert {
+                assert_eq!(
+                    octs.len(),
+                    3,
+                    "Cube corner {sv} in {mode:?} mode must have 3 split normals, got {}",
+                    octs.len()
+                );
+                assert!(
+                    octs[0] != octs[1] && octs[1] != octs[2] && octs[0] != octs[2],
+                    "Cube corner {sv} in {mode:?} mode must have 3 distinct face normals"
+                );
+            }
         }
     }
 }

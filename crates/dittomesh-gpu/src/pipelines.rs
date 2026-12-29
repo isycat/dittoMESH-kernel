@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 
+use crate::bloom::BLOOM_SAMPLES;
 use crate::resources::{BLOOM_FORMAT, COLOR_FORMAT, DEPTH_FORMAT, OUTLINE_MASK_FORMAT};
-use crate::shaders::{BACKDROP_WGSL, BLOOM_WGSL, GRID_WGSL, MESH_WGSL, OUTLINE_WGSL, OVERLAY_WGSL};
+use crate::shaders::{BACKDROP_WGSL, BLOOM_WGSL, GRID_WGSL, MESH_WGSL, OUTLINE_WGSL, OVERLAY_WGSL, SHINE_WGSL};
 
 const MOONSHINE_VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = [
     wgpu::VertexAttribute {
@@ -27,12 +28,6 @@ const MOONSHINE_VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = [
         shader_location: 3,
     },
 ];
-
-const MOONSHINE_POS_ONLY_ATTRS: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
-    format: wgpu::VertexFormat::Float32x3,
-    offset: 0,
-    shader_location: 0,
-}];
 
 const MOONSHINE_POS_UV_ATTRS: [wgpu::VertexAttribute; 2] = [
     wgpu::VertexAttribute {
@@ -114,14 +109,6 @@ fn moonshine_vbuf_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-fn moonshine_pos_only_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
-        array_stride: 48,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &MOONSHINE_POS_ONLY_ATTRS,
-    }
-}
-
 fn moonshine_pos_uv_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
         array_stride: 48,
@@ -167,19 +154,23 @@ fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, min_size: Option<
     }
 }
 
-fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn sampler_entry_stages(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility,
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }
 
-fn tex2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    sampler_entry_stages(binding, wgpu::ShaderStages::FRAGMENT)
+}
+
+fn tex2d_entry_stages(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -189,34 +180,34 @@ fn tex2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn tex2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    tex2d_entry_stages(binding, wgpu::ShaderStages::FRAGMENT)
+}
+
 fn alpha_blend() -> wgpu::BlendState {
     wgpu::BlendState::ALPHA_BLENDING
 }
 
-fn additive_blend() -> wgpu::BlendState {
-    wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent::OVER,
-    }
+/// The pipeline that draws both sides of a surface, and the one that leaves out the backs.
+fn both_and_front(make: impl Fn(Option<wgpu::Face>) -> wgpu::RenderPipeline) -> [wgpu::RenderPipeline; 2] {
+    [make(None), make(Some(wgpu::Face::Back))]
 }
 
+/// Those that come in pairs draw both sides of a surface, or leave out the backs.
 pub struct GpuPipelines {
     pub backdrop_bgl: wgpu::BindGroupLayout,
     pub grid_bgl: wgpu::BindGroupLayout,
-    pub outline_mask_bgl: wgpu::BindGroupLayout,
     pub overlay_bgl: wgpu::BindGroupLayout,
     pub mesh_bgl: wgpu::BindGroupLayout,
     pub tex_sample_bgl: wgpu::BindGroupLayout,
+    pub bloom_blur_bgl: wgpu::BindGroupLayout,
+    pub bloom_shine_bgl: wgpu::BindGroupLayout,
 
     pub backdrop: wgpu::RenderPipeline,
-    pub mesh_opaque: wgpu::RenderPipeline,
+    pub mesh_opaque: [wgpu::RenderPipeline; 2],
     pub mesh_xray: wgpu::RenderPipeline,
     pub grid: wgpu::RenderPipeline,
-    pub outline_mask: wgpu::RenderPipeline,
+    pub outline_mask: [wgpu::RenderPipeline; 2],
     pub outline_comp: wgpu::RenderPipeline,
     pub line_depth: wgpu::RenderPipeline,
     pub line_overlay: wgpu::RenderPipeline,
@@ -224,9 +215,12 @@ pub struct GpuPipelines {
     pub point_depth: wgpu::RenderPipeline,
     pub point_overlay: wgpu::RenderPipeline,
     pub sym_plane: wgpu::RenderPipeline,
-    pub bloom_emissive: wgpu::RenderPipeline,
+    pub bloom_emissive: [wgpu::RenderPipeline; 2],
     pub bloom_blur: wgpu::RenderPipeline,
-    pub bloom_comp: wgpu::RenderPipeline,
+    pub bloom_halve: wgpu::RenderPipeline,
+    /// Blurs too, and adds the next smaller size.
+    pub bloom_sum: wgpu::RenderPipeline,
+    pub bloom_shine: wgpu::RenderPipeline,
 }
 
 impl GpuPipelines {
@@ -239,10 +233,6 @@ impl GpuPipelines {
             label: Some("bgl_grid"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(192))],
         });
-        let outline_mask_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_outline_mask"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(64))],
-        });
         let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_overlay"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(96))],
@@ -251,9 +241,9 @@ impl GpuPipelines {
             label: Some("bgl_mesh"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Some(160)),
-                sampler_entry(1),
+                sampler_entry_stages(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 tex2d_entry(2),
-                tex2d_entry(3),
+                tex2d_entry_stages(3, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 tex2d_entry(4),
                 tex2d_entry(5),
                 tex2d_entry(6),
@@ -267,6 +257,20 @@ impl GpuPipelines {
                 tex2d_entry(2),
             ],
         });
+        let bloom_blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_bloom_blur"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, None),
+                sampler_entry(1),
+                tex2d_entry(2),
+                tex2d_entry(3),
+            ],
+        });
+
+        let bloom_shine_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_bloom_shine"),
+            entries: &[tex2d_entry(0), sampler_entry(1), tex2d_entry(2)],
+        });
 
         let backdrop_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_backdrop"),
@@ -276,11 +280,6 @@ impl GpuPipelines {
         let grid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_grid"),
             bind_group_layouts: &[&grid_bgl],
-            push_constant_ranges: &[],
-        });
-        let outline_mask_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl_outline_mask"),
-            bind_group_layouts: &[&outline_mask_bgl],
             push_constant_ranges: &[],
         });
         let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -298,6 +297,16 @@ impl GpuPipelines {
             bind_group_layouts: &[&tex_sample_bgl],
             push_constant_ranges: &[],
         });
+        let bloom_blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_bloom_blur"),
+            bind_group_layouts: &[&bloom_blur_bgl],
+            push_constant_ranges: &[],
+        });
+        let bloom_shine_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_bloom_shine"),
+            bind_group_layouts: &[&bloom_shine_bgl],
+            push_constant_ranges: &[],
+        });
 
         let backdrop_mod = create_wgsl(device, "backdrop", BACKDROP_WGSL);
         let mesh_mod = create_wgsl(device, "mesh", MESH_WGSL);
@@ -305,6 +314,7 @@ impl GpuPipelines {
         let outline_mod = create_wgsl(device, "outline", OUTLINE_WGSL);
         let overlay_mod = create_wgsl(device, "overlay", OVERLAY_WGSL);
         let bloom_mod = create_wgsl(device, "bloom", BLOOM_WGSL);
+        let shine_mod = create_wgsl(device, "shine", SHINE_WGSL);
 
         let msaa = wgpu::MultisampleState {
             count: sample_count,
@@ -345,7 +355,7 @@ impl GpuPipelines {
             cache: None,
         });
 
-        let mesh_opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mesh_opaque = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_mesh_opaque"),
             layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
@@ -357,7 +367,7 @@ impl GpuPipelines {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
+                cull_mode,
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -384,7 +394,7 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
         let mesh_xray = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_mesh_xray"),
@@ -455,21 +465,21 @@ impl GpuPipelines {
             cache: None,
         });
 
-        let outline_mask = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let outline_mask = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_outline_mask"),
-            layout: Some(&outline_mask_layout),
+            layout: Some(&mesh_layout),
             vertex: wgpu::VertexState {
-                module: &outline_mod,
-                entry_point: Some("vs_mask"),
+                module: &mesh_mod,
+                entry_point: Some("vs_outline_mask"),
                 compilation_options: Default::default(),
-                buffers: &[moonshine_pos_only_layout()],
+                buffers: &[moonshine_vbuf_layout()],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
             depth_stencil: None,
             multisample: single_sample,
             fragment: Some(wgpu::FragmentState {
-                module: &outline_mod,
-                entry_point: Some("fs_mask"),
+                module: &mesh_mod,
+                entry_point: Some("fs_outline_mask"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: OUTLINE_MASK_FORMAT,
@@ -479,7 +489,7 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
         let outline_comp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_outline_comp"),
@@ -586,7 +596,7 @@ impl GpuPipelines {
             msaa,
         );
 
-        let bloom_emissive = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let bloom_emissive = both_and_front(|cull_mode| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pipe_bloom_emissive"),
             layout: Some(&tex_sample_layout),
             vertex: wgpu::VertexState {
@@ -595,7 +605,7 @@ impl GpuPipelines {
                 compilation_options: Default::default(),
                 buffers: &[moonshine_pos_uv_layout()],
             },
-            primitive: wgpu::PrimitiveState::default(),
+            primitive: wgpu::PrimitiveState { cull_mode, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: true,
@@ -603,7 +613,7 @@ impl GpuPipelines {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: single_sample,
+            multisample: wgpu::MultisampleState { count: BLOOM_SAMPLES, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &bloom_mod,
                 entry_point: Some("fs_emissive"),
@@ -616,11 +626,11 @@ impl GpuPipelines {
             }),
             multiview: None,
             cache: None,
-        });
+        }));
 
-        let bloom_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pipe_bloom_blur"),
-            layout: Some(&tex_sample_layout),
+        let bloom_pass = |label: &str, entry_point: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&bloom_blur_layout),
             vertex: wgpu::VertexState {
                 module: &bloom_mod,
                 entry_point: Some("vs_quad"),
@@ -632,7 +642,7 @@ impl GpuPipelines {
             multisample: single_sample,
             fragment: Some(wgpu::FragmentState {
                 module: &bloom_mod,
-                entry_point: Some("fs_blur"),
+                entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: BLOOM_FORMAT,
@@ -643,13 +653,16 @@ impl GpuPipelines {
             multiview: None,
             cache: None,
         });
+        let bloom_halve = bloom_pass("pipe_bloom_halve", "fs_halve");
+        let bloom_blur = bloom_pass("pipe_bloom_blur", "fs_blur");
+        let bloom_sum = bloom_pass("pipe_bloom_sum", "fs_sum");
 
-        let bloom_comp = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pipe_bloom_comp"),
-            layout: Some(&tex_sample_layout),
+        let bloom_shine = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pipe_bloom_shine"),
+            layout: Some(&bloom_shine_layout),
             vertex: wgpu::VertexState {
-                module: &bloom_mod,
-                entry_point: Some("vs_quad"),
+                module: &shine_mod,
+                entry_point: Some("vs_cover"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -663,12 +676,12 @@ impl GpuPipelines {
             }),
             multisample: msaa,
             fragment: Some(wgpu::FragmentState {
-                module: &bloom_mod,
-                entry_point: Some("fs_comp"),
+                module: &shine_mod,
+                entry_point: Some("fs_shine"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: COLOR_FORMAT,
-                    blend: Some(additive_blend()),
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -679,10 +692,11 @@ impl GpuPipelines {
         Self {
             backdrop_bgl,
             grid_bgl,
-            outline_mask_bgl,
             overlay_bgl,
             mesh_bgl,
             tex_sample_bgl,
+            bloom_blur_bgl,
+            bloom_shine_bgl,
             backdrop,
             mesh_opaque,
             mesh_xray,
@@ -697,7 +711,9 @@ impl GpuPipelines {
             sym_plane,
             bloom_emissive,
             bloom_blur,
-            bloom_comp,
+            bloom_halve,
+            bloom_sum,
+            bloom_shine,
         }
     }
 }

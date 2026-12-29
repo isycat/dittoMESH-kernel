@@ -38,5 +38,10 @@ jobs:
       - name: Check workspace targets
         run: cargo check --workspace --all-targets
 
+      - name: Check Wasm target
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p dittomesh-wasm --target wasm32-unknown-unknown
+
       - name: Run core and FFI tests
         run: cargo test -p dittomesh-core -p dittomesh-ffi

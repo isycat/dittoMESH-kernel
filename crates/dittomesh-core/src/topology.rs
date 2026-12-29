@@ -8,7 +8,10 @@
 
 use crate::bitset::BitSet;
 use crate::geometry::GeometryStore;
+use crate::pool::parallel_for;
 use crate::zig_ffi::{dm_zig_topo_face_centroids_normals, dm_zig_triangulate_ngon};
+
+mod bulk;
 
 pub const NONE: u32 = u32::MAX;
 
@@ -17,14 +20,14 @@ const TOMB_KEY: u64 = u64::MAX - 1;
 
 /// Flat open-addressed u64 -> u32 edge table (5-8x faster than `std::collections::HashMap`).
 #[derive(Debug, Clone, Default)]
-struct EdgeTable {
+pub(crate) struct EdgeTable {
     keys: Vec<u64>,
     vals: Vec<u32>,
     used: usize,
 }
 
 impl EdgeTable {
-    fn with_capacity(expected: usize) -> Self {
+    pub(crate) fn with_capacity(expected: usize) -> Self {
         let cap = (expected * 2).next_power_of_two().max(16);
         Self {
             keys: vec![EMPTY_KEY; cap],
@@ -72,8 +75,12 @@ impl EdgeTable {
         self.used = live;
     }
 
+    fn held_bytes(&self) -> usize {
+        self.keys.len() * 8 + self.vals.len() * 4
+    }
+
     #[inline]
-    fn get(&self, a: u32, b: u32) -> Option<u32> {
+    pub(crate) fn get(&self, a: u32, b: u32) -> Option<u32> {
         if self.keys.is_empty() {
             return None;
         }
@@ -93,7 +100,7 @@ impl EdgeTable {
     }
 
     #[inline]
-    fn insert(&mut self, a: u32, b: u32, val: u32) {
+    pub(crate) fn insert(&mut self, a: u32, b: u32, val: u32) {
         if self.keys.is_empty() || (self.used + 1) * 10 >= self.keys.len() * 7 {
             let next_cap = (self.keys.len() * 2).max(16);
             self.rehash(next_cap);
@@ -209,6 +216,9 @@ impl HalfEdgeMesh {
     /// Builds a half-edge mesh from flat polygon face-vertex slices (`face_offsets`, `face_verts`).
     pub fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts: &[u32]) -> Self {
         let face_count = face_offsets.len().saturating_sub(1);
+        if face_count >= bulk::FACES && face_offsets.windows(2).all(|face| face[0] + 3 <= face[1]) {
+            return bulk::from_polygons(vert_count, face_offsets, face_verts);
+        }
         let mut mesh = Self::new(vert_count);
         mesh.face_first_he.reserve(face_count);
         mesh.face_vert_count.reserve(face_count);
@@ -516,6 +526,75 @@ impl HalfEdgeMesh {
         self.edge_alive.count_ones()
     }
 
+    fn lists(&mut self) -> [&mut Vec<u32>; 13] {
+        [
+            &mut self.vert_he,
+            &mut self.edge_v0,
+            &mut self.edge_v1,
+            &mut self.edge_he,
+            &mut self.he_origin,
+            &mut self.he_next,
+            &mut self.he_prev,
+            &mut self.he_face,
+            &mut self.he_edge,
+            &mut self.he_radial_next,
+            &mut self.he_radial_prev,
+            &mut self.face_first_he,
+            &mut self.face_vert_count,
+        ]
+    }
+
+    /// Appends the topology with all its numbers, so that subdividing what [`Self::read`] returns gives the same vertices.
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+        for list in self.clone().lists() {
+            out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+            list.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
+        }
+        for alive in [&self.vert_alive, &self.edge_alive, &self.he_alive, &self.face_alive] {
+            out.extend((0..alive.len()).map(|i| u8::from(alive.get(i))));
+        }
+    }
+
+    /// Reads what [`Self::write`] wrote at `at`. `None` if the bytes end early or an index leads nowhere.
+    pub(crate) fn read(bytes: &[u8], at: &mut usize) -> Option<Self> {
+        let mut take = |n: usize| {
+            let part = bytes.get(*at..at.checked_add(n)?)?;
+            *at += n;
+            Some(part)
+        };
+        let mut topo = Self::new(0);
+        for list in topo.lists() {
+            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            *list = take(len.checked_mul(4)?)?.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        }
+        topo.vert_count = topo.vert_he.len();
+        let (vertices, edges) = (topo.vert_count, topo.edge_v0.len());
+        let (corners, faces) = (topo.he_origin.len(), topo.face_first_he.len());
+        let mut flags = |len: usize| -> Option<BitSet> {
+            let mut set = BitSet::new(len);
+            take(len)?.iter().enumerate().for_each(|(i, &alive)| set.set(i, alive != 0));
+            Some(set)
+        };
+        topo.vert_alive = flags(vertices)?;
+        topo.edge_alive = flags(edges)?;
+        topo.he_alive = flags(corners)?;
+        topo.face_alive = flags(faces)?;
+        let sizes = [vertices, edges, edges, edges, corners, corners, corners, corners, corners, corners, corners, faces, faces];
+        let ends = [corners, vertices, vertices, corners, vertices, corners, corners, faces, edges, corners, corners, corners, usize::MAX];
+        let fits = topo.lists().into_iter().zip(sizes).zip(ends).all(|((list, size), end)| {
+            list.len() == size && list.iter().all(|&v| v == NONE || (v as usize) < end)
+        });
+        // A live corner has a vertex, neighbors, a face and an edge.
+        let whole = |he: u32| {
+            let he = he as usize;
+            [&topo.he_origin, &topo.he_next, &topo.he_prev, &topo.he_face, &topo.he_edge, &topo.he_radial_next, &topo.he_radial_prev]
+                .iter()
+                .all(|list| list[he] != NONE)
+        };
+        let live = fits && topo.he_alive.iter_ones().all(whole) && topo.face_alive.iter_ones().all(|f| topo.face_first_he[f as usize] != NONE);
+        live.then_some(topo)
+    }
+
     #[inline]
     pub fn live_face_count(&self) -> usize {
         self.face_alive.count_ones()
@@ -550,12 +629,25 @@ impl HalfEdgeMesh {
         if a < b { (a, b) } else { (b, a) }
     }
 
-    fn ensure_edge_map(&mut self) {
+    /// The bytes this holds.
+    pub fn held_bytes(&self) -> usize {
+        let lists = self.vert_he.len()
+            + self.edge_v0.len() * 3
+            + self.he_origin.len() * 7
+            + self.face_first_he.len() * 2;
+        let flags = self.vert_alive.len() + self.edge_alive.len() + self.he_alive.len() + self.face_alive.len();
+        lists * 4 + flags / 8 + self.edge_map.held_bytes()
+    }
+
+    /// Drops the table that finds edges, which takes up to half of the memory, for a copy that is only kept.
+    pub(crate) fn drop_edge_map(&mut self) {
+        self.edge_map = EdgeTable::default();
+    }
+
+    pub(crate) fn ensure_edge_map(&mut self) {
         if self.edge_map.keys.is_empty() && !self.edge_v0.is_empty() {
-            self.edge_map = EdgeTable::with_capacity(self.edge_v0.len());
-            for e in self.edge_alive.iter_ones() {
-                self.edge_map.insert(self.edge_v0[e as usize], self.edge_v1[e as usize], e);
-            }
+            let live: Vec<u32> = self.edge_alive.iter_ones().collect();
+            self.edge_map = EdgeTable::of_edges(self.edge_v0.len(), &self.edge_v0, &self.edge_v1, &live);
         }
     }
 
@@ -828,44 +920,58 @@ impl HalfEdgeMesh {
         geom.tri_indices.clear();
         geom.tri_to_face.clear();
 
-        let mut poly: Vec<u32> = Vec::with_capacity(16);
-        let mut scratch_ring: Vec<u32> = Vec::with_capacity(16);
-        let mut tri_buf: Vec<u32> = Vec::with_capacity(48);
-
-        for f in self.face_alive.iter_ones() {
-            self.face_vertices(f, &mut poly);
-            let k = poly.len();
-            if k < 3 {
-                continue;
-            }
-            let fi = f as usize;
-            if k > 4 {
-                tri_buf.clear();
-                triangulate_ngon_orthonormal(geom, &poly, [fnx[fi], fny[fi], fnz[fi]], &mut tri_buf);
-                let tri_count = tri_buf.len() / 3;
-                geom.tri_indices.extend_from_slice(&tri_buf);
-                geom.tri_to_face.resize(geom.tri_to_face.len() + tri_count, f);
-                continue;
-            }
-            scratch_ring.resize(k, 0);
-            tri_buf.resize((k - 2) * 3, 0);
-            let tri_count = unsafe {
-                dm_zig_triangulate_ngon(
-                    geom.px.as_ptr(),
-                    geom.py.as_ptr(),
-                    geom.pz.as_ptr(),
-                    poly.as_ptr(),
-                    k,
-                    fnx[fi],
-                    fny[fi],
-                    fnz[fi],
-                    scratch_ring.as_mut_ptr(),
-                    tri_buf.as_mut_ptr(),
-                )
-            } as usize;
-
-            geom.tri_indices.extend_from_slice(&tri_buf[..tri_count * 3]);
-            geom.tri_to_face.resize(geom.tri_to_face.len() + tri_count, f);
+        // Every chunk of faces makes its own list, and the lists are joined in order.
+        const FACES: usize = 1 << 12;
+        let slots = self.total_face_slots();
+        let parts: Vec<std::sync::OnceLock<(Vec<u32>, Vec<u32>)>> = std::iter::repeat_with(Default::default).take(slots.div_ceil(FACES)).collect();
+        {
+            let geom = &*geom;
+            parallel_for(parts.len(), 1, |first, last| {
+                let mut poly: Vec<u32> = Vec::with_capacity(16);
+                let mut scratch_ring: Vec<u32> = Vec::with_capacity(16);
+                for (chunk, part) in parts.iter().enumerate().take(last).skip(first) {
+                    let mut tris: Vec<u32> = Vec::with_capacity(FACES * 6);
+                    let mut faces: Vec<u32> = Vec::with_capacity(FACES * 2);
+                    for fi in (chunk * FACES..((chunk + 1) * FACES).min(slots)).filter(|&f| self.face_alive.get(f)) {
+                        self.face_vertices(fi as u32, &mut poly);
+                        let k = poly.len();
+                        if k < 3 {
+                            continue;
+                        }
+                        let normal = [fnx[fi], fny[fi], fnz[fi]];
+                        if k > 4 {
+                            triangulate_ngon_orthonormal(geom, &poly, normal, &mut tris);
+                        } else {
+                            scratch_ring.resize(k, 0);
+                            let mut cut = [0u32; 6];
+                            let count = unsafe {
+                                dm_zig_triangulate_ngon(
+                                    geom.px.as_ptr(),
+                                    geom.py.as_ptr(),
+                                    geom.pz.as_ptr(),
+                                    poly.as_ptr(),
+                                    k,
+                                    normal[0],
+                                    normal[1],
+                                    normal[2],
+                                    scratch_ring.as_mut_ptr(),
+                                    cut.as_mut_ptr(),
+                                )
+                            } as usize;
+                            tris.extend_from_slice(&cut[..count * 3]);
+                        }
+                        faces.resize(tris.len() / 3, fi as u32);
+                    }
+                    let _ = part.set((tris, faces));
+                }
+            });
+        }
+        let parts: Vec<(Vec<u32>, Vec<u32>)> = parts.into_iter().filter_map(std::sync::OnceLock::into_inner).collect();
+        geom.tri_indices.reserve(parts.iter().map(|part| part.0.len()).sum());
+        geom.tri_to_face.reserve(parts.iter().map(|part| part.1.len()).sum());
+        for (tris, faces) in &parts {
+            geom.tri_indices.extend_from_slice(tris);
+            geom.tri_to_face.extend_from_slice(faces);
         }
         geom.invalidate_adjacency();
     }
@@ -909,7 +1015,7 @@ impl HalfEdgeMesh {
         if (start_edge as usize) >= self.edge_alive.len() || !self.edge_alive.get(start_edge as usize) {
             return result;
         }
-        let mut seen = std::collections::HashSet::with_capacity(64);
+        let mut seen = crate::det_hash::det_set_with_capacity(64);
         seen.insert(start_edge);
         result.push(start_edge);
         let first_he = self.edge_he[start_edge as usize];
@@ -997,43 +1103,54 @@ fn triangulate_ngon_orthonormal(geom: &GeometryStore, poly: &[u32], normal: [f32
     }
     let orient = if signed_area >= 0.0 { 1.0f32 } else { -1.0f32 };
 
+    /// What is known about cutting off a corner.
+    #[derive(Clone, Copy)]
+    enum Ear {
+        Flat,
+        /// This point lies in the way.
+        Blocked(usize),
+        Score(f32),
+    }
+    let look = |ring: &[usize], i: usize| -> Ear {
+        let m = ring.len();
+        let prev = ring[(i + m - 1) % m];
+        let curr = ring[i];
+        let next = ring[(i + 1) % m];
+        let a = pts[prev];
+        let b = pts[curr];
+        let c = pts[next];
+        let cross = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * orient;
+        if cross <= 1e-10 {
+            return Ear::Flat;
+        }
+        for &oj in ring {
+            if oj == prev || oj == curr || oj == next {
+                continue;
+            }
+            let p = pts[oj];
+            let c0 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * orient;
+            let c1 = ((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) * orient;
+            let c2 = ((a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])) * orient;
+            if c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7 {
+                return Ear::Blocked(oj);
+            }
+        }
+        let ab = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let bc = (c[0] - b[0]).hypot(c[1] - b[1]);
+        let ca = (a[0] - c[0]).hypot(a[1] - c[1]);
+        Ear::Score(cross / ((ab + bc + ca).powi(2) + 1e-12))
+    };
+
     let mut ring: Vec<usize> = (0..k).collect();
+    // Cutting off a corner changes only its two neighbours, and frees the corners that it was in the way of.
+    let mut ears: Vec<Ear> = (0..k).map(|i| look(&ring, i)).collect();
     while ring.len() > 3 {
         let m = ring.len();
         let mut best_ear: Option<(usize, f32)> = None;
-        for i in 0..m {
-            let prev = ring[(i + m - 1) % m];
-            let curr = ring[i];
-            let next = ring[(i + 1) % m];
-            let a = pts[prev];
-            let b = pts[curr];
-            let c = pts[next];
-            let cross = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * orient;
-            if cross <= 1e-10 {
-                continue;
-            }
-            let mut inside = false;
-            for &oj in &ring {
-                if oj == prev || oj == curr || oj == next {
-                    continue;
-                }
-                let p = pts[oj];
-                let c0 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * orient;
-                let c1 = ((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) * orient;
-                let c2 = ((a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])) * orient;
-                if c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7 {
-                    inside = true;
-                    break;
-                }
-            }
-            if inside {
-                continue;
-            }
-            let ab = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let bc = (c[0] - b[0]).hypot(c[1] - b[1]);
-            let ca = (a[0] - c[0]).hypot(a[1] - c[1]);
-            let score = cross / ((ab + bc + ca).powi(2) + 1e-12);
-            if best_ear.is_none_or(|(_, bs)| score > bs) {
+        for (i, &corner) in ring.iter().enumerate() {
+            if let Ear::Score(score) = ears[corner]
+                && best_ear.is_none_or(|(_, bs)| score > bs)
+            {
                 best_ear = Some((i, score));
             }
         }
@@ -1061,6 +1178,12 @@ fn triangulate_ngon_orthonormal(geom: &GeometryStore, poly: &[u32], normal: [f32
         out.push(poly[curr]);
         out.push(poly[next]);
         ring.remove(chosen);
+        for i in 0..ring.len() {
+            let corner = ring[i];
+            if corner == prev || corner == next || matches!(ears[corner], Ear::Blocked(by) if by == curr) {
+                ears[corner] = look(&ring, i);
+            }
+        }
     }
     if ring.len() == 3 {
         out.push(poly[ring[0]]);

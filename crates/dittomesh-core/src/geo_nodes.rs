@@ -16,7 +16,7 @@
 //! - **Cycle-Safe DAG Execution & Incremental Generation Caching**: detects cycles cleanly without
 //!   panicking and caches upstream node outputs across downstream parameter edits.
 
-use std::collections::HashMap;
+use crate::det_hash::DetHashMap;
 use std::f32::consts::TAU;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
@@ -125,6 +125,8 @@ pub enum GeoNodeOp {
         input: GeoNodeId,
         voxel_size: f32,
         smooth_iters: u32,
+        /// Goes on showing the texture of the input, see [`crate::dynamesh::DynaMeshParams::follow_uvs`].
+        follow_uvs: bool,
     },
     MergeByDistance {
         input: GeoNodeId,
@@ -216,7 +218,7 @@ pub struct GeoNodeGraph {
     nodes: Vec<GeoNodeEntry>,
     output: Option<GeoNodeId>,
     version_counter: u64,
-    cache: HashMap<u32, CachedNode>,
+    cache: DetHashMap<u32, CachedNode>,
 }
 
 impl GeoNodeGraph {
@@ -271,7 +273,7 @@ impl GeoNodeGraph {
         let mut order = Vec::new();
         self.topo_dfs(target, &mut state, &mut order)?;
 
-        let mut sigs: HashMap<u32, u64> = HashMap::with_capacity(order.len());
+        let mut sigs: DetHashMap<u32, u64> = DetHashMap::with_capacity_and_hasher(order.len(), Default::default());
         for &id in &order {
             let entry = &self.nodes[id.0 as usize];
             let mut h = entry.version.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -411,35 +413,38 @@ impl GeoNodeGraph {
             }
             GeoNodeOp::CurveLine { start, end, count } => {
                 let n = (*count).clamp(2, 1024) as usize;
+                let inv_nm1 = 1.0 / (n - 1) as f32;
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let dz = end[2] - start[2];
                 let mut pts = Vec::with_capacity(n);
                 for i in 0..n {
-                    let t = i as f32 / (n - 1) as f32;
-                    pts.push([
-                        start[0] + (end[0] - start[0]) * t,
-                        start[1] + (end[1] - start[1]) * t,
-                        start[2] + (end[2] - start[2]) * t,
-                    ]);
+                    let t = i as f32 * inv_nm1;
+                    pts.push([start[0] + dx * t, start[1] + dy * t, start[2] + dz * t]);
                 }
                 Ok(GeoValue::Curve { points: pts, cyclic: false })
             }
             GeoNodeOp::CurveCircle { radius, resolution } => {
                 let n = (*resolution).clamp(3, 1024) as usize;
                 let r = radius.max(1e-4);
+                let step = TAU / n as f32;
                 let mut pts = Vec::with_capacity(n);
                 for i in 0..n {
-                    let a = (i as f32 / n as f32) * TAU;
-                    pts.push([a.cos() * r, 0.0, a.sin() * r]);
+                    let (s, c) = (i as f32 * step).sin_cos();
+                    pts.push([c * r, 0.0, s * r]);
                 }
                 Ok(GeoValue::Curve { points: pts, cyclic: true })
             }
             GeoNodeOp::CurveHelix { radius, height, turns, resolution } => {
                 let n = (*resolution).clamp(4, 2048) as usize;
                 let r = radius.max(1e-4);
+                let inv_nm1 = 1.0 / (n - 1) as f32;
+                let ang_scale = (*turns) * TAU;
                 let mut pts = Vec::with_capacity(n);
                 for i in 0..n {
-                    let t = i as f32 / (n - 1) as f32;
-                    let a = t * (*turns) * TAU;
-                    pts.push([a.cos() * r, t * (*height), a.sin() * r]);
+                    let t = i as f32 * inv_nm1;
+                    let (s, c) = (t * ang_scale).sin_cos();
+                    pts.push([c * r, t * (*height), s * r]);
                 }
                 Ok(GeoValue::Curve { points: pts, cyclic: false })
             }
@@ -457,20 +462,35 @@ impl GeoNodeGraph {
             }
             GeoNodeOp::Transform { input, translate, rotate_euler, scale } => {
                 let q = euler_xyz_to_quat(*rotate_euler);
+                let r = quat_to_mat3(q);
+                let rs = [
+                    [r[0][0] * scale[0], r[0][1] * scale[1], r[0][2] * scale[2]],
+                    [r[1][0] * scale[0], r[1][1] * scale[1], r[1][2] * scale[2]],
+                    [r[2][0] * scale[0], r[2][1] * scale[1], r[2][2] * scale[2]],
+                ];
+                let tx = translate[0];
+                let ty = translate[1];
+                let tz = translate[2];
                 match self.get_cached(*input)? {
                     GeoValue::Mesh(m) => {
                         let mut out = m.clone();
-                        for i in 0..out.geom.vertex_count() {
-                            let p = [
-                                out.geom.px[i] * scale[0],
-                                out.geom.py[i] * scale[1],
-                                out.geom.pz[i] * scale[2],
-                            ];
-                            let rp = quat_rotate(q, p);
-                            out.geom.px[i] = rp[0] + translate[0];
-                            out.geom.py[i] = rp[1] + translate[1];
-                            out.geom.pz[i] = rp[2] + translate[2];
-                        }
+                        let vc = out.geom.vertex_count();
+                        let px_p = out.geom.px.as_mut_ptr() as usize;
+                        let py_p = out.geom.py.as_mut_ptr() as usize;
+                        let pz_p = out.geom.pz.as_mut_ptr() as usize;
+                        crate::pool::parallel_for(vc, 4096, |start, end| unsafe {
+                            let px = px_p as *mut f32;
+                            let py = py_p as *mut f32;
+                            let pz = pz_p as *mut f32;
+                            for i in start..end {
+                                let x = *px.add(i);
+                                let y = *py.add(i);
+                                let z = *pz.add(i);
+                                *px.add(i) = rs[0][0] * x + rs[0][1] * y + rs[0][2] * z + tx;
+                                *py.add(i) = rs[1][0] * x + rs[1][1] * y + rs[1][2] * z + ty;
+                                *pz.add(i) = rs[2][0] * x + rs[2][1] * y + rs[2][2] * z + tz;
+                            }
+                        });
                         out.geom.recompute_normals_full();
                         out.geom.recompute_aabb();
                         Ok(GeoValue::Mesh(out))
@@ -478,14 +498,18 @@ impl GeoNodeGraph {
                     GeoValue::Points(pc) => {
                         let mut out = pc.clone();
                         for i in 0..out.positions.len() {
-                            let p = [
-                                out.positions[i][0] * scale[0],
-                                out.positions[i][1] * scale[1],
-                                out.positions[i][2] * scale[2],
+                            let p = out.positions[i];
+                            out.positions[i] = [
+                                rs[0][0] * p[0] + rs[0][1] * p[1] + rs[0][2] * p[2] + tx,
+                                rs[1][0] * p[0] + rs[1][1] * p[1] + rs[1][2] * p[2] + ty,
+                                rs[2][0] * p[0] + rs[2][1] * p[1] + rs[2][2] * p[2] + tz,
                             ];
-                            let rp = quat_rotate(q, p);
-                            out.positions[i] = [rp[0] + translate[0], rp[1] + translate[1], rp[2] + translate[2]];
-                            out.normals[i] = norm3(quat_rotate(q, out.normals[i]));
+                            let n = out.normals[i];
+                            out.normals[i] = norm3([
+                                r[0][0] * n[0] + r[0][1] * n[1] + r[0][2] * n[2],
+                                r[1][0] * n[0] + r[1][1] * n[1] + r[1][2] * n[2],
+                                r[2][0] * n[0] + r[2][1] * n[1] + r[2][2] * n[2],
+                            ]);
                             out.rotations[i] = quat_norm(quat_mul(q, out.rotations[i]));
                             out.scales[i] = [
                                 out.scales[i][0] * scale[0],
@@ -499,9 +523,11 @@ impl GeoNodeGraph {
                         let pts = points
                             .iter()
                             .map(|p| {
-                                let sp = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
-                                let rp = quat_rotate(q, sp);
-                                [rp[0] + translate[0], rp[1] + translate[1], rp[2] + translate[2]]
+                                [
+                                    rs[0][0] * p[0] + rs[0][1] * p[1] + rs[0][2] * p[2] + tx,
+                                    rs[1][0] * p[0] + rs[1][1] * p[1] + rs[1][2] * p[2] + ty,
+                                    rs[2][0] * p[0] + rs[2][1] * p[1] + rs[2][2] * p[2] + tz,
+                                ]
                             })
                             .collect();
                         Ok(GeoValue::Curve { points: pts, cyclic: *cyclic })
@@ -520,22 +546,45 @@ impl GeoNodeGraph {
             }
             GeoNodeOp::SetPositionNoise { input, scale, amplitude, octaves, seed, along_normal } => {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
-                out.geom.recompute_normals_full();
+                if *along_normal {
+                    out.geom.recompute_normals_full();
+                }
                 let sc = scale.max(1e-4);
                 let oct = (*octaves).clamp(1, 8);
-                for i in 0..out.geom.vertex_count() {
-                    let p = [out.geom.px[i] * sc, out.geom.py[i] * sc, out.geom.pz[i] * sc];
-                    if *along_normal {
-                        let d = fbm3(p, oct, *seed) * (*amplitude);
-                        out.geom.px[i] += out.geom.nx[i] * d;
-                        out.geom.py[i] += out.geom.ny[i] * d;
-                        out.geom.pz[i] += out.geom.nz[i] * d;
+                let amp = *amplitude;
+                let sd = *seed;
+                let along = *along_normal;
+                let vc = out.geom.vertex_count();
+                let px_p = out.geom.px.as_mut_ptr() as usize;
+                let py_p = out.geom.py.as_mut_ptr() as usize;
+                let pz_p = out.geom.pz.as_mut_ptr() as usize;
+                let nx_p = out.geom.nx.as_ptr() as usize;
+                let ny_p = out.geom.ny.as_ptr() as usize;
+                let nz_p = out.geom.nz.as_ptr() as usize;
+                crate::pool::parallel_for(vc, 2048, |start, end| unsafe {
+                    let px = px_p as *mut f32;
+                    let py = py_p as *mut f32;
+                    let pz = pz_p as *mut f32;
+                    if along {
+                        let nx = nx_p as *const f32;
+                        let ny = ny_p as *const f32;
+                        let nz = nz_p as *const f32;
+                        for i in start..end {
+                            let p = [*px.add(i) * sc, *py.add(i) * sc, *pz.add(i) * sc];
+                            let d = fbm3(p, oct, sd) * amp;
+                            *px.add(i) += *nx.add(i) * d;
+                            *py.add(i) += *ny.add(i) * d;
+                            *pz.add(i) += *nz.add(i) * d;
+                        }
                     } else {
-                        out.geom.px[i] += fbm3(p, oct, *seed) * (*amplitude);
-                        out.geom.py[i] += fbm3([p[0] + 17.3, p[1] + 31.7, p[2] + 5.1], oct, *seed) * (*amplitude);
-                        out.geom.pz[i] += fbm3([p[0] - 23.1, p[1] + 11.9, p[2] + 41.3], oct, *seed) * (*amplitude);
+                        for i in start..end {
+                            let p = [*px.add(i) * sc, *py.add(i) * sc, *pz.add(i) * sc];
+                            *px.add(i) += fbm3(p, oct, sd) * amp;
+                            *py.add(i) += fbm3([p[0] + 17.3, p[1] + 31.7, p[2] + 5.1], oct, sd) * amp;
+                            *pz.add(i) += fbm3([p[0] - 23.1, p[1] + 11.9, p[2] + 41.3], oct, sd) * amp;
+                        }
                     }
-                }
+                });
                 out.geom.recompute_normals_full();
                 out.geom.recompute_aabb();
                 Ok(GeoValue::Mesh(out))
@@ -590,13 +639,18 @@ impl GeoNodeGraph {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
                 out.ensure_topology();
                 let f_cnt = out.topo.as_ref().map(|t| t.face_alive.len()).unwrap_or(0);
-                out.attrs.face_select.resize(f_cnt, true);
+                out.attrs.face_select = crate::bitset::BitSet::filled(f_cnt, true);
                 let _ = out.extrude_selected_faces([0.0; 3], *offset);
                 Ok(GeoValue::Mesh(out))
             }
-            GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters } => {
+            GeoNodeOp::VoxelRemesh { input, voxel_size, smooth_iters, follow_uvs } => {
                 let mut out = self.get_cached(*input)?.clone().into_mesh();
-                let _ = out.voxel_remesh(voxel_size.max(1e-3), (*smooth_iters).min(16));
+                let (voxel_size, smooth_iters) = (voxel_size.max(1e-3), (*smooth_iters).min(16));
+                if *follow_uvs {
+                    out.voxel_remesh_following_uvs(voxel_size, smooth_iters);
+                } else {
+                    let _ = out.voxel_remesh(voxel_size, smooth_iters);
+                }
                 Ok(GeoValue::Mesh(out))
             }
             GeoNodeOp::MergeByDistance { input, threshold } => {
@@ -679,6 +733,12 @@ fn sweep_curve_to_mesh(
         };
         tangents.push(norm3(sub3(next, prev)));
     }
+    let ring: Vec<(f32, f32)> = (0..sides)
+        .map(|s| {
+            let (sa, ca) = ((s as f32 / sides as f32) * TAU).sin_cos();
+            (ca * radius, sa * radius)
+        })
+        .collect();
     // Parallel-transport (Rotation-Minimizing Frame) normal along curve!
     let t0 = tangents[0];
     let up_ref = if t0[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
@@ -691,19 +751,18 @@ fn sweep_curve_to_mesh(
             binormal = norm3(cross3(tangents[i], normal));
         }
         let c = pts[i];
-        for s in 0..sides {
-            let ang = (s as f32 / sides as f32) * TAU;
-            let (sa, ca) = ang.sin_cos();
+        for &(cr, sr) in &ring {
             verts.push([
-                c[0] + (normal[0] * ca + binormal[0] * sa) * radius,
-                c[1] + (normal[1] * ca + binormal[1] * sa) * radius,
-                c[2] + (normal[2] * ca + binormal[2] * sa) * radius,
+                c[0] + normal[0] * cr + binormal[0] * sr,
+                c[1] + normal[1] * cr + binormal[1] * sr,
+                c[2] + normal[2] * cr + binormal[2] * sr,
             ]);
         }
     }
-    let mut offsets = vec![0u32];
-    let mut flat = Vec::new();
     let segs = if cyclic { n } else { n - 1 };
+    let mut offsets = Vec::with_capacity(segs * sides + 3);
+    offsets.push(0u32);
+    let mut flat = Vec::with_capacity(segs * sides * 4 + if fill_caps && !cyclic { sides * 2 } else { 0 });
     for i in 0..segs {
         let ni = (i + 1) % n;
         for s in 0..sides {
@@ -776,22 +835,26 @@ fn join_meshes(meshes: &[&Mesh]) -> Mesh {
 fn delete_tris_by_axis(src: &Mesh, axis: usize, min: f32, max: f32, invert: bool) -> Mesh {
     let tc = src.geom.tri_count();
     let mut remap = vec![u32::MAX; src.geom.vertex_count()];
-    let mut geom = GeometryStore::with_capacity(0, 0);
+    let mut geom = GeometryStore::with_capacity(src.geom.vertex_count(), tc);
+    let coord = match axis {
+        0 => &src.geom.px,
+        1 => &src.geom.py,
+        _ => &src.geom.pz,
+    };
+    let min3 = min * 3.0;
+    let max3 = max * 3.0;
     for t in 0..tc {
-        let a = src.geom.tri_indices[t * 3] as usize;
-        let b = src.geom.tri_indices[t * 3 + 1] as usize;
-        let c = src.geom.tri_indices[t * 3 + 2] as usize;
-        let p = [
-            (src.geom.px[a] + src.geom.px[b] + src.geom.px[c]) / 3.0,
-            (src.geom.py[a] + src.geom.py[b] + src.geom.py[c]) / 3.0,
-            (src.geom.pz[a] + src.geom.pz[b] + src.geom.pz[c]) / 3.0,
-        ];
-        let in_range = p[axis] >= min && p[axis] <= max;
+        let tb = t * 3;
+        let a = src.geom.tri_indices[tb] as usize;
+        let b = src.geom.tri_indices[tb + 1] as usize;
+        let c = src.geom.tri_indices[tb + 2] as usize;
+        let sum = coord[a] + coord[b] + coord[c];
+        let in_range = sum >= min3 && sum <= max3;
         let delete = if invert { !in_range } else { in_range };
         if delete {
             continue;
         }
-        for &vi in &[a, b, c] {
+        for vi in [a, b, c] {
             if remap[vi] == u32::MAX {
                 let ni = geom.vertex_count() as u32;
                 remap[vi] = ni;
@@ -835,20 +898,26 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
 
     let mut rng = XorShift64::new(seed as u64 ^ 0x9e37_79b9_7f4a_7c15);
     let use_poisson = min_distance > 1e-5;
-    let cell_size = min_distance.max(1e-4);
+    let inv_cell = 1.0 / min_distance.max(1e-4);
     let min_d2 = min_distance * min_distance;
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let mut grid: DetHashMap<(i32, i32, i32), Vec<usize>> = DetHashMap::default();
     let max_attempts = if use_poisson { (count as usize).saturating_mul(12).min(500_000) } else { count as usize };
+    let cap = count as usize;
+    pc.positions.reserve(cap);
+    pc.normals.reserve(cap);
+    pc.rotations.reserve(cap);
+    pc.scales.reserve(cap);
 
     for _ in 0..max_attempts {
-        if pc.positions.len() >= count as usize {
+        if pc.positions.len() >= cap {
             break;
         }
         let r_area = rng.next_f64() * total_area;
         let t = cdf.partition_point(|&v| v < r_area).min(tc - 1);
-        let a = src.geom.tri_indices[t * 3] as usize;
-        let b = src.geom.tri_indices[t * 3 + 1] as usize;
-        let c = src.geom.tri_indices[t * 3 + 2] as usize;
+        let tb = t * 3;
+        let a = src.geom.tri_indices[tb] as usize;
+        let b = src.geom.tri_indices[tb + 1] as usize;
+        let c = src.geom.tri_indices[tb + 2] as usize;
         let r1 = rng.next_f32().sqrt();
         let r2 = rng.next_f32();
         let wa = 1.0 - r1;
@@ -860,9 +929,9 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
             src.geom.pz[a] * wa + src.geom.pz[b] * wb + src.geom.pz[c] * wc,
         ];
         if use_poisson {
-            let cx = (pos[0] / cell_size).floor() as i32;
-            let cy = (pos[1] / cell_size).floor() as i32;
-            let cz = (pos[2] / cell_size).floor() as i32;
+            let cx = (pos[0] * inv_cell).floor() as i32;
+            let cy = (pos[1] * inv_cell).floor() as i32;
+            let cz = (pos[2] * inv_cell).floor() as i32;
             let mut too_close = false;
             'check: for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -930,13 +999,27 @@ fn realize_instances(
             let yaw = quat_from_axis_angle([0.0, 1.0, 0.0], rng.next_f32() * TAU);
             q = quat_norm(quat_mul(q, yaw));
         }
+        let r = quat_to_mat3(q);
+        let rs = [
+            [r[0][0] * sc[0], r[0][1] * sc[1], r[0][2] * sc[2]],
+            [r[1][0] * sc[0], r[1][1] * sc[1], r[1][2] * sc[2]],
+            [r[2][0] * sc[0], r[2][1] * sc[1], r[2][2] * sc[2]],
+        ];
         for vi in 0..iv {
-            let p = [instance.geom.px[vi] * sc[0], instance.geom.py[vi] * sc[1], instance.geom.pz[vi] * sc[2]];
-            let rp = quat_rotate(q, p);
-            let rn = norm3(quat_rotate(q, [instance.geom.nx[vi], instance.geom.ny[vi], instance.geom.nz[vi]]));
-            geom.px.push(rp[0] + pos[0]);
-            geom.py.push(rp[1] + pos[1]);
-            geom.pz.push(rp[2] + pos[2]);
+            let x = instance.geom.px[vi];
+            let y = instance.geom.py[vi];
+            let z = instance.geom.pz[vi];
+            let nx = instance.geom.nx[vi];
+            let ny = instance.geom.ny[vi];
+            let nz = instance.geom.nz[vi];
+            let rn = norm3([
+                r[0][0] * nx + r[0][1] * ny + r[0][2] * nz,
+                r[1][0] * nx + r[1][1] * ny + r[1][2] * nz,
+                r[2][0] * nx + r[2][1] * ny + r[2][2] * nz,
+            ]);
+            geom.px.push(rs[0][0] * x + rs[0][1] * y + rs[0][2] * z + pos[0]);
+            geom.py.push(rs[1][0] * x + rs[1][1] * y + rs[1][2] * z + pos[1]);
+            geom.pz.push(rs[2][0] * x + rs[2][1] * y + rs[2][2] * z + pos[2]);
             geom.nx.push(rn[0]);
             geom.ny.push(rn[1]);
             geom.nz.push(rn[2]);
@@ -968,11 +1051,33 @@ impl XorShift64 {
         x
     }
     fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) / 16_777_216.0
+        ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
     }
     fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
+}
+
+#[inline]
+fn quat_to_mat3(q: [f32; 4]) -> [[f32; 3]; 3] {
+    let [x, y, z, w] = q;
+    let x2 = x + x;
+    let y2 = y + y;
+    let z2 = z + z;
+    let xx = x * x2;
+    let xy = x * y2;
+    let xz = x * z2;
+    let yy = y * y2;
+    let yz = y * z2;
+    let zz = z * z2;
+    let wx = w * x2;
+    let wy = w * y2;
+    let wz = w * z2;
+    [
+        [1.0 - (yy + zz), xy - wz, xz + wy],
+        [xy + wz, 1.0 - (xx + zz), yz - wx],
+        [xz - wy, yz + wx, 1.0 - (xx + yy)],
+    ]
 }
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -983,9 +1088,15 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
+#[inline]
 fn norm3(a: [f32; 3]) -> [f32; 3] {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+    if l > 1e-12 {
+        let inv = 1.0 / l;
+        [a[0] * inv, a[1] * inv, a[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
 }
 
 fn euler_xyz_to_quat(e: [f32; 3]) -> [f32; 4] {
@@ -995,6 +1106,7 @@ fn euler_xyz_to_quat(e: [f32; 3]) -> [f32; 4] {
     quat_norm(quat_mul(qz, quat_mul(qy, qx)))
 }
 
+#[inline]
 fn hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
     let mut h = (x as u32).wrapping_mul(0x27d4_eb2d)
         ^ (y as u32).wrapping_mul(0x85eb_ca6b)
@@ -1003,9 +1115,10 @@ fn hash3(x: i32, y: i32, z: i32, seed: u32) -> f32 {
     h ^= h >> 15;
     h = h.wrapping_mul(0x2c1b_3c6d);
     h ^= h >> 12;
-    ((h & 0x00ff_ffff) as f32 / 16_777_215.0) * 2.0 - 1.0
+    ((h & 0x00ff_ffff) as f32 * (2.0 / 16_777_215.0)) - 1.0
 }
 
+#[inline]
 fn value_noise_3d(p: [f32; 3], seed: u32) -> f32 {
     let ix = p[0].floor() as i32;
     let iy = p[1].floor() as i32;
@@ -1016,18 +1129,18 @@ fn value_noise_3d(p: [f32; 3], seed: u32) -> f32 {
     let ux = fx * fx * (3.0 - 2.0 * fx);
     let uy = fy * fy * (3.0 - 2.0 * fy);
     let uz = fz * fz * (3.0 - 2.0 * fz);
-    let mut c = [0.0f32; 8];
-    for dz in 0..2 {
-        for dy in 0..2 {
-            for dx in 0..2 {
-                c[dz * 4 + dy * 2 + dx] = hash3(ix + dx as i32, iy + dy as i32, iz + dz as i32, seed);
-            }
-        }
-    }
-    let x00 = c[0] + (c[1] - c[0]) * ux;
-    let x10 = c[2] + (c[3] - c[2]) * ux;
-    let x01 = c[4] + (c[5] - c[4]) * ux;
-    let x11 = c[6] + (c[7] - c[6]) * ux;
+    let c0 = hash3(ix, iy, iz, seed);
+    let c1 = hash3(ix + 1, iy, iz, seed);
+    let c2 = hash3(ix, iy + 1, iz, seed);
+    let c3 = hash3(ix + 1, iy + 1, iz, seed);
+    let c4 = hash3(ix, iy, iz + 1, seed);
+    let c5 = hash3(ix + 1, iy, iz + 1, seed);
+    let c6 = hash3(ix, iy + 1, iz + 1, seed);
+    let c7 = hash3(ix + 1, iy + 1, iz + 1, seed);
+    let x00 = c0 + (c1 - c0) * ux;
+    let x10 = c2 + (c3 - c2) * ux;
+    let x01 = c4 + (c5 - c4) * ux;
+    let x11 = c6 + (c7 - c6) * ux;
     let y0 = x00 + (x10 - x00) * uy;
     let y1 = x01 + (x11 - x01) * uy;
     y0 + (y1 - y0) * uz
@@ -1044,4 +1157,71 @@ fn fbm3(mut p: [f32; 3], octaves: u32, seed: u32) -> f32 {
         amp *= 0.5;
     }
     if norm > 1e-6 { sum / norm } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Scene;
+
+    fn evaluated(ops: Vec<GeoNodeOp>) -> Mesh {
+        let mut graph = GeoNodeGraph::default();
+        let last = ops.into_iter().map(|op| graph.add_node(op)).last().unwrap();
+        graph.set_output(last);
+        graph.evaluate_output().unwrap()
+    }
+
+    #[test]
+    fn extrude_moves_every_face() {
+        let grid = || GeoNodeOp::PrimitiveGrid { width: 2.0, depth: 2.0, cols: 2, rows: 2 };
+        let flat = evaluated(vec![grid()]);
+        let thick = evaluated(vec![grid(), GeoNodeOp::ExtrudeMesh { input: GeoNodeId(0), offset: 0.5 }]);
+        assert!(thick.geom.vertex_count() > flat.geom.vertex_count());
+        assert!((thick.geom.aabb.extent()[1] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_mesh_made_again_stays_where_it_was_moved() {
+        let mut scene = Scene::new();
+        let id = scene.put_generated(0, crate::primitives::make_cube(2.0));
+        let mut to_the_right = Mesh::IDENTITY_MAT4;
+        to_the_right[12] = 5.0;
+        let mut twice = Mesh::IDENTITY_MAT4;
+        [0, 5, 10].iter().for_each(|&k| twice[k] = 2.0);
+        let mesh = scene.get_mut(id).unwrap();
+        mesh.transform_selected_mat4(&to_the_right);
+        // A drag of the gizmo goes through a session.
+        let mut session = std::mem::take(&mut mesh.transform_session);
+        session.begin(mesh);
+        session.update(mesh, &twice);
+        session.end(mesh);
+        mesh.transform_session = session;
+        let x = |scene: &Scene| {
+            let px = &scene.get(id).unwrap().geom.px;
+            (px.iter().copied().fold(f32::MAX, f32::min), px.iter().copied().fold(f32::MIN, f32::max))
+        };
+        assert_eq!(x(&scene), (8.0, 12.0));
+        assert_eq!(scene.put_generated(id, crate::primitives::make_cube(1.0)), id);
+        assert_eq!(x(&scene), (9.0, 11.0));
+
+        let bytes = crate::io_d3d::export_d3d(&[scene.get(id).unwrap()], &[]);
+        let mut opened = Scene::new();
+        let (ids, _) = crate::io_d3d::import_d3d(&mut opened, &bytes).unwrap();
+        assert_eq!(opened.get(ids[0]).unwrap().placement, scene.get(id).unwrap().placement);
+
+        let mesh = scene.get_mut(id).unwrap();
+        assert!(mesh.undo());
+        assert!(mesh.undo());
+        scene.put_generated(id, crate::primitives::make_cube(2.0));
+        assert_eq!(x(&scene), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn a_mesh_of_the_scene_comes_without_its_modifiers() {
+        let mut source = crate::primitives::make_cube(1.0);
+        source.modifiers.push("Subdivision", crate::modifiers::Modifier::Subsurf { levels: 1 });
+        let made = evaluated(vec![GeoNodeOp::ExternalMesh(source.bare_copy())]);
+        assert!(made.modifiers.entries.is_empty());
+        assert_eq!(made.geom.vertex_count(), source.geom.vertex_count());
+    }
 }

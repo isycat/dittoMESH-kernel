@@ -55,7 +55,8 @@ typedef enum DmBrushKind {
     DM_BRUSH_PAINT_SMEAR = 27,
     DM_BRUSH_MULTI_PLANE_SCRAPE = 28,
     DM_BRUSH_SCENE_PROJECT = 29,
-    DM_BRUSH_SIMPLIFY = 30
+    DM_BRUSH_SIMPLIFY = 30,
+    DM_BRUSH_REMESH = 31
 } DmBrushKind;
 
 typedef enum DmFalloffCurve {
@@ -196,6 +197,14 @@ typedef struct DmDualQuat {
 
 /* --- Version & Lifecycle --- */
 uint32_t dm_abi_version(void);
+
+/* Tells callback of every panic (kind 1) and every refused allocation (kind 2) from now on, on the thread where it
+ * happens. The kernel catches most panics and returns an error, but a process without memory ends right after. The text is
+ * UTF-8 and only valid during the call. NULL ends this. */
+void dm_on_failure(void (*callback)(uint32_t kind, const uint8_t* text, size_t len));
+/* Fails on purpose, to check that a program reports it: 1 a panic that the kernel catches, 2 a panic that ends the process,
+ * 3 no memory, 4 a write to address 0, 5 a stack overflow, 6 a call that takes 30 seconds. */
+void dm_fail_on_purpose(uint32_t kind);
 uint32_t dm_zig_version(void);
 
 DmScene* dm_scene_create(void);
@@ -289,7 +298,45 @@ DmEditResult dm_sculpt_mask_slice(DmScene* scene, DmMeshId mesh_id, float thresh
 
 /* --- Remesh, Dyntopo, Decimation & Multiresolution --- */
 DmEditResult dm_mesh_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float voxel_size, uint32_t smooth_iterations);
+
+typedef struct DmDynaMeshReport {
+    /* 0 remeshed, 1 cancelled, 2 over the quad budget, 3 nothing to remesh, 4 a bad argument, 5 the painted
+       layers cannot move to a new UV layout (UDIM tiles). The mesh and the layers are untouched unless this is 0. */
+    uint32_t status;
+    DmEditResult result;
+    float voxel_size;
+    /* When over the budget: the quads the size asked for, and an edge length that fits. */
+    uint64_t quads_needed;
+    float edge_length_that_fits;
+    uint32_t leaking_rows;
+    uint32_t was_inside_out;
+    /* 1 when the painted layers moved to a new UV layout, which is one step of their own history. */
+    uint32_t paint_transferred;
+    uint32_t paint_charts;
+    uint64_t texels_copied;
+    uint64_t texels_resampled;
+    uint64_t texels_new;
+    float texel_scale;
+    float texel_scale_before;
+    float remesh_ms;
+    float paint_ms;
+} DmDynaMeshReport;
+struct DmMaterialStack;
+/* Rebuilds the mesh as even quads. edge_length is the size of the quads; when it is not above zero, resolution quads
+   span the longest side. project from 0 to 1 pulls the new vertices onto the old surface. max_quads of 0 means the
+   kernel's own budget. With a stack, the mesh gets a new UV layout and the painted layers move to it; stack and
+   out_report may be NULL. One undo step of the mesh, and one of the stack. Returns 1 when the mesh was remeshed. */
+int32_t dm_mesh_dynamesh(
+    DmScene* scene, DmMeshId mesh_id, float edge_length, uint32_t resolution, float project,
+    uint32_t smooth_iterations, uint32_t max_quads, struct DmMaterialStack* stack, DmDynaMeshReport* out_report
+);
+/* Cuts the mesh inside the sphere down to detail_size, as a stroke goes. A mesh that is finer than that keeps its triangles:
+   DM_BRUSH_REMESH makes it coarser. */
 uint32_t dm_mesh_dyntopo_refine(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float radius, float detail_size);
+/* Which refine dynamic topology steps run: 0 thorough (every triangle under the brush), 1 focused (only
+   those that can change). The environment variable DITTOMESH_DYNTOPO_REFINE=thorough|focused sets the start value. */
+int32_t dm_set_dyntopo_refine(uint32_t refine);
+uint32_t dm_dyntopo_refine(void);
 DmEditResult dm_mesh_decimate_qem(DmScene* scene, DmMeshId mesh_id, float target_ratio, uint32_t preserve_boundaries);
 uint32_t dm_multires_add_level(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_multires_switch_level(DmScene* scene, DmMeshId mesh_id, uint32_t target_level);
@@ -391,6 +438,12 @@ int32_t dm_shapekey_get_info(
 
 /* --- Beyond-Blender 5: Sculpt Layers, Procedural Masks, UV Engine & Audit --- */
 uint32_t dm_sculpt_layer_add(DmScene* scene, DmMeshId mesh_id, const char* name_utf8, size_t name_len);
+uint32_t dm_sculpt_layer_count(const DmScene* scene, DmMeshId mesh_id);
+/* The layer that strokes go to, or -1. */
+int32_t dm_sculpt_layer_active(const DmScene* scene, DmMeshId mesh_id);
+int32_t dm_sculpt_layer_get(const DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float* out_strength, uint32_t* out_muted);
+/* Copies the name with a closing zero and returns its length. Without a buffer, returns the length that it needs. */
+uint32_t dm_sculpt_layer_name(const DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, char* out_utf8, uint32_t cap);
 int32_t dm_sculpt_layer_record_active(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_sculpt_layer_set_strength(DmScene* scene, DmMeshId mesh_id, uint32_t layer_idx, float strength);
 int32_t dm_sculpt_layer_evaluate(DmScene* scene, DmMeshId mesh_id);
@@ -478,6 +531,7 @@ uint32_t dm_weight_paint_gradient(
 );
 uint32_t dm_weight_normalize_all(DmScene* scene, DmMeshId mesh_id, int32_t lock_active_group);
 uint32_t dm_weight_mirror_group(DmScene* scene, DmMeshId mesh_id, uint16_t src_group, uint16_t dst_group, uint32_t auto_normalize);
+uint32_t dm_weight_clear_group(DmScene* scene, DmMeshId mesh_id, uint16_t group, uint32_t auto_normalize);
 uint32_t dm_weight_smooth(DmScene* scene, DmMeshId mesh_id, uint16_t group, float factor, uint32_t iterations, float expand);
 uint32_t dm_weight_limit_total(DmScene* scene, DmMeshId mesh_id, uint32_t max_influences);
 uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_mesh_id);
@@ -485,10 +539,22 @@ uint32_t dm_weight_transfer(DmScene* scene, DmMeshId src_mesh_id, DmMeshId dst_m
 /* --- Undo / Redo --- */
 int32_t dm_mesh_undo(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_redo(DmScene* scene, DmMeshId mesh_id);
+/* One edit is one step of the history, whatever the calls in between save themselves. */
+int32_t dm_mesh_begin_edit(DmScene* scene, DmMeshId mesh_id);
+/* 1 if the edit left a step to undo, 0 if it changed nothing. */
+int32_t dm_mesh_end_edit(DmScene* scene, DmMeshId mesh_id);
+/* Steps behind the mesh, counting those given up for memory. */
+uint64_t dm_mesh_history_position(DmScene* scene, DmMeshId mesh_id);
+/* Undoes or redoes up to a position. 0, with nothing changed, if the history no longer reaches it. */
+int32_t dm_mesh_seek_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);
+/* Takes back all steps after a position as if they had never been done. */
+int32_t dm_mesh_cancel_history(DmScene* scene, DmMeshId mesh_id, uint64_t position);
 
 /* --- Rigging, Skeletons (FK/IK/Limits/Constraints/B-Bones) & Skinning --- */
 typedef struct DmSkeleton DmSkeleton;
 DmSkeleton* dm_skeleton_create(void);
+/* A copy with the same bones and pose, which the caller owns. It starts a history of its own. */
+DmSkeleton* dm_skeleton_duplicate(const DmSkeleton* skel);
 void dm_skeleton_destroy(DmSkeleton* skel);
 uint16_t dm_skeleton_add_bone(DmSkeleton* skel, int32_t parent_or_neg1, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
 uint32_t dm_skeleton_subdivide_bone(DmSkeleton* skel, uint16_t bone_id, uint32_t cuts);
@@ -555,9 +621,18 @@ typedef struct DmMaterialStack DmMaterialStack;
 DmMaterialStack* dm_mat_stack_create(uint32_t width, uint32_t height);
 /* Release serialized bytes with dm_bytes_free. The returned stack is owned by the caller. */
 uint8_t* dm_mat_stack_serialize(const DmMaterialStack* stack, size_t* out_len);
+/* The paint of a stack as it is now. It can be serialized on any thread, also while the stack is painted on, to the same
+   bytes as dm_mat_stack_serialize gives. */
+typedef struct DmPaintSnapshot DmPaintSnapshot;
+DmPaintSnapshot* dm_mat_stack_snapshot(const DmMaterialStack* stack);
+uint8_t* dm_paint_snapshot_serialize(const DmPaintSnapshot* snapshot, size_t* out_len);
+void dm_paint_snapshot_destroy(DmPaintSnapshot* snapshot);
 DmMaterialStack* dm_mat_stack_deserialize(const DmScene* scene, uint64_t mesh_id, const uint8_t* bytes, size_t len);
 void dm_mat_stack_destroy(DmMaterialStack* stack);
 int32_t dm_mat_stack_bake_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
+// Bakes only the maps that the stack does not have yet. Returns how many, or -1.
+int32_t dm_mat_stack_bake_missing_mesh_maps(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t ao_rays, uint32_t seam_dilation_px);
+int32_t dm_mat_stack_bake_face_groups(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mat_stack_add_fill_layer(DmMaterialStack* stack, float r, float g, float b, float a, float metallic, float roughness, float height);
 uint32_t dm_mat_stack_add_paint_layer(DmMaterialStack* stack);
 uint32_t dm_mat_stack_add_procedural_layer_from_graph(DmMaterialStack* stack, const DmMaterialGraph* graph);
@@ -603,6 +678,13 @@ uint32_t dm_mat_stack_paint_particle_brush(
 );
 int32_t dm_mat_stack_undo(DmMaterialStack* stack);
 int32_t dm_mat_stack_redo(DmMaterialStack* stack);
+/* The same for the layers of a painted material. */
+int32_t dm_mat_stack_begin_edit(DmMaterialStack* stack);
+/* 1 if the edit left a step: when it changed the material, or with `always`. */
+int32_t dm_mat_stack_end_edit(DmMaterialStack* stack, int32_t always);
+uint64_t dm_mat_stack_history_position(DmMaterialStack* stack);
+int32_t dm_mat_stack_seek_history(DmMaterialStack* stack, uint64_t position);
+/* color_space: 0 linear Rec.709, 1 sRGB, 2 ACEScg, 3 linear Rec.2020, 4 no colour but one number, such as a mask. */
 int32_t dm_mat_stack_set_color_format(DmMaterialStack* stack, uint32_t color_depth, uint32_t color_space, uint32_t hdr_unclamped);
 int32_t dm_mat_stack_register_custom_channel(
     DmMaterialStack* stack, const char* name,
@@ -657,6 +739,7 @@ uint32_t dm_mat_stack_paint_mask_3d_dab(
     float radius, float strength, uint32_t falloff, uint32_t symmetry
 );
 int32_t dm_mat_stack_evaluate_dirty(DmMaterialStack* stack);
+// RGBA texels. For channels other than 0, a copy that lasts until the next call for the same channel.
 const float* dm_mat_stack_channel_ptr(const DmMaterialStack* stack, uint32_t channel_id, uint32_t* out_width, uint32_t* out_height);
 
 int32_t dm_skeleton_compute_heat_weights(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t diffusion_strength);
@@ -694,6 +777,7 @@ uint32_t dm_select_mirror(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uin
 uint32_t dm_select_similar(DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t kind, uint32_t compare, float threshold);
 uint32_t dm_select_by_trait(DmScene* scene, DmMeshId mesh_id, uint32_t kind, float param);
 uint32_t dm_mesh_get_selected_indices(const DmScene* scene, DmMeshId mesh_id, uint32_t domain, uint32_t* out_indices, uint32_t max_count);
+uint32_t dm_scene_enforce_selection_invariant(DmScene* scene, const uint64_t* allowed_ids, uint32_t allowed_count, int32_t allowed_domain);
 
 /* --- Complete Blender 5.3 Menu Algorithm Suite (Normals, Clean Up, Shading, Topology, Sculpt/UV Menus) --- */
 int32_t dm_normals_recompute_full(DmScene* scene, DmMeshId mesh_id);
@@ -800,6 +884,9 @@ int32_t dm_cloth_set_self_collision(DmClothSim* sim, uint32_t enabled, float sel
 /* --- Binary FBX 7.4, Hair Grooming/XPBD, 3D Smoke/Fluid & Grease Pencil v3 --- */
 uint8_t* dm_io_export_fbx_binary(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, size_t* out_len);
 DmMeshId dm_io_import_fbx_auto(DmScene* scene, const uint8_t* bytes, size_t len, DmSkeleton** out_skel);
+/* Takes the mesh of an imported file apart into the objects of the file. Returns their number, or 0 for a single one.
+   When they fit in out_ids, the mesh is gone and the new meshes are written there. */
+size_t dm_mesh_split_imported_parts(DmScene* scene, DmMeshId mesh_id, DmMeshId* out_ids, size_t cap);
 typedef struct DmHairGroom DmHairGroom;
 DmHairGroom* dm_hair_scatter_on_mesh(const DmScene* scene, DmMeshId mesh_id, uint32_t strand_count, uint32_t points_per_strand, float length, float root_radius, float tip_radius, uint32_t seed);
 void dm_hair_destroy(DmHairGroom* h);
@@ -842,11 +929,14 @@ typedef struct DmEditOverlayView {
 } DmEditOverlayView;
 
 uint32_t dm_scene_mesh_count(const DmScene* scene);
+/* Draws the meshes with or without the colours of their vertices. Cheap enough to call for every frame. */
+void dm_scene_show_vertex_colors(DmScene* scene, uint32_t shown);
 uint32_t dm_scene_mesh_ids(const DmScene* scene, DmMeshId* out_ids, uint32_t max_count);
 DmMeshId dm_scene_duplicate_mesh(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mesh_set_transform(DmScene* scene, DmMeshId mesh_id, const float* mat4_col_major);
 int32_t dm_mesh_get_transform(const DmScene* scene, DmMeshId mesh_id, float* out_mat4_col_major);
 int32_t dm_mesh_set_visible(DmScene* scene, DmMeshId mesh_id, uint32_t visible);
+int32_t dm_mesh_get_visible(const DmScene* scene, DmMeshId mesh_id);
 DmSceneRayHit dm_scene_raycast(DmScene* scene, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
 int32_t dm_mesh_sync_edit_overlay(DmScene* scene, DmMeshId mesh_id, DmEditOverlayView* out_view);
 uint32_t dm_edit_begin_transform(DmScene* scene, DmMeshId mesh_id);
@@ -914,6 +1004,33 @@ int32_t dm_mesh_sync_surface_render_view(DmScene* scene, DmMeshId mesh_id, DmSur
 int32_t dm_mesh_sync_uv_overlay(DmScene* scene, DmMeshId mesh_id, DmUvOverlayView* out_view);
 uint32_t dm_mesh_material_count(const DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_material_name(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint8_t* out_utf8, uint32_t cap);
+/* Whether a material slot shows only the fronts of its faces. Rays pass through hidden backs too. */
+uint32_t dm_mesh_material_hides_backs(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx);
+uint32_t dm_mesh_set_material_hides_backs(DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, uint32_t hides);
+
+/* What an imported FBX or GLB file says about a material. Channels are linear and multiply the pictures, which are numbers
+   for dm_mesh_imported_picture, or -1. The opacity in base_color counts only when opaque is 0. */
+typedef struct DmImportedMaterial {
+    float base_color[4];
+    float metallic;
+    float roughness;
+    float emissive[3];
+    float normal_scale;
+    float occlusion_strength;
+    uint32_t opaque;
+    int32_t base_picture;
+    int32_t metal_rough_picture; /* roughness in green, metal in blue */
+    int32_t occlusion_picture;   /* in red */
+    int32_t normal_picture;
+    int32_t emissive_picture;
+} DmImportedMaterial;
+/* Returns 0 when the file says nothing about the slot. */
+uint32_t dm_mesh_imported_material(const DmScene* scene, DmMeshId mesh_id, uint32_t slot_idx, DmImportedMaterial* out);
+/* A PNG, JPEG or WebP file from inside the imported file. The bytes stay until the materials are forgotten. */
+const uint8_t* dm_mesh_imported_picture(const DmScene* scene, DmMeshId mesh_id, uint32_t picture, size_t* out_len);
+uint32_t dm_mesh_imported_picture_name(const DmScene* scene, DmMeshId mesh_id, uint32_t picture, uint8_t* out_utf8, uint32_t cap);
+/* Call this once they have been read. Pictures shared with other meshes of the file stay for those. */
+void dm_mesh_forget_imported_materials(DmScene* scene, DmMeshId mesh_id);
 
 uint8_t* dm_image_decode_png_rgba8(const uint8_t* png_bytes, size_t png_len, uint32_t* out_width, uint32_t* out_height, size_t* out_byte_len);
 float* dm_image_decode_png_rgba32f(const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear, uint32_t* out_width, uint32_t* out_height, size_t* out_float_len);
@@ -931,6 +1048,7 @@ uint32_t dm_mesh_redo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx
 int32_t dm_mesh_clear_undo(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_pick_vertex_ndc(const DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
 uint32_t dm_mesh_pick_edge_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
+int32_t dm_mesh_edge(const DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t* out_vertices2, uint32_t* out_selected);
 int32_t dm_edit_set_edge_seam(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t seam);
 int32_t dm_edit_set_edge_sharp(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t sharp);
 int32_t dm_edit_set_edge_crease(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, float crease);
@@ -938,7 +1056,30 @@ int32_t dm_edit_set_edge_crease(DmScene* scene, DmMeshId mesh_id, uint32_t edge_
 uint32_t dm_skeleton_bone_count(const DmSkeleton* skel);
 int32_t dm_skeleton_get_bone_info(const DmSkeleton* skel, uint32_t bone_idx, DmBoneInfo* out_info);
 uint32_t dm_skeleton_get_bone_name(const DmSkeleton* skel, uint32_t bone_idx, uint8_t* out_utf8, uint32_t cap);
+/* The clips of a skeleton. Imported files bring them, and projects, GLB and FBX files keep them. */
+uint32_t dm_skeleton_clip_count(const DmSkeleton* skel);
+uint32_t dm_skeleton_get_clip_name(const DmSkeleton* skel, uint32_t clip, uint8_t* out_utf8, uint32_t cap);
+/* The seconds from the start of a clip to its last key. */
+float dm_skeleton_get_clip_length(const DmSkeleton* skel, uint32_t clip);
+/* Writes where the bones are at a moment of a clip, six numbers each: head and tail. Returns how many bones there are. */
+uint32_t dm_skeleton_eval_clip_bones(const DmSkeleton* skel, uint32_t clip, float time, float* out_heads_tails, uint32_t max_bones);
+/* Shows a mesh at a moment of a clip, until dm_mesh_end_clip. That is no edit: files, and the next edit, have the mesh as it
+   was before. The skeleton keeps its pose. */
+int32_t dm_skeleton_show_clip(const DmSkeleton* skel, DmScene* scene, DmMeshId mesh_id, uint32_t clip, float time);
+int32_t dm_mesh_end_clip(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_skeleton_set_bone_name(DmSkeleton* skel, uint32_t bone_idx, const uint8_t* name_utf8, size_t name_len);
+/* Changes the rest of a bone so that, in the pose it has now, it goes from a head to a tail. The roll is that at rest. */
+int32_t dm_skeleton_place_bone(DmSkeleton* skel, uint16_t bone_id, float hx, float hy, float hz, float tx, float ty, float tz, float roll);
+/* Makes the pose of a skeleton its rest. The meshes it moves take their shape as theirs with dm_skin_capture_rest_pose. */
+int32_t dm_skeleton_apply_pose(DmSkeleton* skel);
+/* Takes a bone out of use: no name, no weights when binding, its children go to its parent. Its number stays. */
+int32_t dm_skeleton_retire_bone(DmSkeleton* skel, uint16_t bone_id);
+/* The rolls at rest in radians. Returns how many it wrote. */
+uint32_t dm_skeleton_get_rolls(const DmSkeleton* skel, float* out_rolls, uint32_t max_bones);
+/* Position of the skeleton as it is now in its history: a new one if it changed since the last call. It starts at 0. */
+uint64_t dm_skeleton_history_position(DmSkeleton* skel);
+/* Puts the skeleton back as it was at a position. 0, with nothing changed, if there is no such position. */
+int32_t dm_skeleton_seek_history(DmSkeleton* skel, uint64_t position);
 uint32_t dm_skeleton_eval_world_bones(const DmSkeleton* skel, float* out_heads_xyz, float* out_tails_xyz, uint32_t max_bones);
 int32_t dm_nla_add_bone_strip(DmNlaStack* stack, uint32_t track_idx, float start_frame, float end_frame, uint32_t blend_mode, float influence, uint16_t bone_id, const float* times, const float* locs_xyz, const float* rots_xyzw, const float* scales_xyz, uint32_t key_count);
 uint32_t dm_nla_apply_to_skeleton(const DmNlaStack* stack, DmSkeleton* skel, float frame);
@@ -962,22 +1103,94 @@ uint32_t dm_modifier_add_voxel_remesh(DmScene* scene, DmMeshId mesh_id, float vo
 uint32_t dm_modifier_add_smooth(DmScene* scene, DmMeshId mesh_id, float strength, uint32_t iterations);
 uint32_t dm_modifier_add_array(DmScene* scene, DmMeshId mesh_id, uint32_t count, float ox, float oy, float oz);
 DmEditResult dm_modifier_apply_all(DmScene* scene, DmMeshId mesh_id);
+/// Applies the modifier at `idx`, or with UINT32_MAX every enabled one, to a mesh with painted textures. A Voxel Remesh
+/// among them moves the layers of `stack` (may be null) to a new UV layout. The status codes are those of
+/// dm_mesh_dynamesh; on an error, 0 is returned and nothing has changed.
+int32_t dm_modifier_apply_painted(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t idx,
+    DmMaterialStack* stack,
+    DmDynaMeshReport* out_report
+);
 
 uint32_t dm_mat_stack_layer_count(const DmMaterialStack* stack);
 uint32_t dm_mat_stack_layer_info(const DmMaterialStack* stack, uint32_t idx, uint32_t* out_id, uint32_t* out_kind, uint32_t* out_visible, float* out_opacity, uint32_t* out_blend, uint32_t* out_channels, uint8_t* out_name_utf8, uint32_t name_cap);
 int32_t dm_mat_stack_remove_layer(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_move_layer(DmMaterialStack* stack, uint32_t from_idx, uint32_t to_idx);
+// Puts a layer directly above (above != 0) or below another one, into the list or group that holds it.
+int32_t dm_mat_stack_place_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t target_id, uint32_t above);
+int32_t dm_mat_stack_udim_grid(const DmMaterialStack* stack, uint32_t* out_cols, uint32_t* out_rows);
+/* Replaces a channel of a Paint layer with finished pixels, the row at v = 0 first. channel is 0 to 6 as in
+   dm_mat_stack_load_png_into_paint_layer, 7 for opacity, or 8 for the custom channel `name`, which must be registered.
+   9 is the mask of a layer of any kind, which starts anew from the picture: 0 hides and 1 shows, and what coverage leaves
+   out is hidden.
+   components is 1, 3 or 4 (the fourth is left out). depth is 0 for uint8_t and 1 for uint16_t, whose largest value stands
+   for 1, or 2 for float. srgb != 0 converts colors to linear light. coverage says how much of each texel is painted, has one
+   component and the same size, and may be null for all of it. Normals share theirs with the height and AO with the base color.
+   Pictures of another size than the texture set are resampled. Returns 1 when set. */
+int32_t dm_mat_stack_set_layer_pixels(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel, const char* name, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, const void* texels, uint32_t srgb, uint32_t coverage_depth, const void* coverage);
+/* Paint layers and masks can keep how they were painted: steps, the lowest first, which are strokes or finished pixels. The layer
+   shows what they come out as, and is painted again when they change. Strokes of the paint brush become steps by themselves.
+   docs/layer-steps.md describes the bytes. */
+/* Hands over a picture for the next dm_mat_stack_set_layer_steps, where it is named by the number that this returns (from 0,
+   or -1). The top row comes first, components is 1 to 4 with an opacity as the last of 2 or 4, and depth and srgb are as in
+   dm_mat_stack_set_layer_pixels. */
+int32_t dm_mat_stack_stage_step_picture(DmMaterialStack* stack, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, uint32_t srgb, const void* texels);
+/* Gives a Paint layer other steps, or the mask of any layer if of_mask != 0, and paints them on the mesh. One step of the
+   history. With len 0 the layer stays as it is and forgets its steps. Forgets the staged pictures. Returns 1, or 0 when nothing
+   changed because something in the bytes is wrong. */
+int32_t dm_mat_stack_set_layer_steps(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, uint32_t of_mask, const uint8_t* bytes, size_t len);
+/* The steps of a layer or its mask, or null without any. Free them with dm_bytes_free. */
+uint8_t* dm_mat_stack_layer_steps(DmMaterialStack* stack, uint32_t layer_id, uint32_t of_mask, size_t* out_len);
+/* Strokes without any layers, for importers that mix them on their own. A model has three corners for each triangle, with three
+   floats for each position and normal and two for each uv, and the material slot of each triangle. */
+typedef struct DmStrokeModel DmStrokeModel;
+DmStrokeModel* dm_stroke_model_create(const float* positions, const float* normals, const float* uvs, const uint32_t* slots, uint32_t triangle_count);
+void dm_stroke_model_destroy(DmStrokeModel* model);
+/* As dm_mat_stack_stage_step_picture, but the model keeps its pictures until it is destroyed. */
+int32_t dm_stroke_model_add_picture(DmStrokeModel* model, uint32_t width, uint32_t height, uint32_t components, uint32_t depth, uint32_t srgb, const void* texels);
+/* Paints runs of strokes, each on its own, on the faces with the material `slot` (UINT32_MAX for all) and a texture of this size.
+   docs/layer-steps.md describes the bytes that go in and come out. Free them with dm_bytes_free. Null if something is wrong. */
+uint8_t* dm_stroke_model_paint(DmStrokeModel* model, uint32_t slot, uint32_t width, uint32_t height, const uint8_t* bytes, size_t len, size_t* out_len);
+/* Drags what is painted along with runs of strokes, on `count` canvases at once. `components` has the numbers of color of each,
+   1 to 4, and `canvases` holds one canvas after the other: the colors of all its texels, and then how much of each is covered.
+   docs/layer-steps.md tells what `sources` and `clear` have for each texel. Returns 1, or 0 when nothing changed because something
+   is wrong. */
+int32_t dm_stroke_model_smudge(DmStrokeModel* model, uint32_t slot, uint32_t width, uint32_t height, const uint8_t* bytes, size_t len, const uint32_t* sources, const uint8_t* clear, const uint32_t* components, uint32_t count, float* canvases);
 int32_t dm_mat_stack_load_png_into_paint_layer(DmMaterialStack* stack, uint32_t layer_id, uint32_t channel_id, const uint8_t* png_bytes, size_t png_len, uint32_t srgb_to_linear);
 uint32_t dm_mat_stack_paint_2d_dab(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t record_undo);
 uint32_t dm_mat_stack_pack_channel_rgba8(const DmMaterialStack* stack, uint32_t channel_id, uint32_t srgb, uint8_t* out_rgba8, uint32_t out_cap);
 int32_t dm_mat_stack_dirty_rect(const DmMaterialStack* stack, uint32_t* out_rect4);
 const uint32_t* dm_mesh_tri_to_face(const DmScene* scene, DmMeshId mesh_id, uint32_t* out_count);
 int32_t dm_mat_stack_set_fill_values(DmMaterialStack* stack, uint32_t layer_id, float r, float g, float b, float a, float metallic, float roughness, float height, float em_r, float em_g, float em_b);
+/* The emissive map of a fill or a brush is linear. Its alpha tells how bright it is, as in dm_mat_stack_pack_dirty_pbr. */
 int32_t dm_mat_stack_set_fill_pbr_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
+/* For a mesh with several materials: notes what a Fill layer that was just added shows on the faces of material `slot`.
+   normal_argb holds tangent normals with green along V. Every pointer but base_argb may be null. The notes hold until
+   the next step of the history: joining them or a remesh makes one set of maps of them. Returns 1 when noted. */
+int32_t dm_mat_stack_set_slot_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t slot, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb, const int32_t* normal_argb);
+/* Makes one set of maps of the noted ones if every material has its own place in the UV square. Returns 0 when materials
+   share texels: a remesh with this stack still gives each its own maps, but until then the layers show one in place of
+   the others. */
+int32_t dm_mat_stack_join_slot_maps(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id);
+/* Returns 1 while the layers show one material in place of others. */
+int32_t dm_mat_stack_has_slot_maps(const DmMaterialStack* stack);
+/* For a fill layer with maps: the edge of its maps in the low 32 bits, and the edge that would match the detail
+   of the texture set in the high 32 bits. 0 for any other layer. */
+uint64_t dm_mat_stack_fill_map_detail(DmMaterialStack* stack, uint32_t layer_id);
 uint32_t dm_mat_stack_paint_3d_material_dab(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, float cx, float cy, float cz, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius, float strength, uint32_t falloff, uint32_t symmetry, float sym_ox, float sym_oy, float sym_oz, uint32_t radial_count, uint32_t radial_axis, uint32_t eraser, float tiling, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 
 uint8_t* dm_scene_export_d3d(const DmScene* scene, const DmSkeleton* skel, size_t* out_len);
 uint32_t dm_scene_import_d3d(DmScene* scene, const uint8_t* bytes, size_t len, DmMeshId* out_mesh_ids, uint32_t max_ids, DmSkeleton** out_skel);
+
+/* Serializes the given meshes and skeletons, in this order. Null on failure, see dm_last_error. */
+uint8_t* dm_scene_export_project(const DmScene* scene, const DmMeshId* mesh_ids, uint32_t mesh_count, const DmSkeleton* const* skeletons, uint32_t skeleton_count, size_t* out_len);
+/* Adds the meshes of a .d3d archive and returns how many there were, or -1, see dm_last_error. They are the last ones
+   that dm_scene_mesh_ids lists. */
+int32_t dm_scene_import_project(DmScene* scene, const uint8_t* bytes, size_t len);
+/* The next skeleton that dm_scene_import_project read, or null after the last one. The caller owns it. */
+DmSkeleton* dm_scene_take_skeleton(DmScene* scene);
 
 /* Cross-platform Vulkan/Metal hardware 3D viewport renderer (dittomesh-gpu via wgpu). */
 typedef struct DmGpuContext DmGpuContext;
@@ -1070,13 +1283,16 @@ void dm_gpu_destroy(DmGpuContext* gpu);
 uint32_t dm_gpu_backend_name(const DmGpuContext* gpu, uint8_t* out_utf8, uint32_t cap);
 int32_t dm_gpu_sync_mesh(DmGpuContext* gpu, DmScene* scene, DmMeshId mesh_id);
 void dm_gpu_remove_mesh(DmGpuContext* gpu, DmMeshId mesh_id);
+void dm_gpu_mark_colour_texture(DmGpuContext* gpu, uint64_t tex_key);
 int32_t dm_gpu_upload_texture_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t width, uint32_t height, const uint32_t* pixels_argb, uint64_t revision);
 int32_t dm_gpu_upload_texture_rect_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh, const uint32_t* full_pixels_argb, uint64_t revision);
+int32_t dm_gpu_upload_texture_rects_bgra(DmGpuContext* gpu, uint64_t tex_key, uint32_t full_width, uint32_t full_height, const uint32_t* rects_xywh, uint32_t rect_count, const uint32_t* full_pixels_argb, uint64_t revision);
 void dm_gpu_remove_texture(DmGpuContext* gpu, uint64_t tex_key);
 int32_t dm_gpu_render_frame(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
 void dm_gpu_set_overlay_generations(DmGpuContext* gpu, const DmGpuOverlayGenerations* gens);
 int32_t dm_gpu_render_frame_pipelined(DmGpuContext* gpu, DmScene* scene, const DmGpuFrameDesc* frame_desc, const DmGpuMeshDraw* meshes, uint32_t mesh_count, const DmGpuOverlayDesc* overlays, uint8_t* out_bgra, uint32_t out_cap);
 int32_t dm_gpu_flush_readback(DmGpuContext* gpu, uint8_t* out_bgra, uint32_t out_cap);
+int32_t dm_gpu_take_ready_frame(DmGpuContext* gpu, uint8_t* out_bgra, uint32_t out_cap);
 int32_t dm_gpu_get_stats(const DmGpuContext* gpu, DmGpuViewportStats* out_stats);
 void dm_gpu_reset_stats(DmGpuContext* gpu);
 
@@ -1089,17 +1305,63 @@ int32_t dm_mesh_set_vertex_colors(DmScene* scene, DmMeshId mesh_id, const float*
 int32_t dm_mesh_set_corner_colors(DmScene* scene, DmMeshId mesh_id, const float* rgba_floats, uint32_t corner_count);
 uint32_t dm_sculpt_mask_by_face_set(DmScene* scene, DmMeshId mesh_id, int32_t face_set_id, float value);
 uint32_t dm_sculpt_topology_rake(DmScene* scene, DmMeshId mesh_id, float cx, float cy, float cz, float dx, float dy, float dz, float radius, float strength);
+/* Draws the mesh in a heatmap of the weights of a group, or in its own colours again if group_id < 0. */
 int32_t dm_weight_preview_to_color0(DmScene* scene, DmMeshId mesh_id, int32_t group_id);
 int32_t dm_mat_stack_bake_vertex_colors(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id);
 int32_t dm_mat_stack_sync_uv_gutter(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id);
 int32_t dm_mat_stack_begin_paint_stroke(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_end_paint_stroke(DmMaterialStack* stack);
+int32_t dm_mat_stack_cancel_paint_stroke(DmMaterialStack* stack);
+/* The alpha of the emissive image tells how bright it is: its colour as it is at 255, up to 16 times that at 0. */
 int32_t dm_mat_stack_pack_dirty_pbr(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t* out_normal_argb, uint32_t* out_emissive_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_pack_dirty_base_aorm(DmMaterialStack* stack, uint32_t* out_base_argb, uint32_t* out_aorm_argb, uint32_t pixel_cap, uint32_t full_repack, uint32_t* out_rect4);
 int32_t dm_mat_stack_push_undo_snapshot(DmMaterialStack* stack);
-uint8_t* dm_io_export_glb_scene_pbr(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, const DmMaterialStack* stack, uint32_t use_webp, size_t* out_len);
+/* `texture_format`: 0 PNG, 1 lossless WebP, 2 JPEG for colours without transparency and PNG for the rest. */
+uint8_t* dm_io_export_glb_scene_pbr(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, const DmMaterialStack* stack, uint32_t texture_format, size_t* out_len);
 uint8_t* dm_mat_stack_export_webp(const DmMaterialStack* stack, uint32_t channel_idx, uint32_t srgb, size_t* out_len);
+/* Fills the space between the UV islands in a picture that was packed from the stack, for a file. It has as many pixels as the texture, with the top row first. Returns 0 if count is another number. */
+int32_t dm_mat_stack_fill_gaps_argb_flipped(const DmMaterialStack* stack, int32_t* pixels, uint32_t count);
 int32_t dm_mesh_surface_consume_dirty_ranges(DmScene* scene, DmMeshId mesh_id, DmDirtyRange* out_ranges, uint32_t max_ranges);
+
+/* One part of a mesh's indices, drawn with the material of one slot. */
+typedef struct DmMaterialRun {
+    uint32_t slot;
+    uint32_t first_index;
+    uint32_t index_count;
+} DmMaterialRun;
+
+/* The buffers already hold the mesh: there is nothing to send. */
+#define DM_UPLOAD_NONE 0u
+/* Send vertex_ranges and index_ranges. Everything else in the buffers is right. */
+#define DM_UPLOAD_RANGES 1u
+/* Send all vertices and all indices. With no vertices there is nothing to draw. */
+#define DM_UPLOAD_WHOLE 2u
+
+/* What brings a renderer's copy of a mesh up to date. The pointers hold until the next call for any mesh that
+ * changes or removes this one. */
+typedef struct DmMeshUpload {
+    const DmMoonshineVertex48* vertices;
+    /* The triangles of each run together. NULL unless mode is DM_UPLOAD_WHOLE or the mesh has a single run:
+     * otherwise the indices have not changed. */
+    const uint32_t* indices;
+    const DmMaterialRun* runs;
+    /* In vertices and in indices, not bytes. */
+    const DmDirtyRange* vertex_ranges;
+    const DmDirtyRange* index_ranges;
+    /* Names what the buffers hold once this has been sent. Pass it to the next call for this mesh. */
+    uint64_t state;
+    uint32_t vertex_count;
+    uint32_t index_count;
+    uint32_t run_count;
+    uint32_t vertex_range_count;
+    uint32_t index_range_count;
+    uint32_t mode;
+} DmMeshUpload;
+
+/* Brings the mesh's render copy up to date and tells what to send to buffers that are in held_state, 0 for new ones.
+ * A mesh has one record of what changed. So only one reader may take it: do not also draw the mesh through dm_gpu_*
+ * or call dm_mesh_surface_consume_dirty_ranges for it. Returns 1, or 0 when there is no such mesh. */
+int32_t dm_mesh_take_upload(DmScene* scene, DmMeshId mesh_id, uint64_t held_state, DmMeshUpload* out_upload);
 int32_t dm_uv_project_box(DmScene* scene, DmMeshId mesh_id, float scale);
 int32_t dm_uv_project_cylindrical(DmScene* scene, DmMeshId mesh_id);
 int32_t dm_uv_project_spherical(DmScene* scene, DmMeshId mesh_id);
@@ -1107,6 +1369,10 @@ uint32_t dm_uv_reset(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_uv_mark_selected_seams(DmScene* scene, DmMeshId mesh_id, int32_t seam);
 uint32_t dm_uv_select_island_at(DmScene* scene, DmMeshId mesh_id, float u, float v, int32_t additive);
 uint32_t dm_uv_select_box(DmScene* scene, DmMeshId mesh_id, float min_u, float min_v, float max_u, float max_v, uint32_t op);
+/* Selects the vertices, edges or faces (domain 0, 1, 2) that a box in the UV view covers. */
+uint32_t dm_uv_select_elements_box(DmScene* scene, DmMeshId mesh_id, uint32_t domain, float min_u, float min_v, float max_u, float max_v, uint32_t op);
+/* Selects the UV island at a point, as vertices, edges or faces. */
+uint32_t dm_uv_select_island_elements(DmScene* scene, DmMeshId mesh_id, uint32_t domain, float u, float v, int32_t toggle);
 uint32_t dm_uv_transform_selected(DmScene* scene, DmMeshId mesh_id, float du, float dv, float rot_rad, float scale_u, float scale_v, int32_t record_undo);
 uint32_t dm_uv_orient_selected(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mat_stack_duplicate_layer(DmMaterialStack* stack, uint32_t layer_id);
@@ -1114,7 +1380,66 @@ int32_t dm_mat_stack_add_mask_fill(DmMaterialStack* stack, uint32_t layer_id, in
 int32_t dm_mat_stack_invert_mask(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_clear_mask(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_add_mask_noise(DmMaterialStack* stack, uint32_t layer_id, float scale, float balance, float contrast, uint32_t seed);
+
+/* One mask effect of a layer. Kinds and their params, where "grunge" breaks the mask up with noise:
+   0 curvature, 1 AO and 14 thickness {balance, contrast, grunge amount, grunge scale};
+   2 world normal {balance, contrast, direction xyz}; 3 position {axis, from, to};
+   4 noise {balance, contrast, scale, octaves}; 5 anchor {low, high, channel (0 mask, 1 base color, 2 height, 3 roughness, 4 metallic)};
+   6 ID color {r, g, b, tolerance}; 7 face group {group, feather in px};
+   8 levels {in low, in mid, in high, out low, out high}; 9 histogram scan {position, contrast}; 10 blur {radius};
+   11 slope blur {intensity, samples, mode, noise scale}; 12 invert; 13 sharpen {intensity};
+   15 runoff {balance, contrast, scale, length, crevices}; 16 gradient {start, end, direction xyz};
+   17 distance {radius, softness, center xyz}; 18 UV edges {width up to 1/16 of the texture, softness, grunge amount, grunge scale};
+   19 a picture and 20 a material laid over the surface {channel, projection (0 UV, 1 triplanar, 2 planar, 3 cylindrical, 4 spherical),
+   tiling, offset u, offset v, rotation in radians, triplanar hardness, tile edge blend}, with channel 0 brightness, 1 red, 2 green,
+   3 blue, 4 opacity, 5 height, 6 roughness, 7 metallic, 8 AO, 9 glow. anchor holds the name of the picture, or what the editor calls
+   the material. Written back, they keep the texels of the effect that source names if that has the same kind and anchor, and
+   otherwise have none, which leaves the mask black, until dm_mat_stack_set_mask_maps;
+   255 an effect that does not fit here: written back, it keeps the effect that source names. */
+typedef struct DmMaskEffect {
+    uint32_t kind;
+    uint32_t blend;
+    uint32_t enabled;
+    uint32_t invert;
+    uint32_t seed;
+    uint32_t source; /* its place in the list it was read from */
+    float opacity;
+    float params[8];
+    uint32_t anchor_len;
+    uint8_t anchor[64]; /* UTF-8, not terminated */
+} DmMaskEffect;
+
+/* Returns how many effects the layer's mask has, or -1 without such a layer, and writes at most cap of them. */
+int32_t dm_mat_stack_mask_effects(DmMaterialStack* stack, uint32_t layer_id, DmMaskEffect* out_effects, uint32_t cap);
+/* Replaces the effects and keeps the painted mask. Returns 0 and changes nothing when one is invalid. */
+int32_t dm_mat_stack_set_mask_effects(DmMaterialStack* stack, uint32_t layer_id, const DmMaskEffect* effects, uint32_t count);
+/* Gives the picture or material at place `effect` in the list its texels, as in dm_mat_stack_set_fill_pbr_maps and with the
+   opacity of a picture in the top byte of base_argb. Returns 0 for any other effect. */
+int32_t dm_mat_stack_set_mask_maps(DmMaterialStack* stack, uint32_t layer_id, uint32_t effect, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
+/* As dm_mat_stack_fill_map_detail, for the picture or material at that place. 0 for any other effect. */
+uint64_t dm_mat_stack_mask_map_detail(DmMaterialStack* stack, uint32_t layer_id, uint32_t effect);
+/* Copies a baked map as width * height linear RGBA floats. kind as in DmMatGraphMeshMap. Returns 0 when it is not baked. */
+int32_t dm_mat_stack_baked_map(const DmMaterialStack* stack, uint32_t kind, uint32_t width, uint32_t height, float* out_rgba);
 int32_t dm_mat_stack_add_layer_filter(DmMaterialStack* stack, uint32_t layer_id, uint32_t filter_kind, float p0, float p1, float p2);
+
+/* One filter of a layer. It changes the layer's own maps before they are blended. Kinds and their params:
+   0 levels {in low, in mid, in high, out low, out high}; 1 hue, saturation and lightness {hue in turns, saturation as a factor,
+   lightness to add}; 2 blur {radius}; 3 sharpen {intensity}; 4 invert; 5 the same as 1, by how the eye sees colors;
+   6 histogram scan {position, contrast}; 7 slope blur {intensity, samples, mode, noise scale};
+   255 a filter that does not fit here: written back, it keeps the filter that source names. */
+typedef struct DmLayerFilter {
+    uint32_t kind;
+    uint32_t channels; /* bits: 1 base color, 2 metallic, 4 roughness, 8 height, 32 AO, 64 glow */
+    uint32_t enabled;
+    uint32_t seed;
+    uint32_t source; /* its place in the list it was read from */
+    float params[5];
+} DmLayerFilter;
+
+/* Returns how many filters the layer has, or -1 without such a layer, and writes at most cap of them. */
+int32_t dm_mat_stack_layer_filters(DmMaterialStack* stack, uint32_t layer_id, DmLayerFilter* out_filters, uint32_t cap);
+/* Replaces the filters. Returns 0 and changes nothing when one is invalid. */
+int32_t dm_mat_stack_set_layer_filters(DmMaterialStack* stack, uint32_t layer_id, const DmLayerFilter* filters, uint32_t count);
 int32_t dm_mat_stack_set_brush_alignment(DmMaterialStack* stack, uint32_t alignment_mode);
 int32_t dm_mat_stack_clear_layer_filters(DmMaterialStack* stack, uint32_t layer_id);
 int32_t dm_mat_stack_rename_layer(DmMaterialStack* stack, uint32_t layer_id, const uint8_t* name_utf8, size_t name_len);
@@ -1130,10 +1455,16 @@ uint32_t dm_mesh_mask_sharpen(DmScene* scene, DmMeshId mesh_id, float contrast);
 uint32_t dm_mesh_cloth_filter(DmScene* scene, DmMeshId mesh_id, uint32_t force_kind, float strength, uint32_t substeps);
 uint32_t dm_uv_mirror_selected(DmScene* scene, DmMeshId mesh_id, uint32_t axis);
 int32_t dm_mat_stack_sample_pbr_at_world(const DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, float px, float py, float pz, float* out_pbr6);
+/// A copy of the layers for another mesh with the same UVs, without their undo history.
+DmMaterialStack* dm_mat_stack_clone(const DmMaterialStack* stack);
 DmMaterialStack* dm_mat_stack_create_udim(uint32_t tile_w, uint32_t tile_h, uint32_t udim_cols, uint32_t udim_rows);
 int32_t dm_mat_stack_set_layer_uv_transform(DmMaterialStack* stack, uint32_t layer_id, uint32_t proj_mode, float tiling, float offset_u, float offset_v, float rotation_rad, float triplanar_hardness, float tile_edge_blend);
 int32_t dm_mat_stack_set_active_face_group(DmMaterialStack* stack, uint32_t enabled, int32_t group_id);
 int32_t dm_mat_stack_set_seam_blend(DmMaterialStack* stack, uint32_t seam_blend_px);
+/* How steep the bumps are that height makes in the normal map: 8 in a new stack, 0 for a smooth surface, 256 at most.
+   It belongs to the stack, is saved with it and can be undone. Setting returns 0 when the strength is not a number. */
+float dm_mat_stack_height_strength(const DmMaterialStack* stack);
+int32_t dm_mat_stack_set_height_strength(DmMaterialStack* stack, float strength);
 int32_t dm_mat_stack_add_mask_face_group(DmMaterialStack* stack, uint32_t layer_id, int32_t group_id, float feather_px);
 uint32_t dm_mat_stack_displace_mesh(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, float strength, float midlevel);
 size_t dm_mat_stack_export_udim_tile_png(const DmMaterialStack* stack, uint32_t channel_code, uint32_t tile_u, uint32_t tile_v, uint8_t* out_ptr, size_t out_cap);
@@ -1142,22 +1473,68 @@ uint32_t dm_mesh_assign_face_group_from_selection(DmScene* scene, DmMeshId mesh_
 uint32_t dm_mesh_list_face_groups(const DmScene* scene, DmMeshId mesh_id, int32_t* out_ids, uint32_t* out_counts, uint32_t cap);
 uint32_t dm_mesh_select_face_group(DmScene* scene, DmMeshId mesh_id, int32_t group_id, uint32_t additive);
 int32_t dm_mesh_face_group_at_tri(const DmScene* scene, DmMeshId mesh_id, uint32_t tri_index);
+/* Counts the triangles of a face group, and writes the corners of at most max_tris of them to out_verts unless it is null: seven floats a corner, the position and then rgba. */
+uint32_t dm_mesh_face_group_fill(const DmScene* scene, DmMeshId mesh_id, int32_t group_id, const float* rgba, float* out_verts, uint32_t max_tris);
 uint32_t dm_mat_stack_paint_2d_udim(DmMaterialStack* stack, uint32_t layer_id, float u, float v, uint32_t channel_mask, float r, float g, float b, float metallic, float roughness, float height, float radius_uv, float strength, uint32_t falloff, uint32_t eraser, uint32_t paint_mask, float mask_value);
 uint32_t dm_mat_stack_reproject_strokes(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, uint32_t new_tile_w, uint32_t new_tile_h, uint32_t new_cols, uint32_t new_rows);
 int32_t dm_mat_stack_set_brush_emissive(DmMaterialStack* stack, float r, float g, float b);
 int32_t dm_mat_stack_set_brush_front_face(DmMaterialStack* stack, int32_t enabled, float nx, float ny, float nz);
+// The angle for dm_mat_stack_set_brush_alpha that points the top of the tip along (dx, dy, dz) for a dab at (x, y, z).
+float dm_mat_stack_brush_path_angle(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, float x, float y, float z, float dx, float dy, float dz, float radius);
 int32_t dm_mat_stack_set_brush_hardness(DmMaterialStack* stack, float hardness);
 int32_t dm_mat_stack_set_brush_symmetry_frame(DmMaterialStack* stack, float ox, float oy, float oz, uint32_t radial_count, uint32_t radial_axis);
+#define DM_USE_CACHED_BRUSH_STAMP 0xFFFFFFFFu
+int32_t dm_mat_stack_set_brush_material_maps(DmMaterialStack* stack, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 uint32_t dm_mat_stack_paint_3d_material_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, uint32_t channel_mask, float r, float g, float b, float a, float metallic, float roughness, float height, float radius, float strength, uint32_t falloff, uint32_t symmetry, float sym_ox, float sym_oy, float sym_oz, uint32_t radial_count, uint32_t radial_axis, uint32_t eraser, float tiling, uint32_t tex_w, uint32_t tex_h, const int32_t* base_argb, const int32_t* aorm_argb, const int32_t* emissive_argb);
 uint32_t dm_mat_stack_paint_mask_3d_ribbon(DmMaterialStack* stack, const DmScene* scene, DmMeshId mesh_id, uint32_t layer_id, const float* points_xyz, uint32_t point_count, float target_value, float radius, float strength, uint32_t falloff, uint32_t symmetry);
+/* As dm_mat_stack_pack_dirty_pbr. */
 int32_t dm_mat_stack_pack_dirty_pbr_tiles_argb_flipped(DmMaterialStack* stack, int32_t* out_base_argb, int32_t* out_aorm_argb, int32_t* out_normal_argb, int32_t* out_emissive_argb, uint32_t pixel_cap, int32_t full_repack, int32_t* out_rects_xywh, uint32_t max_rects, int32_t* out_channel_mask);
+uint64_t dm_mat_stack_memory(const DmMaterialStack* stack);
+// Frees all that can be computed again. The next use blends the texture anew.
+void dm_mat_stack_rest(DmMaterialStack* stack);
+void dm_mat_stack_set_history_budget(DmMaterialStack* stack, uint64_t bytes);
+// A small copy of the stack for showing edits while they are being made. The stack owns it: it is valid until the next call. NULL when none is needed; max_edge 0 frees it.
+DmMaterialStack* dm_mat_stack_live_preview(DmMaterialStack* stack, uint32_t max_edge, uint32_t* out_size);
 int32_t dm_mat_stack_pack_openpbr_lobes_argb_flipped(const DmMaterialStack* stack, int32_t* out_openpbr_argb, int32_t* out_base_argb, uint32_t pixel_cap, const int32_t* rects_xywh, uint32_t rect_count);
 uint8_t* dm_mat_stack_export_mtlx(const DmMaterialStack* stack, const char* material_name, size_t* out_len);
 uint8_t* dm_mesh_export_3mf(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, size_t* out_len);
 uint8_t* dm_mesh_export_3mf_with_mode(const DmScene* scene, DmMeshId mesh_id, const DmMaterialStack* stack, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 uint32_t dm_mat_stack_stroke_count(const DmMaterialStack* stack);
+/* How many times brighter the glow is than its exported pictures, from 1 on. */
+float dm_mat_stack_glow_strength(const DmMaterialStack* stack);
+float dm_mat_stack_baked_height_range(const DmMaterialStack* stack);
+void dm_mat_stack_set_normal_flip_green(DmMaterialStack* stack, uint32_t flip_green);
 int32_t dm_mat_stack_bake_from_highpoly(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, DmMeshId high_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green);
+int32_t dm_mat_stack_bake_matched(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, const DmMeshId* high_mesh_ids, uint32_t high_mesh_count, const DmMeshId* occluder_mesh_ids, uint32_t occluder_mesh_count, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green, uint32_t match_mode, uint32_t ao_self_occlusion);
+int32_t dm_mat_stack_bake_matched_with_cage(DmMaterialStack* stack, DmScene* scene, DmMeshId low_mesh_id, const DmMeshId* high_mesh_ids, uint32_t high_mesh_count, const DmMeshId* occluder_mesh_ids, uint32_t occluder_mesh_count, DmMeshId cage_mesh_id, float cage_extrusion, uint32_t ao_rays, uint32_t seam_dilation_px, uint32_t map_mask, uint32_t flip_green, uint32_t match_mode, uint32_t ao_self_occlusion);
 int32_t dm_mat_stack_has_baked_map(const DmMaterialStack* stack, uint32_t map_index);
+
+/* --- Layers that belong to one material of a mesh --- */
+/* Makes the layers belong to the faces with this material slot, or with slot -1 to the whole mesh. Every function that
+   takes a stack with its mesh then works on those faces alone, also where materials share UVs. A copy of the stack belongs
+   to the same slot. The slot is not part of the undo history, nor of a saved stack. */
+int32_t dm_mat_stack_set_material_slot(DmMaterialStack* stack, int32_t slot);
+/* The slot that the layers belong to, or -1. */
+int32_t dm_mat_stack_material_slot(const DmMaterialStack* stack);
+/* Like dm_mesh_raycast, through every material that the layers do not belong to. Triangles have the numbers of the mesh. */
+DmRayHit dm_mat_stack_raycast(DmMaterialStack* stack, DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
+/* The slot that a stroke along this ray is for, or -1 if it meets nothing: the chosen one where it lies in front or close
+   behind, as with a shell around a model, otherwise the one in front. chosen is -1 when none is. */
+int32_t dm_mesh_pick_material_slot(DmScene* scene, DmMeshId mesh_id, float ox, float oy, float oz, float dx, float dy, float dz, float t_max, int32_t chosen);
+/* These do for a mesh with several stacks what the functions with one stack do. Of the stacks, each either belongs to one
+   slot or to the whole mesh. For a remesh their sizes have to be whole multiples of the smallest one (status 5 otherwise). */
+int32_t dm_mesh_dynamesh_with_stacks(
+    DmScene* scene, DmMeshId mesh_id, float edge_length, uint32_t resolution, float project, uint32_t smooth_iterations,
+    uint32_t max_quads, DmMaterialStack* const* stacks, uint32_t stack_count, DmDynaMeshReport* out_report
+);
+int32_t dm_modifier_apply_with_stacks(DmScene* scene, DmMeshId mesh_id, uint32_t idx, DmMaterialStack* const* stacks, uint32_t stack_count, DmDynaMeshReport* out_report);
+uint32_t dm_mesh_displace_by_stacks(DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, float strength, float midlevel);
+uint8_t* dm_io_export_glb_scene_with_stacks(const DmScene* scene, DmMeshId mesh_id, const DmSkeleton* skel, DmMaterialStack* const* stacks, uint32_t stack_count, uint32_t texture_format, size_t* out_len);
+/* File `index` of a MaterialX document with an OpenPBR material for every material slot of the mesh: `<name>.mtlx` first, then
+   its textures, which belong in `folder` beside it (next to it when that is empty). The buffer holds the length of the path as
+   four little-endian bytes, the path in UTF-8, and then the file. NULL after the last one. */
+uint8_t* dm_io_export_material_file(const DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, const char* name, const char* folder, uint32_t index, size_t* out_len);
+uint8_t* dm_mesh_export_3mf_with_stacks(const DmScene* scene, DmMeshId mesh_id, DmMaterialStack* const* stacks, uint32_t stack_count, const char* model_name, uint32_t max_colors, float scale_to_mm, uint32_t max_subdiv, uint32_t paint_mode, size_t* out_len);
 
 /* --- 16-Core Procedural .dittomat Layer-Stack Evaluator with Bounded DAG Cache --- */
 typedef struct DmDittoMatEvaluator DmDittoMatEvaluator;
@@ -1256,7 +1633,7 @@ uint32_t dm_retopo_snap_relax(
     uint32_t iterations,
     uint32_t selected_only);
 
-/* Incremental Procedural Material Graph Evaluator (D3D-34, 46 Substance Designer nodes) */
+/* Incremental Procedural Material Graph Evaluator (D3D-34, node kinds 0 to 52) */
 typedef struct DmMatGraphRunner DmMatGraphRunner;
 
 typedef struct DmMatGraphNodeDesc {
@@ -1288,6 +1665,32 @@ int32_t dm_mat_graph_eval_sync(
     uint32_t* out_emissive_argb,
     uint32_t* out_normal_argb);
 
+/* A baked mesh map as linear RGBA floats, with row 0 at V = 0. */
+typedef struct DmMatGraphMeshMap {
+    uint32_t kind;
+    uint32_t width;
+    uint32_t height;
+    const float* rgba;
+} DmMatGraphMeshMap;
+
+/* Like dm_mat_graph_eval_sync, with function programs, mesh maps and a cancel flag that another thread may set.
+   Returns -2 when cancelled. */
+int32_t dm_mat_graph_eval(
+    DmMatGraphRunner* runner,
+    uint32_t size,
+    const DmMatGraphNodeDesc* nodes_ptr,
+    uint32_t node_count,
+    const int32_t* outputs_7,
+    const float* programs,
+    uint32_t program_len,
+    const DmMatGraphMeshMap* mesh_maps,
+    uint32_t mesh_map_count,
+    const int32_t* cancel,
+    uint32_t* out_base_argb,
+    uint32_t* out_aorm_argb,
+    uint32_t* out_emissive_argb,
+    uint32_t* out_normal_argb);
+
 /* Interactive Modeling & Snapping APIs (D3D-35) */
 DmEditResult dm_edit_knife_cut_polyline(
     DmScene* scene,
@@ -1305,6 +1708,17 @@ uint32_t dm_edit_vertex_slide(
     float gy,
     float gz,
     uint32_t clamp);
+/* What loop cuts and slides would draw. The mesh stays as it is. Each call writes up to max_lines lines and returns how many
+   there are, so out_lines may be NULL to ask for the number. */
+/* The edges that dm_edit_loop_cut_multi would add across faces, as [a.xyz, b.xyz]. None without start_edge or a selected edge. */
+uint32_t dm_preview_loop_cut(
+    DmScene* scene, uint64_t mesh_id, uint32_t start_edge, uint32_t cuts, float offset, float* out_lines, uint32_t max_lines);
+/* The selected edges and where a slide would put them, as [old_a.xyz, old_b.xyz, new_a.xyz, new_b.xyz]. */
+uint32_t dm_preview_edge_slide(
+    DmScene* scene, uint64_t mesh_id, float factor, uint32_t clamp, uint32_t even, float* out_lines, uint32_t max_lines);
+/* The edges at the selected vertices and where a slide would put them, laid out the same way. */
+uint32_t dm_preview_vertex_slide(
+    DmScene* scene, uint64_t mesh_id, float factor, float gx, float gy, float gz, uint32_t clamp, float* out_lines, uint32_t max_lines);
 DmEditResult dm_edit_bridge_selected_loops(DmScene* scene, uint64_t mesh_id, uint32_t segments);
 uint32_t dm_snap_query(
     const DmScene* scene,
@@ -1487,6 +1901,30 @@ int32_t dm_mat_stack_pack_custom_channel_argb_flipped(
     const char* name,
     int32_t* out_argb,
     uint32_t pixel_cap);
+
+/* Generalized Active Symmetry Ops (Planar multi-plane + Rotational + Origin) */
+DmEditResult dm_edit_symmetrize_ex(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t axis_mask,
+    uint32_t radial_axis,
+    uint32_t radial_count,
+    float ox,
+    float oy,
+    float oz,
+    float weld_threshold);
+uint32_t dm_mesh_snap_to_symmetry_ex(
+    DmScene* scene,
+    DmMeshId mesh_id,
+    uint32_t axis_mask,
+    uint32_t radial_axis,
+    uint32_t radial_count,
+    float ox,
+    float oy,
+    float oz,
+    float threshold,
+    float factor,
+    uint32_t pos_to_neg);
 
 #ifdef __cplusplus
 }

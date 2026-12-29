@@ -6,17 +6,21 @@ use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
 use crate::boolean::{self, BooleanOp};
 use crate::cad_bridge::{self, CadFaceRef};
 use crate::decimate;
-use crate::dirty::{DirtyRange, DirtyTracker};
+use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::edit::{self, EditResult};
 use crate::edit_advanced;
+use crate::edit_history::MeshExtras;
 use crate::edit_b5::{self, MiterMode, TriangulateMethod};
 use crate::edit_b5_ext::{self, CustomNormalOp};
+use crate::edit_preview;
 use crate::paint::{self, GradientKind, PaintBlendMode, PaintBrushParams, UdimTextureSet};
 use crate::sculpt_b5_ext::{self, BrushTextureStamp, SculptPivotMode, VdmStamp};
 use crate::uv_ext::{self, UvAlignMode, UvDistortion, UvSculptBrush};
 use crate::weight_paint::{self, WeightBlendMode, WeightBrushParams};
 use crate::edit_ops;
+use crate::face_sets;
 use crate::geometry::GeometryStore;
+use crate::mesh_delta::{DyntopoShadow, MeshDelta};
 use crate::modifiers::ModifierStack;
 use crate::multires::MultiresStack;
 use crate::pbvh::{Pbvh, RayHit};
@@ -31,6 +35,7 @@ use crate::sculpt_filters::{self, AutoMaskFlags, ClothForceKind, ColorFilterKind
 use crate::sculpt_layers::{self, MeshAudit, SculptLayerStack};
 use crate::shapekeys::ShapeKeyStack;
 use crate::skin::SkinData;
+use crate::skin_rest::Palette;
 use crate::subdiv;
 use crate::topology::HalfEdgeMesh;
 use crate::undo::{UndoEntry, UndoStack};
@@ -58,6 +63,9 @@ pub struct Mesh {
     pub name: String,
     pub mode: MeshMode,
     pub transform: [f32; 16], // Column-major 4x4 local-to-world matrix
+    /// For a mesh made from settings, such as a curve or a node graph, how it was moved as a whole since. Moves are in the
+    /// vertices, so a mesh made again from changed settings needs this to come back to its place.
+    pub placement: Option<[f32; 16]>,
     pub visible: bool,
     pub geom: GeometryStore,
     pub topo: Option<HalfEdgeMesh>,
@@ -66,19 +74,94 @@ pub struct Mesh {
     pub ray_bvh: RayBvh,
     pub stroke: SculptStroke,
     pub pending_dyntopo_undo: bool,
+    /// The mesh as the last stroke left it, which the next dynamic topology stroke takes as its
+    /// starting state for undo. Only the focused refine keeps one.
+    pub dyntopo_shadow: Option<Box<DyntopoShadow>>,
+    /// Set when undoing or redoing a topology-changing stroke dropped the spatial index: the
+    /// counts of vertices and triangle corners right after it. While the mesh stays in sculpt mode
+    /// with those counts, it has the vertex numbers the index was built on before, and building
+    /// the index again keeps them. The change counters cannot tell this: sending the mesh to the
+    /// graphics card after such a step raises them.
+    pub(crate) numbers_indexed: Option<(usize, usize)>,
+    /// What the last remesh leaves for the next one to redo only what changed.
+    pub dyna_state: Option<Box<crate::dynamesh::DynaState>>,
     pub stroke_runner: StrokeRunner,
     pub multires: MultiresStack,
     pub sculpt_layers: SculptLayerStack,
     pub shape_keys: ShapeKeyStack,
     pub modifiers: ModifierStack,
     pub skin: SkinData,
+    /// The shape of the mesh while a clip is shown on it.
+    pub(crate) before_clip: Option<Box<crate::clips::ShapeBeforeClip>>,
+    /// The weights of a bone as colours, which are drawn in place of the mesh's own and belong to no file or step.
+    pub(crate) weight_colors: Option<Vec<[f32; 4]>>,
+    /// Bone group currently represented in `weight_colors`, when synced via `show_weight_preview`.
+    weight_preview_group: Option<u16>,
+    /// Set when a whole-mesh weight or history edit invalidates `weight_colors`.
+    weight_preview_dirty: bool,
+    /// Whether the mesh is drawn without its own colours. Belongs to no file or step.
+    colors_hidden: bool,
     pub dirty: DirtyTracker,
     pub undo: UndoStack,
+    /// The mesh as the edit in progress found it, between `begin_edit` and `end_edit`.
+    pub(crate) open_edit: Option<Box<crate::edit_history::OpenEdit>>,
+    /// Whether the mesh had creases when the stroke began.
+    stroke_found_creases: bool,
     pub material_names: Vec<String>,
+    /// The material slots that show only the fronts of their faces.
+    pub hidden_backs: crate::hidden_backs::HiddenBacks,
+    /// The objects of the file that this mesh was read from, if it had several.
+    pub imported_parts: Vec<crate::io_scene::ImportedPart>,
+    /// What that file says about the materials.
+    pub imported_materials: crate::io_scene::ImportedMaterials,
     pub transform_session: crate::viewport::EditTransformSession,
     pub edit_overlay: crate::viewport::EditOverlayCache,
     pub surface_cache: crate::viewport::SurfaceRenderCache,
+    /// What [`Mesh::take_surface_upload`] last handed out.
+    pub(crate) surface_upload: crate::surface_upload::SurfaceUpload,
     pub uv_overlay: crate::viewport::UvOverlayCache,
+    /// What of the selection was made in the UV view.
+    pub(crate) uv_pick: crate::viewport::uv_elements::UvPick,
+}
+
+/// Saves the mesh for undo right before a dynamic topology step changes it for the first time in a
+/// stroke, or outside a stroke.
+#[allow(clippy::too_many_arguments)]
+fn save_for_dyntopo_undo(
+    label: &'static str,
+    stroke: &mut SculptStroke,
+    undo: &mut UndoStack,
+    pending: &mut bool,
+    shadow: &mut Option<Box<DyntopoShadow>>,
+    geom: &GeometryStore,
+    topo: &Option<HalfEdgeMesh>,
+    attrs: &AttributeStore,
+) {
+    if stroke.active {
+        if stroke.dyntopo_snapshot_pushed {
+            return;
+        }
+        // The copy kept from the last stroke is the mesh as this stroke found it. Without one, the
+        // mesh is copied and the vertices this stroke already moved are put back.
+        let kept = if stroke.shadow_matches { shadow.take() } else { None };
+        let (snap_geom, snap_attrs) = match kept {
+            Some(kept) => {
+                let kept = *kept;
+                (kept.geom, kept.attrs)
+            }
+            None => {
+                let mut snap_geom = geom.clone_for_undo();
+                stroke.restore_saved_pos_leaves_into(&mut snap_geom);
+                (snap_geom, attrs.clone_for_undo())
+            }
+        };
+        undo.push(UndoEntry::FullSnapshot { label, geom: snap_geom, topo: topo.clone(), attrs: snap_attrs });
+        stroke.dyntopo_snapshot_pushed = true;
+        stroke.dyntopo_snapshot_at = undo.undo_len();
+    } else if !*pending {
+        undo.push(UndoEntry::FullSnapshot { label, geom: geom.clone_for_undo(), topo: topo.clone(), attrs: attrs.clone_for_undo() });
+        *pending = true;
+    }
 }
 
 impl Clone for Mesh {
@@ -87,6 +170,7 @@ impl Clone for Mesh {
             name: self.name.clone(),
             mode: self.mode,
             transform: self.transform,
+            placement: self.placement,
             visible: self.visible,
             geom: self.geom.clone(),
             topo: self.topo.clone(),
@@ -95,19 +179,34 @@ impl Clone for Mesh {
             ray_bvh: RayBvh::default(),
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
+            dyntopo_shadow: None,
+            numbers_indexed: None,
+            dyna_state: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: self.multires.clone(),
             sculpt_layers: self.sculpt_layers.clone(),
             shape_keys: self.shape_keys.clone(),
             modifiers: self.modifiers.clone(),
             skin: self.skin.clone(),
+            before_clip: self.before_clip.clone(),
+            weight_colors: None,
+            weight_preview_group: None,
+            weight_preview_dirty: false,
+            colors_hidden: self.colors_hidden,
             dirty: DirtyTracker::default(),
             undo: UndoStack::default(),
+            open_edit: None,
+            stroke_found_creases: false,
             material_names: self.material_names.clone(),
+            hidden_backs: self.hidden_backs.clone(),
+            imported_parts: self.imported_parts.clone(),
+            imported_materials: self.imported_materials.clone(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            surface_upload: Default::default(),
             uv_overlay: crate::viewport::UvOverlayCache::default(),
+            uv_pick: Default::default(),
         }
     }
 }
@@ -146,6 +245,7 @@ impl Mesh {
             name: name.into(),
             mode: MeshMode::Object,
             transform: Self::IDENTITY_MAT4,
+            placement: None,
             visible: true,
             geom,
             topo,
@@ -154,19 +254,34 @@ impl Mesh {
             ray_bvh: RayBvh::new(),
             stroke: SculptStroke::default(),
             pending_dyntopo_undo: false,
+            dyntopo_shadow: None,
+            numbers_indexed: None,
+            dyna_state: None,
             stroke_runner: StrokeRunner::new(StrokeConfig::default()),
             multires: MultiresStack::default(),
             sculpt_layers: SculptLayerStack::default(),
             shape_keys: ShapeKeyStack::default(),
             modifiers: ModifierStack::default(),
             skin: SkinData::default(),
+            before_clip: None,
+            weight_colors: None,
+            weight_preview_group: None,
+            weight_preview_dirty: false,
+            colors_hidden: false,
             dirty,
             undo: UndoStack::default(),
+            open_edit: None,
+            stroke_found_creases: false,
             material_names: Vec::new(),
+            hidden_backs: Default::default(),
+            imported_parts: Vec::new(),
+            imported_materials: Default::default(),
             transform_session: crate::viewport::EditTransformSession::default(),
             edit_overlay: crate::viewport::EditOverlayCache::default(),
             surface_cache: crate::viewport::SurfaceRenderCache::default(),
+            surface_upload: Default::default(),
             uv_overlay: crate::viewport::UvOverlayCache::default(),
+            uv_pick: Default::default(),
         }
     }
 
@@ -232,31 +347,95 @@ impl Mesh {
         Self::from_parts(name, geom, None)
     }
 
+    /// Sizes the attributes to the elements of the mesh. Values held per triangle corner stay as they are:
+    /// the topology counts its corners otherwise.
+    pub fn fit_attributes(&mut self) {
+        let Some(topo) = &self.topo else { return };
+        let corners = self.geom.tri_indices.len();
+        let kept: Vec<_> = self
+            .attrs
+            .columns
+            .extract_if(.., |(domain, _), column| *domain == AttrDomain::Corner && column.len() == corners)
+            .collect();
+        self.attrs.resize_domains(self.geom.vertex_count(), topo.total_edge_slots(), topo.total_face_slots(), corners.max(topo.total_corner_slots()));
+        self.attrs.columns.extend(kept);
+    }
+
     /// Ensures the compact Half-Edge + Radial topology is materialized (lazy promotion for Edit Mode).
     /// Preserves quad & n-gon faces recorded in `geom.tri_to_face` instead of shattering them into triangles!
     pub fn ensure_topology(&mut self) -> &mut HalfEdgeMesh {
         if self.topo.is_none() {
-            let t = if let Some((offsets, verts)) = reconstruct_polygons_from_tri_to_face(&self.geom) {
-                HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &offsets, &verts)
+            let untouched_edit = self.open_edit_is_untouched();
+            let t = if let Some(faces) = PolygonFaces::of(&self.geom) {
+                let t = HalfEdgeMesh::from_polygons(self.geom.vertex_count(), &faces.offsets, &faces.verts);
+                self.renumber_faces(faces.tri_to_face, &faces.old_ids);
+                t
             } else {
+                if self.geom.tri_to_face.len() == self.geom.tri_count() {
+                    let old_ids = self.geom.tri_to_face.clone();
+                    self.renumber_faces((0..old_ids.len() as u32).collect(), &old_ids);
+                }
                 HalfEdgeMesh::from_triangles(self.geom.vertex_count(), &self.geom.tri_indices)
             };
-            self.attrs.resize_domains(
-                self.geom.vertex_count(),
-                t.total_edge_slots(),
-                t.total_face_slots(),
-                self.geom.tri_indices.len().max(t.total_corner_slots()),
-            );
             self.topo = Some(t);
+            self.fit_attributes();
+            if untouched_edit {
+                self.renew_open_edit();
+            }
         }
         self.topo.as_mut().unwrap()
     }
 
+    /// A copy of the shape and attributes with a topology, if this mesh has faces that only their numbers tell from triangles.
+    pub(crate) fn with_polygons(&self) -> Option<Self> {
+        if self.topo.is_some() {
+            return None;
+        }
+        PolygonFaces::of(&self.geom)?;
+        let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), None);
+        copy.attrs = self.attrs.clone();
+        copy.transform = self.transform;
+        copy.visible = self.visible;
+        copy.mode = self.mode;
+        copy.material_names = self.material_names.clone();
+        copy.hidden_backs = self.hidden_backs.clone();
+        copy.ensure_topology();
+        Some(copy)
+    }
+
+    /// Gives the triangles the face numbers of a topology that is being built, and moves what the
+    /// faces carry along: dynamic topology leaves gaps in the numbers and breaks up faces, while a
+    /// topology numbers its faces without gaps.
+    fn renumber_faces(&mut self, tri_to_face: Vec<u32>, old_ids: &[u32]) {
+        if self.geom.tri_to_face == tri_to_face {
+            return;
+        }
+        self.keep_history_across_renumbering(UndoStack::next_names_faces);
+        self.geom.tri_to_face = tri_to_face;
+        self.attrs.permute_faces(old_ids);
+        self.dyntopo_shadow = None;
+    }
+
     /// Ensures the Morton-sorted spatial PBVH is built and ready for sculpting or raycasting.
     /// When multiresolution is active, preserves hierarchical vertex indexing (`morton_reorder = false`).
+    /// Sculpt layers, shape keys and the rest pose of a skin hold a value per vertex too, so the numbers stay with them as well.
     pub fn ensure_pbvh(&mut self, morton_reorder: bool) {
         if !self.pbvh.valid {
-            let do_morton = morton_reorder && !self.multires.is_active();
+            // A mesh that the history just gave back was sorted when the index was last built on
+            // it, and its leaves are the ranges of vertices they were then. Sorting it again would
+            // gain nothing and would cost the sort and the whole copies that keep the history right.
+            let keeps_numbers = self.has_indexed_numbers();
+            self.numbers_indexed = None;
+            let do_morton = morton_reorder
+                && !self.multires.is_active()
+                && !self.sculpt_layers.is_active()
+                && !self.shape_keys.is_active()
+                && self.skin.rest_px.is_empty()
+                && !keeps_numbers;
+            let untouched_edit = do_morton && self.open_edit_is_untouched();
+            if do_morton && !self.stroke.active {
+                self.keep_history_across_renumbering(UndoStack::next_names_vertices);
+            }
             self.pbvh.build(
                 &mut self.geom,
                 self.topo.as_mut(),
@@ -265,9 +444,41 @@ impl Mesh {
             );
             if do_morton {
                 self.ray_bvh.invalidate();
+                self.weight_preview_dirty = true;
                 self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
             }
+            if untouched_edit {
+                self.renew_open_edit();
+            }
         }
+    }
+
+    /// Building the spatial index renumbers the vertices, and no step of the history records
+    /// that. A step that puts back positions or parts of arrays names vertices by the numbers they
+    /// had, and would put them on other vertices afterwards. So the step next to undo and the step
+    /// next to redo each become a whole copy of the mesh on their far side: the mesh takes that step
+    /// for real, is copied, and comes back. The steps beyond them follow from those copies.
+    fn keep_history_across_renumbering(&mut self, names_numbers: fn(&UndoStack, bool) -> bool) {
+        self.undo.forget_cleared();
+        // Every step taken below is taken back, so an index of the mesh stays right.
+        let pbvh = std::mem::take(&mut self.pbvh);
+        for redo in [false, true] {
+            if !names_numbers(&self.undo, redo) {
+                continue;
+            }
+            let step = |mesh: &mut Self, redo: bool| {
+                let (geom, topo, attrs, pbvh, dirty) = (&mut mesh.geom, &mut mesh.topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty);
+                if redo { mesh.undo.redo(geom, topo, attrs, pbvh, dirty) } else { mesh.undo.undo(geom, topo, attrs, pbvh, dirty) }
+            };
+            if !step(self, redo) {
+                continue;
+            }
+            let far_side = (self.geom.clone_for_undo(), self.topo.clone(), self.attrs.clone_for_undo());
+            step(self, !redo);
+            self.undo.replace_next_with_snapshot(redo, far_side.0, far_side.1, far_side.2);
+        }
+        self.pbvh = pbvh;
+        self.ray_bvh.invalidate();
     }
 
     /// Switches editing mode, lazily preparing the required acceleration structure.
@@ -275,7 +486,12 @@ impl Mesh {
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
+        let came_from = self.mode;
         self.mode = mode;
+        if mode != MeshMode::Sculpt {
+            self.dyntopo_shadow = None;
+            self.numbers_indexed = None;
+        }
         match mode {
             MeshMode::Edit => {
                 self.ensure_topology();
@@ -283,7 +499,14 @@ impl Mesh {
             }
             MeshMode::Sculpt | MeshMode::Paint | MeshMode::WeightPaint => {
                 self.ensure_pbvh(true);
-                self.geom.ensure_vert_tris();
+                // The table of triangles around vertices makes plain brush steps faster, and a
+                // dynamic topology step puts it out of date. The app sets sculpt mode before every
+                // stroke: a mesh that is in sculpt mode already must not pay for the whole table
+                // there, since a dynamic topology stroke never reads it. Brushes that need it build
+                // it, the others work without it, and the end of a plain stroke builds it.
+                if !(mode == MeshMode::Sculpt && came_from == MeshMode::Sculpt) {
+                    self.geom.ensure_vert_tris();
+                }
             }
             MeshMode::Object | MeshMode::UvEdit => {}
         }
@@ -302,15 +525,25 @@ impl Mesh {
         }
     }
 
+    /// The first face that a ray meets and that shows from there: see [`Self::hidden_backs`].
     pub fn raycast(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
         if (self.mode == MeshMode::Sculpt || self.stroke.active)
             && self.pbvh.valid
             && !self.pbvh.leaves.is_empty()
         {
-            return self.pbvh.raycast(&self.geom, origin, dir, t_max);
+            return self.hidden_backs.first_shown(&self.geom, &self.attrs, origin, dir, t_max, |from, t_max| {
+                self.pbvh.raycast(&self.geom, from, dir, t_max)
+            });
         }
         self.ensure_ray_bvh();
-        self.ray_bvh.raycast(&self.geom, origin, dir, t_max)
+        self.raycast_shown(origin, dir, t_max)
+    }
+
+    /// As [`Self::raycast`], with the tree as it is.
+    pub(crate) fn raycast_shown(&self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<RayHit> {
+        self.hidden_backs.first_shown(&self.geom, &self.attrs, origin, dir, t_max, |from, t_max| {
+            self.ray_bvh.raycast(&self.geom, from, dir, t_max)
+        })
     }
 
     // --- Sculpting ---
@@ -318,9 +551,21 @@ impl Mesh {
     pub fn begin_sculpt_stroke(&mut self, kind: BrushKind, start_center: [f32; 3]) {
         self.ensure_pbvh(true);
         self.stroke.begin(kind, start_center);
+        self.stroke_found_creases = !self.shades_smooth();
         if self.pending_dyntopo_undo {
             self.stroke.dyntopo_snapshot_pushed = true;
+            self.stroke.dyntopo_snapshot_at = self.undo.undo_len();
             self.pending_dyntopo_undo = false;
+        }
+        self.stroke.shadow_matches =
+            self.dyntopo_shadow.as_ref().is_some_and(|shadow| shadow.matches(&self.geom, &self.dirty));
+        // In this crate's tests, a copy that the counters call up to date is compared in full.
+        #[cfg(test)]
+        if let Some(shadow) = self.dyntopo_shadow.as_ref().filter(|_| self.stroke.shadow_matches) {
+            assert!(
+                crate::mesh_delta::same_mesh_state(&self.geom, &self.attrs, &shadow.geom, &shadow.attrs),
+                "the copy kept for dynamic topology undo differs from the mesh though nothing was marked changed"
+            );
         }
     }
 
@@ -330,8 +575,8 @@ impl Mesh {
         normal_hint: [f32; 3],
         params: BrushParams,
     ) -> DabResult {
-        if params.kind == BrushKind::Simplify {
-            return self.apply_simplify_dab(center, params);
+        if matches!(params.kind, BrushKind::Simplify | BrushKind::Remesh) {
+            return self.apply_detail_dab(center, params);
         }
         self.ensure_pbvh(true);
         let r = self.stroke.apply_dab(
@@ -356,8 +601,8 @@ impl Mesh {
         params: BrushParams,
         spacing_ratio: f32,
     ) -> DabResult {
-        if params.kind == BrushKind::Simplify {
-            return self.apply_simplify_dab(target_center, params);
+        if matches!(params.kind, BrushKind::Simplify | BrushKind::Remesh) {
+            return self.apply_detail_dab(target_center, params);
         }
         self.ensure_pbvh(true);
         let r = self.stroke.stroke_to(
@@ -376,11 +621,77 @@ impl Mesh {
         r
     }
 
+    /// Replaces the whole-mesh snapshot that a dynamic topology stroke left on top of the undo stack
+    /// by the parts of it that differ from the mesh, and keeps the snapshot, made equal to the mesh,
+    /// as the starting state of the next such stroke.
+    fn keep_what_the_stroke_changed(&mut self) {
+        let Some((label, mut then_geom, then_topo, mut then_attrs)) = self.undo.take_last_snapshot() else {
+            return;
+        };
+        #[cfg(test)]
+        let then = (then_geom.clone(), then_topo.clone(), then_attrs.clone());
+        let delta = MeshDelta::between(&self.geom, &self.attrs, &then_geom, &then_attrs, then_topo);
+        delta.sync(&self.geom, &self.attrs, &mut then_geom, &mut then_attrs);
+        // In this crate's tests every stroke is undone and redone on a copy, and compared with the
+        // snapshot that the delta stands for.
+        #[cfg(test)]
+        {
+            use crate::mesh_delta::same_mesh_state;
+            assert!(same_mesh_state(&self.geom, &self.attrs, &then_geom, &then_attrs), "the kept copy must equal the mesh");
+            let (mut geom, mut topo, mut attrs) = (self.geom.clone(), self.topo.clone(), self.attrs.clone());
+            let mut delta = delta.clone();
+            delta.swap(&mut geom, &mut topo, &mut attrs);
+            assert!(same_mesh_state(&geom, &attrs, &then.0, &then.2), "undoing the delta must give the snapshot");
+            assert_eq!(topo.is_some(), then.1.is_some(), "with its half-edge topology");
+            delta.swap(&mut geom, &mut topo, &mut attrs);
+            assert!(same_mesh_state(&geom, &attrs, &self.geom, &self.attrs), "redoing it must give the mesh back");
+        }
+        self.undo.put_back(UndoEntry::MeshDelta { label, delta: Box::new(delta) });
+        // Packing the vertices the stroke added counts as a change. It is done here, before the
+        // counters are read, so that the next frame's packing leaves them alone.
+        self.sync_moonshine_render_buffer();
+        self.dyntopo_shadow = Some(Box::new(DyntopoShadow::new(then_geom, then_attrs, &self.dirty)));
+    }
+
     pub fn end_sculpt_stroke(&mut self) {
         self.pending_dyntopo_undo = false;
+        let was_active = self.stroke.active;
+        let steps_before = self.undo.position();
+        let changed_topology = was_active && self.stroke.dyntopo_snapshot_pushed;
+        let snapshot_at = if changed_topology { self.stroke.dyntopo_snapshot_at } else { 0 };
+        if self.stroke.kind == Some(BrushKind::FaceSet) {
+            self.note_attributes_changed();
+        }
         self.stroke.end(&mut self.undo);
+        let recorded_layer = self.sculpt_layers.active_layer.filter(|_| was_active && self.sculpt_layers.is_active());
+        if remesh::dyntopo_refine() == remesh::DyntopoRefine::Focused {
+            if snapshot_at != 0 && self.undo.undo_len() == snapshot_at {
+                self.keep_what_the_stroke_changed();
+            } else if was_active && self.dyntopo_shadow.is_some() {
+                self.sync_moonshine_render_buffer();
+                let keep = self.dyntopo_shadow.as_mut().is_some_and(|shadow| shadow.refresh(&self.geom, &self.attrs, &self.dirty));
+                if !keep {
+                    self.dyntopo_shadow = None;
+                }
+            }
+        } else {
+            self.dyntopo_shadow = None;
+        }
+        if self.undo.position() != steps_before {
+            self.undo.note_layer(recorded_layer);
+        }
+        if self.stroke_found_creases && self.shades_smooth() && (changed_topology || self.undo.position() != steps_before) {
+            self.undo.note_smoothed();
+        }
+        self.stroke_found_creases = false;
         if self.multires.is_active() {
             self.multires.sync_from_active_geom(&self.geom);
+        }
+        // A plain stroke that had to work without the table of triangles around vertices builds it
+        // now that the pen is lifted, for the strokes after it. A stroke that changed the topology
+        // leaves it alone: the next such stroke would only put it out of date again.
+        if was_active && !changed_topology && self.mode == MeshMode::Sculpt {
+            self.geom.ensure_vert_tris();
         }
     }
 
@@ -427,64 +738,136 @@ impl Mesh {
 
     // --- Remeshing, Dyntopo, Decimation & Multiresolution ---
 
+    /// Rebuilds the mesh as even quads of about `voxel_size`. Runs the engine that
+    /// [`crate::dynamesh::remesh_engine`] names.
     pub fn voxel_remesh(&mut self, voxel_size: f32, smooth_iterations: u32) -> EditResult {
-        remesh::voxel_remesh(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-            Some(&mut self.undo),
-            voxel_size,
-            smooth_iterations,
-        )
+        if crate::dynamesh::remesh_engine() == crate::dynamesh::RemeshEngine::Rays {
+            let params = crate::dynamesh::DynaMeshParams {
+                size: crate::dynamesh::DynaSize::EdgeLength(voxel_size),
+                smooth_iterations,
+                ..Default::default()
+            };
+            return match self.dynamesh(&params, None) {
+                Ok(report) => report.result,
+                Err(_) => crate::dynamesh::unchanged(&self.geom, &self.topo),
+            };
+        }
+        self.with_layers_following(|mesh| {
+            let generation = mesh.dirty.topology_generation;
+            let (geom, topo, attrs, pbvh, dirty) = (&mut mesh.geom, &mut mesh.topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty);
+            let result = remesh::voxel_remesh(geom, topo, attrs, pbvh, dirty, Some(&mut mesh.undo), voxel_size, smooth_iterations);
+            mesh.ray_bvh.invalidate();
+            let same = mesh.dirty.topology_generation == generation;
+            (result, if same { crate::dynamesh::Outcome::Same } else { crate::dynamesh::Outcome::New })
+        })
     }
 
-    fn apply_simplify_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
-        if !self.pbvh.valid && self.geom.tri_count() >= 512 {
-            self.ensure_pbvh(true);
+    /// Rebuilds the mesh as even quads on a lattice fixed in space. One undo step. On an error the
+    /// mesh is untouched.
+    pub fn dynamesh(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        self.dynamesh_with_layers(params, job, &mut [])
+    }
+
+    /// [`Self::dynamesh`] that also gives the mesh a new UV layout and moves the painted layers of
+    /// `paint` to it. That is one step of the stack's own history, to be undone together with the
+    /// remesh.
+    pub fn dynamesh_painted(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: &mut crate::material_layers::MaterialLayerStack,
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        self.dynamesh_with_stacks(params, job, &mut [crate::slot_part::SlotPaint { slot: None, stack: paint }])
+    }
+
+    /// [`Self::dynamesh_painted`] for a mesh with several sets of layers. All move to the same new UV layout.
+    pub fn dynamesh_with_stacks(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: &mut [crate::slot_part::SlotPaint],
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        let report = self.dynamesh_with_layers(params, job, paint)?;
+        if report.paint.transferred {
+            for layers in paint {
+                layers.on_surface(self, |stack, mesh| {
+                    stack.sync_uv_gutter(mesh);
+                    stack.bake_mesh_maps_again(mesh);
+                });
+            }
         }
-        let target_edge = if params.secondary > 1e-4 {
+        Ok(report)
+    }
+
+    fn dynamesh_with_layers(
+        &mut self,
+        params: &crate::dynamesh::DynaMeshParams,
+        job: Option<&crate::dynamesh::JobControl>,
+        paint: &mut [crate::slot_part::SlotPaint],
+    ) -> Result<crate::dynamesh::DynaMeshReport, crate::dynamesh::DynaMeshError> {
+        self.with_layers_following(|mesh| {
+            let done = crate::dynamesh::dynamesh_painted(
+                &mut mesh.geom,
+                &mut mesh.topo,
+                &mut mesh.attrs,
+                &mut mesh.pbvh,
+                &mut mesh.dirty,
+                Some(&mut mesh.undo),
+                Some(&mut mesh.dyna_state),
+                params,
+                job,
+                paint,
+            );
+            let same = done.as_ref().map_or(true, |report| report.incremental && report.redone == [0; 3]);
+            if done.is_ok() {
+                mesh.ray_bvh.invalidate();
+            }
+            (done, if same { crate::dynamesh::Outcome::Same } else { crate::dynamesh::Outcome::New })
+        })
+    }
+
+    /// Whether something beside the attributes holds a value for each vertex: multires levels, sculpt
+    /// layers or shape keys. Dynamic topology would leave those behind, so it does not run on the mesh.
+    pub fn keeps_topology(&self) -> bool {
+        self.multires.fits(&self.geom)
+            || self.sculpt_layers.fits(&self.geom)
+            || (!self.shape_keys.keys.is_empty() && self.shape_keys.basis_px.len() == self.geom.vertex_count())
+    }
+
+    /// A dab of a brush that changes only the detail: Simplify or Remesh, on every side of the symmetry.
+    fn apply_detail_dab(&mut self, center: [f32; 3], params: BrushParams) -> DabResult {
+        if self.keeps_topology() {
+            return DabResult::default();
+        }
+        let target_edge = if params.secondary > 0.0 {
             params.secondary
         } else {
             (params.radius * (0.25 + 0.35 * params.strength.clamp(0.05, 1.0))).max(0.02)
         };
-        let undo = &mut self.undo;
-        let stroke = &mut self.stroke;
-        let pending_dyntopo = &mut self.pending_dyntopo_undo;
-        let ops = remesh::dyntopo_simplify_in_sphere_with_hook(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-            center,
-            params.radius,
-            target_edge,
-            |g, t, a| {
-                if stroke.active {
-                    if !stroke.dyntopo_snapshot_pushed {
-                        let mut snap_geom = g.clone();
-                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
-                        undo.push(UndoEntry::FullSnapshot {
-                            label: "Simplify Stroke",
-                            geom: snap_geom,
-                            topo: t.clone(),
-                            attrs: a.clone(),
-                        });
-                        stroke.dyntopo_snapshot_pushed = true;
-                    }
-                } else if !*pending_dyntopo {
-                    undo.push(UndoEntry::FullSnapshot {
-                        label: "Simplify Stroke",
-                        geom: g.clone(),
-                        topo: t.clone(),
-                        attrs: a.clone(),
-                    });
-                    *pending_dyntopo = true;
-                }
-            },
-        );
+        let mut ops = 0;
+        for center in crate::sculpt::symmetry_centers(&params, self.stroke.sym_origin, center) {
+            if !self.pbvh.valid && self.geom.tri_count() >= 512 {
+                self.ensure_pbvh(true);
+            }
+            let undo = &mut self.undo;
+            let stroke = &mut self.stroke;
+            let pending_dyntopo = &mut self.pending_dyntopo_undo;
+            let shadow = &mut self.dyntopo_shadow;
+            let (geom, topo, attrs, pbvh, dirty) = (&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty);
+            ops += if params.kind == BrushKind::Remesh {
+                remesh::dyntopo_remesh_in_sphere_with_hook(geom, topo, attrs, pbvh, dirty, center, params.radius, target_edge, |g, t, a| {
+                    save_for_dyntopo_undo("Remesh Stroke", stroke, undo, pending_dyntopo, shadow, g, t, a);
+                })
+            } else {
+                remesh::dyntopo_simplify_in_sphere_with_hook(geom, topo, attrs, pbvh, dirty, center, params.radius, target_edge, |g, t, a| {
+                    save_for_dyntopo_undo("Simplify Stroke", stroke, undo, pending_dyntopo, shadow, g, t, a);
+                })
+            };
+        }
         if ops > 0 {
             self.ray_bvh.invalidate();
             self.stroke.on_topology_changed();
@@ -496,6 +879,19 @@ impl Mesh {
     }
 
     pub fn dyntopo_refine_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
+        self.dyntopo_in_sphere(center, radius, detail_size, true)
+    }
+
+    /// Cuts the triangles inside the sphere down to `detail_size` as a stroke goes, and leaves a mesh that
+    /// is finer than that as fine as it is.
+    pub fn dyntopo_raise_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32) -> u32 {
+        self.dyntopo_in_sphere(center, radius, detail_size, false)
+    }
+
+    fn dyntopo_in_sphere(&mut self, center: [f32; 3], radius: f32, detail_size: f32, coarsens: bool) -> u32 {
+        if self.keeps_topology() {
+            return 0;
+        }
         if !self.pbvh.valid && self.geom.tri_count() >= 512 {
             self.ensure_pbvh(true);
         }
@@ -503,6 +899,7 @@ impl Mesh {
         let undo = &mut self.undo;
         let stroke = &mut self.stroke;
         let pending_dyntopo = &mut self.pending_dyntopo_undo;
+        let shadow = &mut self.dyntopo_shadow;
         let ops = remesh::dyntopo_refine_in_sphere_with_hook(
             &mut self.geom,
             &mut self.topo,
@@ -512,29 +909,8 @@ impl Mesh {
             center,
             radius,
             detail_size,
-            |g, t, a| {
-                if stroke.active {
-                    if !stroke.dyntopo_snapshot_pushed {
-                        let mut snap_geom = g.clone();
-                        stroke.restore_saved_pos_leaves_into(&mut snap_geom);
-                        undo.push(UndoEntry::FullSnapshot {
-                            label: "Sculpt Stroke",
-                            geom: snap_geom,
-                            topo: t.clone(),
-                            attrs: a.clone(),
-                        });
-                        stroke.dyntopo_snapshot_pushed = true;
-                    }
-                } else if !*pending_dyntopo {
-                    undo.push(UndoEntry::FullSnapshot {
-                        label: "Sculpt Stroke",
-                        geom: g.clone(),
-                        topo: t.clone(),
-                        attrs: a.clone(),
-                    });
-                    *pending_dyntopo = true;
-                }
-            },
+            coarsens,
+            |g, t, a| save_for_dyntopo_undo("Sculpt Stroke", stroke, undo, pending_dyntopo, shadow, g, t, a),
         );
         if ops > 0 {
             self.ray_bvh.invalidate();
@@ -567,6 +943,12 @@ impl Mesh {
         )
     }
 
+    /// The multires levels that can be switched to: none once another operation has changed the
+    /// topology.
+    pub fn multires_level_count(&self) -> u32 {
+        if self.multires.fits(&self.geom) { self.multires.level_count() } else { 0 }
+    }
+
     pub fn multires_switch_level(&mut self, target_level: u32) -> bool {
         self.multires.switch_level(
             target_level,
@@ -581,6 +963,7 @@ impl Mesh {
     // --- Mesh Editing ---
 
     pub fn subdivide_catmull_clark(&mut self, levels: u32) -> EditResult {
+        self.ensure_topology();
         self.ray_bvh.invalidate();
         subdiv::subdivide_catmull_clark_fast(
             &mut self.geom,
@@ -596,6 +979,7 @@ impl Mesh {
     /// Exact shape-preserving linear / simple subdivision (splits every face at exact edge/face midpoints
     /// without rounding or shrinking the mesh — a Cube stays a sharp Cube!).
     pub fn subdivide_simple(&mut self, levels: u32) -> EditResult {
+        self.ensure_topology();
         self.ray_bvh.invalidate();
         subdiv::subdivide_simple(
             &mut self.geom,
@@ -849,6 +1233,7 @@ impl Mesh {
     }
 
     pub fn transform_selected_mat4(&mut self, mat4: &[f32; 16]) -> u32 {
+        let before = (self.follows_whole_moves() && self.moves_as_a_whole()).then(|| Box::new(MeshExtras::of(self)));
         let count = edit_ops::transform_selected_mat4(
             &mut self.geom,
             self.topo.as_ref(),
@@ -860,8 +1245,67 @@ impl Mesh {
         );
         if count > 0 {
             self.ray_bvh.invalidate();
+            if let Some(before) = before {
+                self.follow_whole_move(mat4);
+                self.undo.put_extras_of_last_step(true, before);
+            }
         }
         count
+    }
+
+    /// Whether the mesh holds something beside its vertices that moves when it moves as a whole.
+    pub(crate) fn follows_whole_moves(&self) -> bool {
+        self.shape_keys.is_active() || self.placement.is_some()
+    }
+
+    pub(crate) fn follow_whole_move(&mut self, matrix: &[f32; 16]) {
+        if self.shape_keys.is_active() {
+            self.shape_keys.transform(matrix);
+        }
+        if let Some(placement) = &mut self.placement {
+            let before = *placement;
+            for (i, value) in placement.iter_mut().enumerate() {
+                let (column, row) = (i / 4 * 4, i % 4);
+                *value = (0..4).map(|k| matrix[k * 4 + row] * before[column + k]).sum();
+            }
+        }
+    }
+
+    /// Takes the shape that its settings now give, and puts it where the mesh was moved to.
+    pub fn replace_generated(&mut self, generated: Self) {
+        self.geom = generated.geom;
+        self.topo = generated.topo;
+        self.attrs = generated.attrs;
+        let placement = *self.placement.get_or_insert(Self::IDENTITY_MAT4);
+        if placement != Self::IDENTITY_MAT4 {
+            let geom = &mut self.geom;
+            for v in 0..geom.vertex_count() {
+                let p = [geom.px[v], geom.py[v], geom.pz[v]];
+                let at = |row: usize| placement[row] * p[0] + placement[4 + row] * p[1] + placement[8 + row] * p[2] + placement[12 + row];
+                (geom.px[v], geom.py[v], geom.pz[v]) = (at(0), at(1), at(2));
+            }
+            geom.recompute_normals_full();
+            geom.recompute_aabb();
+        }
+        self.dyna_state = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        self.surface_cache.invalidate();
+        self.dirty.mark_all_dirty(self.geom.vertex_count() as u32);
+    }
+
+    /// A copy of the shape and attributes alone, for a mesh to be made from.
+    pub fn bare_copy(&self) -> Self {
+        let mut copy = Self::from_parts(self.name.clone(), self.geom.clone(), self.topo.clone());
+        copy.attrs = self.attrs.clone();
+        copy.material_names = self.material_names.clone();
+        copy.hidden_backs = self.hidden_backs.clone();
+        copy
+    }
+
+    /// Whether nothing is selected, so that a transform moves every vertex.
+    fn moves_as_a_whole(&self) -> bool {
+        crate::edit::collect_selected_vertices(self.geom.vertex_count(), self.topo.as_ref(), &self.attrs).is_empty()
     }
 
     pub fn proportional_translate(
@@ -871,18 +1315,25 @@ impl Mesh {
         falloff: FalloffCurve,
         connected_only: bool,
     ) -> u32 {
-        edit_ops::proportional_translate(
+        // A drag is one step, which its session records when it ends.
+        let mut step = UndoStack::default();
+        let dragged = self.transform_session.active;
+        let moved = edit_ops::proportional_translate(
             &mut self.geom,
             self.topo.as_ref(),
             &self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
-            Some(&mut self.undo),
+            Some(if dragged { &mut step } else { &mut self.undo }),
             delta,
             radius,
             falloff,
             connected_only,
-        )
+        );
+        if let Some(UndoEntry::VertexPositionsDelta { verts, positions, .. }) = step.take_last() {
+            self.transform_session.note_soft(self.geom.vertex_count(), &verts, &positions);
+        }
+        moved
     }
 
     pub fn select_more_vertices(&mut self) -> u32 {
@@ -979,6 +1430,7 @@ impl Mesh {
             radius,
             strength,
             substeps,
+            None,
         )
     }
 
@@ -1166,38 +1618,48 @@ impl Mesh {
 
     // --- Undo / Redo ---
 
+    /// Whether the mesh has the vertex numbers of a spatial index: one that is built, or one that a
+    /// step of the history dropped with nothing changing the topology since.
+    fn index_and_numbering(&self) -> bool {
+        self.pbvh.valid || self.has_indexed_numbers()
+    }
+
+    /// Whether a step of the history left the mesh with the vertex numbers of the index it dropped.
+    fn has_indexed_numbers(&self) -> bool {
+        self.numbers_indexed == Some((self.geom.vertex_count(), self.geom.tri_indices.len()))
+    }
+
+    /// After a step of the history: a topology-changing stroke kept as what it changed gives the
+    /// mesh exactly as it was on its other side, numbers included, and the index was in use there.
+    fn note_numbering_after_history_step(&mut self, indexed_before: bool, stroke_delta: bool) {
+        self.numbers_indexed = (indexed_before && stroke_delta && !self.pbvh.valid && self.mode == MeshMode::Sculpt)
+            .then_some((self.geom.vertex_count(), self.geom.tri_indices.len()));
+    }
+
     pub fn undo(&mut self) -> bool {
-        self.pending_dyntopo_undo = false;
-        if self.stroke.active {
-            self.stroke.end(&mut self.undo);
-        }
-        let ok = self.undo.undo(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-        );
-        if ok {
-            self.ray_bvh.invalidate();
-        }
-        ok
+        self.undo.forget_cleared();
+        self.step_history(false)
     }
 
     pub fn redo(&mut self) -> bool {
+        self.undo.forget_cleared();
+        self.step_history(true)
+    }
+
+    pub(crate) fn step_history(&mut self, redo: bool) -> bool {
+        self.weight_preview_dirty = true;
         self.pending_dyntopo_undo = false;
         if self.stroke.active {
             self.stroke.end(&mut self.undo);
         }
-        let ok = self.undo.redo(
-            &mut self.geom,
-            &mut self.topo,
-            &mut self.attrs,
-            &mut self.pbvh,
-            &mut self.dirty,
-        );
+        let before = self.index_and_numbering();
+        let stroke_delta = self.undo.next_is_delta(redo);
+        let (geom, topo, attrs, pbvh, dirty) = (&mut self.geom, &mut self.topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty);
+        let ok = if redo { self.undo.redo(geom, topo, attrs, pbvh, dirty) } else { self.undo.undo(geom, topo, attrs, pbvh, dirty) };
         if ok {
             self.ray_bvh.invalidate();
+            self.note_numbering_after_history_step(before, stroke_delta);
+            self.finish_history_step(redo);
         }
         ok
     }
@@ -1208,12 +1670,41 @@ impl Mesh {
         self.skin.capture_rest_pose(&self.geom);
     }
 
+    /// Poses the mesh from its shape at rest. What was sculpted or moved since the last pose is kept.
     pub fn evaluate_skin_lbs(&mut self, bones: &[BoneMat3x4]) -> bool {
-        self.skin.evaluate_lbs(&mut self.geom, &self.attrs, &mut self.dirty, bones)
+        self.end_clip();
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let posed = self.skin.evaluate_lbs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
+        self.finish_pose(posed.then(|| Palette::Linear(bones.to_vec())))
     }
 
+    /// As [`Self::evaluate_skin_lbs`], with dual quaternions, which keep the volume at a joint.
     pub fn evaluate_skin_dqs(&mut self, bones: &[DualQuat]) -> bool {
-        self.skin.evaluate_dqs(&mut self.geom, &self.attrs, &mut self.dirty, bones)
+        self.end_clip();
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let posed = self.skin.evaluate_dqs(&mut self.geom, &self.attrs, &mut self.dirty, bones);
+        self.finish_pose(posed.then(|| Palette::Dual(bones.to_vec())))
+    }
+
+    fn finish_pose(&mut self, palette: Option<Palette>) -> bool {
+        let Some(palette) = palette else { return false };
+        self.skin.note_posed(&self.geom, palette);
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        true
+    }
+
+    /// Poses the mesh with bendy bones. They bend each vertex on its own, so later edits can't be brought back to rest.
+    pub fn deform_with_bendy_bones(&mut self, skeleton: &crate::rigging::Skeleton) -> bool {
+        self.skin.take_in_edits(&self.geom, &self.attrs);
+        let pose = skeleton.evaluate();
+        if !skeleton.deform_mesh_with_bbones(&pose, &self.skin, &mut self.geom, &self.attrs, &mut self.dirty) {
+            return false;
+        }
+        self.skin.posed = None;
+        self.pbvh.invalidate();
+        self.ray_bvh.invalidate();
+        true
     }
 
     // --- CAD Hybrid Provenance Bridge (dittoCAD) ---
@@ -1302,6 +1793,7 @@ impl Mesh {
             stroke_dir,
             plane_angle_rad,
             params,
+            None,
         )
     }
 
@@ -1414,53 +1906,70 @@ impl Mesh {
         )
     }
 
+    /// Copies of the mesh, such as the one kept for undoing dynamic topology, go by this count.
+    fn note_attributes_changed(&mut self) {
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+    }
+
     pub fn face_set_init_from_loose_parts(&mut self) -> u32 {
-        sculpt_b5::face_set_init_from_loose_parts(&mut self.geom, &mut self.attrs)
+        self.note_attributes_changed();
+        face_sets::from_loose_parts(&self.geom, &mut self.attrs)
     }
 
     pub fn face_set_init_from_sharp_edges(&mut self) -> u32 {
+        self.note_attributes_changed();
         self.ensure_topology();
-        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
+        face_sets::from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, false)
     }
 
     pub fn face_set_init_from_uv_seams(&mut self) -> u32 {
+        self.note_attributes_changed();
         self.ensure_topology();
-        sculpt_b5::face_set_init_from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
+        face_sets::from_edge_boundaries(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs, true)
     }
 
     pub fn face_set_grow_shrink(&mut self, target_face_set: i32, grow: bool) -> u32 {
-        sculpt_b5::face_set_grow_shrink(&mut self.geom, &mut self.attrs, target_face_set, grow)
+        self.note_attributes_changed();
+        face_sets::grow_or_shrink(&self.geom, &mut self.attrs, target_face_set, grow)
     }
 
     pub fn face_set_hide_toggle(&mut self, keep_face_set: i32) -> u32 {
-        sculpt_b5::face_set_hide_toggle(&self.geom, &mut self.attrs, keep_face_set)
+        self.note_attributes_changed();
+        face_sets::isolate(&self.geom, &mut self.attrs, keep_face_set)
     }
 
     pub fn visibility_reveal_all(&mut self) {
+        self.note_attributes_changed();
         sculpt_b5::visibility_reveal_all(&mut self.attrs);
     }
 
     pub fn visibility_invert(&mut self) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::visibility_invert(&self.geom, &mut self.attrs)
     }
 
     pub fn box_hide(&mut self, min: [f32; 3], max: [f32; 3], hide: bool) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::box_hide(&self.geom, &mut self.attrs, min, max, hide)
     }
 
     pub fn box_face_set(&mut self, min: [f32; 3], max: [f32; 3], face_set_id: i32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::box_face_set(&self.geom, &mut self.attrs, min, max, face_set_id)
     }
 
     pub fn lasso_mask(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], value: f32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_mask(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, value)
     }
 
     pub fn lasso_hide(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], hide: bool) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_hide(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, hide)
     }
 
     pub fn lasso_face_set(&mut self, poly_2d: &[[f32; 2]], axis_u: [f32; 3], axis_v: [f32; 3], face_set_id: i32) -> u32 {
+        self.note_attributes_changed();
         sculpt_b5::lasso_face_set(&self.geom, &mut self.attrs, poly_2d, axis_u, axis_v, face_set_id)
     }
 
@@ -1505,7 +2014,6 @@ impl Mesh {
         self.multires.conform_base(
             &mut self.geom,
             &mut self.topo,
-            &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
         )
@@ -1516,7 +2024,6 @@ impl Mesh {
         self.multires.apply_base(
             &mut self.geom,
             &mut self.topo,
-            &mut self.attrs,
             &mut self.pbvh,
             &mut self.dirty,
         )
@@ -1529,7 +2036,13 @@ impl Mesh {
 
     pub fn multires_rebuild_subdivisions(&mut self, max_levels: u32) -> u32 {
         self.ensure_topology();
-        self.multires.rebuild_subdivisions(&self.geom, self.topo.as_ref().unwrap(), max_levels)
+        let Some(topo) = self.topo.as_mut() else { return 0 };
+        let Some(numbers) = self.multires.rebuild_subdivisions(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, max_levels) else {
+            return 0;
+        };
+        self.ray_bvh.invalidate();
+        self.renumber_values_of_vertices(&numbers);
+        self.multires.level_count() - 1
     }
 
     // --- Blender 5 Edit Mode, Booleans & Shape Keys ---
@@ -1566,6 +2079,28 @@ impl Mesh {
         self.ensure_topology();
         let topo = self.topo.as_mut().unwrap();
         edit_b5::loop_cut_multi(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), start_edge, cuts, offset)
+    }
+
+    /// The edges that [`Mesh::loop_cut_multi`] would add across faces. There are none without `start_edge` or a selected edge.
+    pub fn loop_cut_lines(&mut self, start_edge: u32, cuts: u32, offset: f32) -> Vec<edit_preview::Line> {
+        self.ensure_topology();
+        edit_preview::loop_cut_lines(&self.geom, self.topo.as_ref().unwrap(), &self.attrs, start_edge, cuts, offset)
+    }
+
+    /// The selected edges, and where [`Mesh::edge_slide`] would put them.
+    pub fn edge_slide_lines(&mut self, factor: f32, clamp: bool, even: bool) -> Vec<edit_preview::SlidLine> {
+        self.ensure_topology();
+        let topo = self.topo.as_ref().unwrap();
+        let moves = edit_b5::edge_slide_moves(&self.geom, topo, &self.attrs, factor, clamp, even);
+        edit_preview::edge_slide_lines(&self.geom, topo, &self.attrs, &moves)
+    }
+
+    /// The edges at the vertices that [`Mesh::vertex_slide_ex`] would move, and where they would lie.
+    pub fn vertex_slide_lines(&mut self, factor: f32, guide_dir: [f32; 3], clamp: bool) -> Vec<edit_preview::SlidLine> {
+        self.ensure_topology();
+        let topo = self.topo.as_ref().unwrap();
+        let moves = edit_b5_ext::vertex_slide_moves(&self.geom, topo, &self.attrs, factor, guide_dir, clamp);
+        edit_preview::vertex_slide_lines(&self.geom, topo, &moves)
     }
 
     pub fn extrude_individual_faces(&mut self, distance: f32) -> EditResult {
@@ -1683,10 +2218,33 @@ impl Mesh {
     }
 
     pub fn symmetrize_mesh(&mut self, axis: u32, weld_threshold: f32) -> EditResult {
+        self.symmetrize_mesh_with_symmetry(1u32 << axis.min(2), 1, 1, [0.0, 0.0, 0.0], weld_threshold)
+    }
+
+    pub fn symmetrize_mesh_with_symmetry(
+        &mut self,
+        axis_mask: u32,
+        radial_axis: u32,
+        radial_count: u32,
+        origin: [f32; 3],
+        weld_threshold: f32,
+    ) -> EditResult {
         self.ray_bvh.invalidate();
         self.ensure_topology();
         let topo = self.topo.as_mut().unwrap();
-        edit_b5::symmetrize_mesh(&mut self.geom, topo, &mut self.attrs, &mut self.pbvh, &mut self.dirty, Some(&mut self.undo), axis, weld_threshold)
+        edit_b5::symmetrize_mesh_with_symmetry(
+            &mut self.geom,
+            topo,
+            &mut self.attrs,
+            &mut self.pbvh,
+            &mut self.dirty,
+            Some(&mut self.undo),
+            axis_mask,
+            radial_axis,
+            radial_count,
+            origin,
+            weld_threshold,
+        )
     }
 
     pub fn degenerate_dissolve(&mut self, threshold: f32) -> EditResult {
@@ -1764,6 +2322,17 @@ impl Mesh {
         self.sculpt_layers.record_current_to_active(&self.geom)
     }
 
+    /// The sculpt layers of the mesh: none once an operation has changed the topology they were made for.
+    pub fn sculpt_layer_count(&self) -> u32 {
+        if self.sculpt_layers.fits(&self.geom) { self.sculpt_layers.layers.len() as u32 } else { 0 }
+    }
+
+    /// Changes the stack of sculpt layers, once it holds what was sculpted since the last change.
+    pub fn change_sculpt_layers(&mut self, change: impl FnOnce(&mut SculptLayerStack) -> bool) -> bool {
+        self.sculpt_layer_record_active();
+        change(&mut self.sculpt_layers)
+    }
+
     pub fn sculpt_layer_evaluate(&mut self) -> bool {
         self.ray_bvh.invalidate();
         self.sculpt_layers.evaluate(&mut self.geom, &mut self.pbvh, &mut self.dirty)
@@ -1778,11 +2347,12 @@ impl Mesh {
     }
 
     pub fn mask_by_face_set(&mut self, face_set_id: i32, value: f32) -> u32 {
-        sculpt_layers::mask_by_face_set(&self.geom, &mut self.attrs, &mut self.dirty, face_set_id, value)
+        face_sets::mask(&self.geom, &mut self.attrs, &mut self.dirty, face_set_id, value)
     }
 
     pub fn sculpt_topology_rake(&mut self, center: [f32; 3], stroke_dir: [f32; 3], radius: f32, strength: f32) -> u32 {
         self.ray_bvh.invalidate();
+        self.stroke.save_sphere(&self.geom, &self.pbvh, center, radius);
         sculpt_layers::sculpt_topology_rake(&mut self.geom, &self.attrs, &mut self.pbvh, &mut self.dirty, center, stroke_dir, radius, strength)
     }
 
@@ -1810,7 +2380,15 @@ impl Mesh {
 
     pub fn uv_smart_project(&mut self, angle_limit_rad: f32, margin: f32) -> u32 {
         self.push_undo_snapshot("Smart UV Project");
-        uv::uv_smart_project(&self.geom, &mut self.attrs, &mut self.dirty, angle_limit_rad, margin)
+        // A mesh that is sculpted has no topology, and would keep a second copy of it in its undo steps.
+        let had_topology = self.topo.is_some();
+        self.ensure_topology();
+        let Some(topo) = self.topo.as_ref() else { return 0 };
+        let islands = uv::uv_smart_project(&self.geom, topo, &mut self.attrs, &mut self.dirty, angle_limit_rad, margin);
+        if !had_topology {
+            self.topo = None;
+        }
+        islands
     }
 
     pub fn uv_project_box(&mut self, scale: f32) {
@@ -1834,6 +2412,7 @@ impl Mesh {
     }
 
     pub fn skin_compute_automatic_weights(&mut self, bone_segments: &[([f32; 3], [f32; 3])], smooth_iterations: u32) -> bool {
+        self.weight_preview_dirty = true;
         SkinData::compute_automatic_weights(&mut self.geom, &mut self.attrs, bone_segments, smooth_iterations)
     }
 
@@ -1997,48 +2576,87 @@ impl Mesh {
     // --- Full Blender 5.3+ Weight Painting Engine ---
 
     pub fn weight_paint_dab(&mut self, center: [f32; 3], normal: [f32; 3], stroke_delta: [f32; 3], params: &WeightBrushParams) -> u32 {
-        weight_paint::weight_paint_dab(&mut self.geom, &self.pbvh, &mut self.attrs, center, normal, stroke_delta, params)
+        self.ensure_pbvh(false);
+        let track = self.weight_preview_group.is_some()
+            && !self.weight_preview_dirty
+            && self.weight_colors.as_ref().is_some_and(|c| c.len() == self.geom.vertex_count());
+        let mut touched = Vec::new();
+        let out = weight_paint::weight_paint_dab_collecting(
+            &mut self.geom,
+            &self.pbvh,
+            &mut self.attrs,
+            center,
+            normal,
+            stroke_delta,
+            params,
+            track.then_some(&mut touched),
+        );
+        if track && !touched.is_empty() {
+            self.patch_weight_preview(&mut touched);
+        } else if out > 0 {
+            self.weight_preview_dirty = true;
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn weight_paint_gradient(&mut self, group: u16, p0: [f32; 3], p1: [f32; 3], w0: f32, w1: f32, kind: GradientKind, strength: f32, blend: WeightBlendMode, auto_normalize: bool) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_paint_gradient(&self.geom, &mut self.attrs, group, p0, p1, w0, w1, kind, strength, blend, auto_normalize)
     }
 
     pub fn weight_normalize_active(&mut self, group: u16) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_normalize_active(&mut self.attrs, group)
     }
 
     pub fn weight_normalize_all(&mut self, lock_active_group: Option<u16>) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_normalize_all(&mut self.attrs, lock_active_group)
     }
 
     pub fn weight_mirror_group(&mut self, src_group: u16, dst_group: u16, auto_normalize: bool) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_mirror_group(&self.geom, &mut self.attrs, src_group, dst_group, auto_normalize)
     }
 
+    pub fn weight_clear_group(&mut self, group: u16, auto_normalize: bool) -> u32 {
+        self.weight_preview_dirty = true;
+        weight_paint::weight_clear_group(&mut self.attrs, group, auto_normalize)
+    }
+
     pub fn weight_invert(&mut self, group: u16, add_missing: bool) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_invert(&mut self.attrs, self.geom.vertex_count(), group, add_missing)
     }
 
     pub fn weight_quantize(&mut self, group: u16, steps: u32) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_quantize(&mut self.attrs, group, steps)
     }
 
     pub fn weight_levels(&mut self, group: u16, offset: f32, gain: f32) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_levels(&mut self.attrs, group, offset, gain)
     }
 
     pub fn weight_smooth(&mut self, group: u16, factor: f32, iterations: u32, expand: f32) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_smooth(&mut self.geom, &mut self.attrs, group, factor, iterations, expand)
     }
 
     pub fn weight_limit_total(&mut self, max_influences: usize) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_limit_total(&mut self.attrs, max_influences)
     }
 
     pub fn weight_paint_multi_dab(&mut self, groups: &[u16], center: [f32; 3], params: &WeightBrushParams) -> u32 {
-        weight_paint::weight_paint_multi_dab(
+        self.ensure_pbvh(false);
+        let track = self.weight_preview_group.is_some()
+            && !self.weight_preview_dirty
+            && self.weight_colors.as_ref().is_some_and(|c| c.len() == self.geom.vertex_count());
+        let mut touched = Vec::new();
+        let out = weight_paint::weight_paint_multi_dab_collecting(
             &mut self.geom,
             &self.pbvh,
             &mut self.attrs,
@@ -2049,14 +2667,23 @@ impl Mesh {
             params.strength,
             params.falloff,
             params.auto_normalize,
-        )
+            track.then_some(&mut touched),
+        );
+        if track && !touched.is_empty() {
+            self.patch_weight_preview(&mut touched);
+        } else if out > 0 {
+            self.weight_preview_dirty = true;
+        }
+        out
     }
 
     pub fn weight_mirror_topology(&mut self, src_group: u16, dst_group: u16, auto_normalize: bool) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_mirror_topology(&mut self.geom, &mut self.attrs, src_group, dst_group, auto_normalize)
     }
 
     pub fn weight_transfer_from(&mut self, source: &Mesh) -> u32 {
+        self.weight_preview_dirty = true;
         weight_paint::weight_transfer(&source.geom, &source.attrs, &self.geom, &mut self.attrs)
     }
 
@@ -2141,26 +2768,8 @@ impl Mesh {
             return 0;
         }
         let uvs = self.extract_triangle_uvs();
-        let islands = uv_connected_tri_islands(&uvs, tc);
-        let mut best_tri: Option<usize> = None;
-        let mut best_d2 = f32::INFINITY;
-        for t in 0..tc {
-            let a = uvs[t * 3];
-            let b = uvs[t * 3 + 1];
-            let c = uvs[t * 3 + 2];
-            if point_in_tri_2d([u, v], a, b, c) {
-                best_tri = Some(t);
-                best_d2 = 0.0;
-                break;
-            }
-            let cx = (a[0] + b[0] + c[0]) / 3.0;
-            let cy = (a[1] + b[1] + c[1]) / 3.0;
-            let d2 = (u - cx).powi(2) + (v - cy).powi(2);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_tri = Some(t);
-            }
-        }
+        let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
+        let hit = uv_triangle_near([u, v], &uvs);
         let mut sel = self.uv_selected_tris_mut(tc);
         if !additive {
             sel.fill(0);
@@ -2168,14 +2777,12 @@ impl Mesh {
             self.attrs.edge_select.clear_all();
             self.attrs.face_select.clear_all();
         }
-        if let Some(hit_t) = best_tri {
-            if best_d2 <= 0.015 {
-                let target_island = islands[hit_t];
-                let toggle_off = additive && sel[hit_t] != 0;
-                for (t, &isl) in islands.iter().enumerate() {
-                    if isl == target_island {
-                        sel[t] = if toggle_off { 0 } else { 1 };
-                    }
+        if let Some(hit_t) = hit {
+            let target_island = islands[hit_t];
+            let toggle_off = additive && sel[hit_t] != 0;
+            for (t, &isl) in islands.iter().enumerate() {
+                if isl == target_island {
+                    sel[t] = if toggle_off { 0 } else { 1 };
                 }
             }
         }
@@ -2191,8 +2798,8 @@ impl Mesh {
             return 0;
         }
         let uvs = self.extract_triangle_uvs();
-        let islands = uv_connected_tri_islands(&uvs, tc);
-        let mut hit_islands: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
+        let mut hit_islands: crate::det_hash::DetHashSet<u32> = crate::det_hash::DetHashSet::default();
         for t in 0..tc {
             for k in 0..3 {
                 let p = uvs[t * 3 + k];
@@ -2225,18 +2832,14 @@ impl Mesh {
         if tc == 0 {
             return 0;
         }
-        let sel = self.uv_selected_tris_mut(tc);
-        let selected_corners: Vec<u32> = (0..tc)
-            .filter(|&t| sel[t] != 0)
-            .flat_map(|t| [(t * 3) as u32, (t * 3 + 1) as u32, (t * 3 + 2) as u32])
-            .collect();
+        let uvs = self.extract_triangle_uvs();
+        let selected_corners = self.uv_selected_corners(&uvs);
         if selected_corners.is_empty() {
             return 0;
         }
         if record_undo {
             self.push_undo_snapshot("Transform UVs");
         }
-        let uvs = self.extract_triangle_uvs();
         let mut sum = [0.0f32; 2];
         for &c in &selected_corners {
             let p = uvs[c as usize];
@@ -2255,10 +2858,10 @@ impl Mesh {
         }
         self.push_undo_snapshot("Orient UV Islands");
         let mut uvs = self.extract_triangle_uvs();
-        let islands = uv_connected_tri_islands(&uvs, tc);
+        let islands = crate::viewport::uv_elements::uv_islands(self, &uvs);
         let sel = self.uv_selected_tris_mut(tc);
         let any_sel = sel.iter().any(|&x| x != 0);
-        let mut by_island: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+        let mut by_island: crate::det_hash::DetHashMap<u32, Vec<usize>> = crate::det_hash::DetHashMap::default();
         for t in 0..tc {
             if !any_sel || sel[t] != 0 {
                 by_island.entry(islands[t]).or_default().push(t);
@@ -2374,6 +2977,23 @@ impl Mesh {
         let mut out = vec![0u32; tc];
         let has_face_sel = self.attrs.face_select.count_ones() > 0;
         let has_vert_sel = self.attrs.vert_select.count_ones() > 0;
+        if !has_face_sel && !has_vert_sel && self.attrs.edge_select.count_ones() > 0 {
+            let Some(topo) = &self.topo else { return out };
+            let mut ring = Vec::new();
+            let enclosed: Vec<bool> = (0..topo.total_face_slots() as u32)
+                .map(|f| {
+                    ring.clear();
+                    topo.face_vertices(f, &mut ring);
+                    let selected = |i: usize| topo.find_edge(ring[i], ring[(i + 1) % ring.len()]).is_some_and(|e| self.attrs.edge_select.get(e as usize));
+                    !ring.is_empty() && (0..ring.len()).all(selected)
+                })
+                .collect();
+            for (t, slot) in out.iter_mut().enumerate().take(tc) {
+                let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+                *slot = u32::from(enclosed.get(f).copied().unwrap_or(false));
+            }
+            return out;
+        }
         for (t, slot) in out.iter_mut().enumerate().take(tc) {
             let f = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if has_face_sel && self.attrs.face_select.get(f) {
@@ -2416,7 +3036,9 @@ impl Mesh {
 
     pub fn uv_seams_from_islands(&mut self) -> u32 {
         self.ensure_topology();
-        uv_ext::uv_seams_from_islands(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs)
+        let marked = uv_ext::uv_seams_from_islands(&self.geom, self.topo.as_ref().unwrap(), &mut self.attrs);
+        self.dirty.attribute_generation = self.dirty.attribute_generation.wrapping_add(1);
+        marked
     }
 
     pub fn uv_stitch(&mut self, selected_corners: &[u32], limit_dist: f32) -> usize {
@@ -2743,6 +3365,29 @@ impl Mesh {
         crate::menu_ops::snap_to_symmetry(self, axis, threshold, factor, positive_to_negative)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_to_symmetry_with_symmetry(
+        &mut self,
+        axis_mask: u32,
+        radial_axis: u32,
+        radial_count: u32,
+        origin: [f32; 3],
+        threshold: f32,
+        factor: f32,
+        positive_to_negative: bool,
+    ) -> u32 {
+        crate::menu_ops::snap_to_symmetry_with_symmetry(
+            self,
+            axis_mask,
+            radial_axis,
+            radial_count,
+            origin,
+            threshold,
+            factor,
+            positive_to_negative,
+        )
+    }
+
     pub fn split_selection(&mut self) -> EditResult {
         crate::menu_ops::split_selection(self)
     }
@@ -2891,10 +3536,9 @@ impl Mesh {
                 *counts.entry(gid).or_insert(0) += 1;
             }
         } else {
-            let tc = self.geom.tri_count();
-            for t in 0..tc {
-                let fid = self.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
-                let gid = fsets.and_then(|s| s.get(fid).copied()).unwrap_or(0);
+            let faces = PolygonFaces::of(&self.geom).map_or_else(|| self.geom.polygon_faces(), |faces| faces.old_ids);
+            for f in faces {
+                let gid = fsets.and_then(|s| s.get(f as usize).copied()).unwrap_or(0);
                 *counts.entry(gid).or_insert(0) += 1;
             }
         }
@@ -2932,6 +3576,12 @@ impl Mesh {
             .unwrap_or(0)
     }
 
+    /// Counts the triangles of a face group. With `out`, it also writes their corners there as `[x, y, z, r, g, b, a]`, as many
+    /// triangles as fit.
+    pub fn face_group_fill(&self, group: i32, rgba: [f32; 4], out: Option<&mut [f32]>) -> usize {
+        crate::face_sets::fill(&self.geom, &self.attrs, group, rgba, out)
+    }
+
     /// Detects the active `(udim_cols, udim_rows)` UDIM tile grid from this mesh's UV0 coordinates.
     pub fn detect_udim_grid(&self) -> (u32, u32) {
         crate::material_layers::detect_mesh_udim_grid(self)
@@ -2945,10 +3595,145 @@ impl Mesh {
         crate::menu_ops::uv_randomize_islands(self, max_offset, max_rot_rad, scale_range, seed)
     }
 
+    /// Marks any cached weight heatmap as stale after external skin-weight edits.
+    pub fn invalidate_weight_preview(&mut self) {
+        self.weight_preview_dirty = true;
+    }
+
+    /// Shows the heatmap of `group`, or restores the mesh's own colours when `None`.
+    /// O(1) when `group` is already active and kept up-to-date incrementally by `weight_paint_dab`.
+    pub fn show_weight_preview(&mut self, group: Option<u16>) {
+        let Some(gid) = group else {
+            self.weight_preview_group = None;
+            self.weight_preview_dirty = false;
+            self.show_weight_colors(None);
+            return;
+        };
+        let vc = self.geom.vertex_count();
+        if vc == 0 {
+            return;
+        }
+        if self.weight_preview_group == Some(gid)
+            && !self.weight_preview_dirty
+            && self.weight_colors.as_ref().is_some_and(|c| c.len() == vc)
+        {
+            return;
+        }
+        let mut colors = self.weight_colors.take().unwrap_or_default();
+        colors.resize(vc, [1.0; 4]);
+        let bones = match self.attrs.get(crate::attr::AttrDomain::Vertex, crate::attr::semantic::SKIN_INDICES4) {
+            Some(crate::attr::AttrColumn::U16x4(b)) => Some(b.as_slice()),
+            _ => None,
+        };
+        let weights = self.attrs.get_vec4(crate::attr::AttrDomain::Vertex, crate::attr::semantic::SKIN_WEIGHTS4);
+        let dst_p = colors.as_mut_ptr() as usize;
+        crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+            let dst = dst_p as *mut [f32; 4];
+            for v in beg..end {
+                let w = match (bones, weights) {
+                    (Some(b), Some(ws)) if v < b.len() && v < ws.len() => {
+                        weight_paint::get_vertex_group_weight(b, ws, v, gid)
+                    }
+                    _ => 0.0,
+                };
+                *dst.add(v) = weight_paint::weight_heatmap_color(w);
+            }
+        });
+        self.weight_colors = Some(colors);
+        self.weight_preview_group = Some(gid);
+        self.weight_preview_dirty = false;
+        self.note_new_colors();
+    }
+
+    /// Updates `weight_colors` and dirty VBO ranges strictly for `touched` vertices (`O(k)`).
+    fn patch_weight_preview(&mut self, touched: &mut [u32]) {
+        let Some(gid) = self.weight_preview_group else {
+            return;
+        };
+        let vc = self.geom.vertex_count();
+        let Some(colors) = self.weight_colors.as_mut().filter(|c| c.len() == vc) else {
+            self.weight_preview_dirty = true;
+            return;
+        };
+        let bones = match self.attrs.get(crate::attr::AttrDomain::Vertex, crate::attr::semantic::SKIN_INDICES4) {
+            Some(crate::attr::AttrColumn::U16x4(b)) => Some(b.as_slice()),
+            _ => None,
+        };
+        let weights = self.attrs.get_vec4(crate::attr::AttrDomain::Vertex, crate::attr::semantic::SKIN_WEIGHTS4);
+        touched.sort_unstable();
+        let mut range_start: Option<u32> = None;
+        let mut range_end: u32 = 0;
+        let flags = DirtyFlags::COLORS_PAINT.union(DirtyFlags::RENDER_PACKED);
+        for &vid in touched.iter() {
+            let v = vid as usize;
+            if v >= vc {
+                continue;
+            }
+            let w = match (bones, weights) {
+                (Some(b), Some(ws)) if v < b.len() && v < ws.len() => {
+                    weight_paint::get_vertex_group_weight(b, ws, v, gid)
+                }
+                _ => 0.0,
+            };
+            colors[v] = weight_paint::weight_heatmap_color(w);
+            match range_start {
+                None => {
+                    range_start = Some(vid);
+                    range_end = vid;
+                }
+                Some(_) if vid <= range_end.saturating_add(1) => {
+                    range_end = vid;
+                }
+                Some(s) => {
+                    self.dirty.mark_vertex_range(s, range_end - s + 1, flags);
+                    range_start = Some(vid);
+                    range_end = vid;
+                }
+            }
+        }
+        if let Some(s) = range_start {
+            self.dirty.mark_vertex_range(s, range_end - s + 1, flags);
+        }
+    }
+
+    /// Draws the mesh in `colors`, one for each vertex, instead of its own, or in its own again.
+    pub fn show_weight_colors(&mut self, colors: Option<Vec<[f32; 4]>>) {
+        self.weight_preview_group = None;
+        self.weight_preview_dirty = false;
+        if colors.is_none() && self.weight_colors.is_none() {
+            return;
+        }
+        self.weight_colors = colors;
+        self.note_new_colors();
+    }
+
+    /// Says that the vertex colours were replaced, so that every vertex is sent for drawing again.
+    pub fn note_new_colors(&mut self) {
+        self.dirty.mark_attribute_dirty(DirtyFlags::COLORS_PAINT, None);
+    }
+
+    pub(crate) fn colors_hidden(&self) -> bool {
+        self.colors_hidden
+    }
+
+    /// Draws the mesh with or without its own colours. The mask and the colours of weights show either way.
+    pub fn show_colors(&mut self, shown: bool) {
+        if self.colors_hidden != shown {
+            return;
+        }
+        self.colors_hidden = !shown;
+        if self.attrs.color0_vertex().is_some() {
+            self.note_new_colors();
+        }
+    }
+
     // --- Zero-Copy Render Sync (moonshine 48B layout + raw SoA) ---
 
     pub fn sync_moonshine_render_buffer(&mut self) -> &[DirtyRange] {
-        self.geom.sync_moonshine_render_buffer(&self.attrs, &mut self.dirty)
+        let count = self.geom.vertex_count();
+        let own = if self.colors_hidden { None } else { self.attrs.color0_vertex() };
+        let colors = self.weight_colors.as_deref().filter(|c| c.len() == count).or(own);
+        self.geom.sync_moonshine_render_buffer(&self.attrs, colors, &mut self.dirty)
     }
 
     #[inline]
@@ -2968,81 +3753,91 @@ impl Mesh {
             || self.attrs.uv0_vertex().is_some_and(|u| !u.is_empty())
     }
 
+    /// Whether the mesh has any `UV0`, per corner or per vertex.
+    pub fn has_uv0(&self) -> bool {
+        self.attrs.uv0_corner().is_some_and(|u| !u.is_empty()) || self.attrs.uv0_vertex().is_some_and(|u| !u.is_empty())
+    }
+
     /// Expands corner-domain or vertex-domain `UV0` into an exact per-triangle-corner `Vec<[f32; 2]>`
     /// (length `tri_count * 3`), preserving UV seams cleanly across triangulated quads and n-gons.
     pub fn extract_triangle_uvs(&self) -> Vec<[f32; 2]> {
-        let tc = self.geom.tri_count();
-        let mut out = vec![[0.0f32; 2]; tc * 3];
-        if tc == 0 {
-            return out;
-        }
-        let corner_uvs = self.attrs.uv0_corner();
-        let vert_uvs = self.attrs.uv0_vertex();
-        // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
-        // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
-        if let Some(cuv) = corner_uvs {
-            if cuv.len() == tc * 3 {
-                return cuv.to_vec();
-            }
-        }
-        if let (Some(cuv), Some(topo)) = (corner_uvs, self.topo.as_ref()) {
-            let mut face_verts = Vec::with_capacity(8);
-            let mut face_hes = Vec::with_capacity(8);
-            let mut last_face = u32::MAX;
-            for t in 0..tc {
-                let f = self.geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX);
-                if f != last_face {
-                    face_verts.clear();
-                    face_hes.clear();
-                    if (f as usize) < topo.face_first_he.len() && topo.face_alive.get(f as usize) {
-                        let start = topo.face_first_he[f as usize];
-                        if start != crate::topology::NONE {
-                            let mut cur = start;
-                            for _ in 0..256 {
-                                face_hes.push(cur);
-                                face_verts.push(topo.he_origin[cur as usize]);
-                                cur = topo.he_next[cur as usize];
-                                if cur == start || cur == crate::topology::NONE {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    last_face = f;
-                }
-                let tb = t * 3;
-                for c in 0..3 {
-                    let v = self.geom.tri_indices[tb + c];
-                    let mut uv = vert_uvs
-                        .and_then(|vu| vu.get(v as usize).copied())
-                        .unwrap_or([0.0, 0.0]);
-                    for (k, &fv) in face_verts.iter().enumerate() {
-                        if fv == v {
-                            let he = face_hes[k] as usize;
-                            if he < cuv.len() {
-                                uv = cuv[he];
-                            }
-                            break;
-                        }
-                    }
-                    out[tb + c] = uv;
-                }
-            }
-            return out;
-        }
-        if let Some(vuv) = vert_uvs {
-            for t in 0..tc {
-                let tb = t * 3;
-                for c in 0..3 {
-                    let v = self.geom.tri_indices[tb + c] as usize;
-                    if v < vuv.len() {
-                        out[tb + c] = vuv[v];
-                    }
-                }
-            }
-        }
-        out
+        triangle_uvs(&self.geom, self.topo.as_ref(), &self.attrs)
     }
+}
+
+/// [`Mesh::extract_triangle_uvs`] of the parts of a mesh.
+pub(crate) fn triangle_uvs(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Vec<[f32; 2]> {
+    let tc = geom.tri_count();
+    let mut out = vec![[0.0f32; 2]; tc * 3];
+    if tc == 0 {
+        return out;
+    }
+    let corner_uvs = attrs.uv0_corner();
+    let vert_uvs = attrs.uv0_vertex();
+    // Triangle-corner UV layout (`len == tc * 3`, written by `uv_smart_project`, `uv_unwrap_slim`, `uv_unwrap_lscm`, etc.)
+    // maps 1:1 with `geom.tri_indices` — never index it by HalfEdge ID!
+    if let Some(cuv) = corner_uvs {
+        if cuv.len() == tc * 3 {
+            return cuv.to_vec();
+        }
+    }
+    if let (Some(cuv), Some(topo)) = (corner_uvs, topo) {
+        let mut face_verts = Vec::with_capacity(8);
+        let mut face_hes = Vec::with_capacity(8);
+        let mut last_face = u32::MAX;
+        for t in 0..tc {
+            let f = geom.tri_to_face.get(t).copied().unwrap_or(u32::MAX);
+            if f != last_face {
+                face_verts.clear();
+                face_hes.clear();
+                if (f as usize) < topo.face_first_he.len() && topo.face_alive.get(f as usize) {
+                    let start = topo.face_first_he[f as usize];
+                    if start != crate::topology::NONE {
+                        let mut cur = start;
+                        for _ in 0..256 {
+                            face_hes.push(cur);
+                            face_verts.push(topo.he_origin[cur as usize]);
+                            cur = topo.he_next[cur as usize];
+                            if cur == start || cur == crate::topology::NONE {
+                                break;
+                            }
+                        }
+                    }
+                }
+                last_face = f;
+            }
+            let tb = t * 3;
+            for c in 0..3 {
+                let v = geom.tri_indices[tb + c];
+                let mut uv = vert_uvs
+                    .and_then(|vu| vu.get(v as usize).copied())
+                    .unwrap_or([0.0, 0.0]);
+                for (k, &fv) in face_verts.iter().enumerate() {
+                    if fv == v {
+                        let he = face_hes[k] as usize;
+                        if he < cuv.len() {
+                            uv = cuv[he];
+                        }
+                        break;
+                    }
+                }
+                out[tb + c] = uv;
+            }
+        }
+        return out;
+    }
+    if let Some(vuv) = vert_uvs {
+        for t in 0..tc {
+            let tb = t * 3;
+            for c in 0..3 {
+                let v = geom.tri_indices[tb + c] as usize;
+                if v < vuv.len() {
+                    out[tb + c] = vuv[v];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Multi-mesh Scene container with stable `u64` mesh handles (safe across C ABI / Kotlin FFM / Rust).
@@ -3099,6 +3894,31 @@ impl Scene {
         self.meshes.keys().copied().collect()
     }
 
+    /// Puts a mesh made from settings into the scene, in place of the one made from them before if there is one.
+    pub fn put_generated(&mut self, target: u64, mut generated: Mesh) -> u64 {
+        if let Some(existing) = self.meshes.get_mut(&target) {
+            existing.replace_generated(generated);
+            return target;
+        }
+        generated.placement = Some(Mesh::IDENTITY_MAT4);
+        self.add_mesh(generated)
+    }
+
+    /// Forgets old steps of the meshes with the longest histories, until all of them together hold no more than `max_bytes`.
+    pub fn limit_history(&mut self, max_bytes: usize) {
+        let mut held: Vec<(usize, u64)> = self.meshes.iter().map(|(&id, mesh)| (mesh.undo.held_bytes(), id)).collect();
+        let mut total: usize = held.iter().map(|(bytes, _)| bytes).sum();
+        held.sort_unstable();
+        while total > max_bytes
+            && let Some((bytes, id)) = held.pop()
+            && let Some(mesh) = self.meshes.get_mut(&id)
+        {
+            let next = held.last().map_or(0, |(bytes, _)| *bytes);
+            mesh.undo.keep_within(bytes.saturating_sub(total - max_bytes).max(next / 2));
+            total = total - bytes + mesh.undo.held_bytes();
+        }
+    }
+
     pub fn duplicate_mesh(&mut self, id: u64) -> Option<u64> {
         let copy = self.meshes.get(&id)?.clone();
         Some(self.add_mesh(copy))
@@ -3107,142 +3927,374 @@ impl Scene {
     pub fn raycast_scene(&mut self, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Option<crate::viewport::SceneRayHit> {
         crate::viewport::raycast_scene(self, origin, dir, t_max)
     }
-}
 
-fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
-    let c0 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-    let c1 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
-    let c2 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
-    let has_neg = c0 < -1e-6 || c1 < -1e-6 || c2 < -1e-6;
-    let has_pos = c0 > 1e-6 || c1 > 1e-6 || c2 > 1e-6;
-    !(has_neg && has_pos)
-}
-
-fn uv_connected_tri_islands(uvs: &[[f32; 2]], tc: usize) -> Vec<u32> {
-    let mut parent: Vec<u32> = (0..tc as u32).collect();
-    fn uf_find(p: &mut [u32], mut x: u32) -> u32 {
-        while p[x as usize] != x {
-            p[x as usize] = p[p[x as usize] as usize];
-            x = p[x as usize];
+    /// Enforces the scene-wide feature selection invariant:
+    /// - A mesh may hold sub-element selection iff `allowed_domain.is_some()` and its ID is in `allowed_mesh_ids`.
+    /// - Disallowed meshes have all three selection bitsets cleared and `MeshMode::Edit` reset to `MeshMode::Object`.
+    /// - Allowed meshes keep only `allowed_domain` and have the other two selection bitsets cleared.
+    ///
+    /// Mutates and bumps `mesh.dirty.attribute_generation` only when a forbidden bitset actually has at least one
+    /// set bit, making already-valid calls a zero-allocation, zero-dirty-bump O(M) fast no-op.
+    /// Returns the number of meshes that had any forbidden selection or edit mode cleaned up.
+    pub fn enforce_selection_invariant(
+        &mut self,
+        allowed_mesh_ids: &[u64],
+        allowed_domain: Option<crate::selection::SelectionDomain>,
+    ) -> u32 {
+        use crate::selection::SelectionDomain;
+        #[inline]
+        fn has_any(bs: &crate::bitset::BitSet) -> bool {
+            bs.as_words().iter().any(|&w| w != 0)
         }
-        x
-    }
-    let quant = |uv: [f32; 2]| -> (i32, i32) { ((uv[0] * 10000.0).round() as i32, (uv[1] * 10000.0).round() as i32) };
-    let mut owner: std::collections::HashMap<(i32, i32), u32> = std::collections::HashMap::with_capacity(tc * 2);
-    for t in 0..tc {
-        let tu = t as u32;
-        for k in 0..3 {
-            let key = quant(uvs[t * 3 + k]);
-            if let Some(&other) = owner.get(&key) {
-                let r0 = uf_find(&mut parent, tu);
-                let r1 = uf_find(&mut parent, other);
-                if r0 != r1 {
-                    parent[r1 as usize] = r0;
+
+        let mut cleaned_meshes = 0u32;
+        for (&id, mesh) in &mut self.meshes {
+            let mesh_allowed = allowed_domain.is_some() && allowed_mesh_ids.contains(&id);
+            let mut attr_dirty = false;
+            let mut mode_cleaned = false;
+            if !mesh_allowed {
+                if has_any(&mesh.attrs.vert_select) {
+                    mesh.attrs.vert_select.clear_all();
+                    attr_dirty = true;
                 }
-            } else {
-                owner.insert(key, tu);
-            }
-        }
-    }
-    (0..tc as u32).map(|t| uf_find(&mut parent, t)).collect()
-}
-
-/// Reconstructs quad & n-gon polygon loops from `geom.tri_to_face` so promoting a Catmull-Clark or
-/// polygon mesh into `HalfEdgeMesh` keeps pure quads instead of shattering them into triangles!
-fn reconstruct_polygons_from_tri_to_face(geom: &GeometryStore) -> Option<(Vec<u32>, Vec<u32>)> {
-    let tc = geom.tri_count();
-    if tc == 0 || geom.tri_to_face.len() != tc {
-        return None;
-    }
-    let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
-    if max_fid > tc.saturating_mul(4).saturating_add(1024) {
-        return None;
-    }
-    let mut face_tris: Vec<Vec<usize>> = vec![Vec::new(); max_fid + 1];
-    let mut has_poly = false;
-    for t in 0..tc {
-        let bucket = &mut face_tris[geom.tri_to_face[t] as usize];
-        bucket.push(t);
-        if bucket.len() > 1 {
-            has_poly = true;
-        }
-    }
-    if !has_poly {
-        // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
-        return None;
-    }
-    let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
-    let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);
-    offsets.push(0);
-    let mut next_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::with_capacity(8);
-    let mut edge_set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::with_capacity(12);
-
-    for tris in &face_tris {
-        if tris.is_empty() {
-            continue;
-        }
-        if tris.len() == 1 {
-            let tb = tris[0] * 3;
-            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
-            offsets.push(verts.len() as u32);
-            continue;
-        }
-        // Cancel internal diagonals `(a, b)` paired with `(b, a)` within the same polygon face.
-        edge_set.clear();
-        for &t in tris {
-            let tb = t * 3;
-            let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-            for k in 0..3 {
-                let a = tri[k];
-                let b = tri[(k + 1) % 3];
-                if !edge_set.remove(&(b, a)) {
-                    edge_set.insert((a, b));
+                if has_any(&mesh.attrs.edge_select) {
+                    mesh.attrs.edge_select.clear_all();
+                    attr_dirty = true;
+                }
+                if has_any(&mesh.attrs.face_select) {
+                    mesh.attrs.face_select.clear_all();
+                    attr_dirty = true;
+                }
+                if mesh.mode == MeshMode::Edit {
+                    mesh.mode = MeshMode::Object;
+                    mode_cleaned = true;
+                }
+            } else if let Some(dom) = allowed_domain {
+                if dom != SelectionDomain::Vertex && has_any(&mesh.attrs.vert_select) {
+                    mesh.attrs.vert_select.clear_all();
+                    attr_dirty = true;
+                }
+                if dom != SelectionDomain::Edge && has_any(&mesh.attrs.edge_select) {
+                    mesh.attrs.edge_select.clear_all();
+                    attr_dirty = true;
+                }
+                if dom != SelectionDomain::Face && has_any(&mesh.attrs.face_select) {
+                    mesh.attrs.face_select.clear_all();
+                    attr_dirty = true;
                 }
             }
+            if attr_dirty {
+                mesh.dirty.attribute_generation = mesh.dirty.attribute_generation.wrapping_add(1);
+            }
+            if attr_dirty || mode_cleaned {
+                cleaned_meshes += 1;
+            }
         }
-        let boundary_len = edge_set.len();
-        if boundary_len < 3 {
+        cleaned_meshes
+    }
+}
+
+/// Whether a triangle holds a point. Exact, as the triangles of dense meshes are tiny in the UVs.
+pub(crate) fn point_in_tri_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    let side = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let sides = [side(a, b), side(b, c), side(c, a)];
+    let in_reach = [0, 1].iter().all(|&k| p[k] >= a[k].min(b[k]).min(c[k]) && p[k] <= a[k].max(b[k]).max(c[k]));
+    in_reach && (sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0))
+}
+
+/// The triangle that holds a point of the UVs, or else the one whose middle is nearest, unless that is far away.
+pub(crate) fn uv_triangle_near(p: [f32; 2], uvs: &[[f32; 2]]) -> Option<usize> {
+    const REACH: f32 = 0.015;
+    let mut best = (f32::INFINITY, None);
+    for (t, tri) in uvs.chunks_exact(3).enumerate() {
+        if point_in_tri_2d(p, tri[0], tri[1], tri[2]) {
+            return Some(t);
+        }
+        let middle = [0, 1].map(|k| (tri[0][k] + tri[1][k] + tri[2][k]) / 3.0);
+        let away = (p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2);
+        if away < best.0 {
+            best = (away, Some(t));
+        }
+    }
+    best.1.filter(|_| best.0 <= REACH)
+}
+
+/// The faces that triangles were cut from, put back together and numbered without gaps. Triangles
+/// that share a number but do not make one simple face become faces of their own.
+struct PolygonFaces {
+    offsets: Vec<u32>,
+    verts: Vec<u32>,
+    tri_to_face: Vec<u32>,
+    /// The number each face had before.
+    old_ids: Vec<u32>,
+}
+
+impl PolygonFaces {
+    fn of(geom: &GeometryStore) -> Option<Self> {
+        let tc = geom.tri_count();
+        if tc == 0 || geom.tri_to_face.len() != tc {
+            return None;
+        }
+        let max_fid = geom.tri_to_face.iter().copied().max().unwrap_or(0) as usize;
+        if max_fid > tc.saturating_mul(4).saturating_add(1024) {
+            return None;
+        }
+        let mut starts = vec![0u32; max_fid + 2];
+        let mut has_poly = false;
+        for t in 0..tc {
+            let slot = geom.tri_to_face[t] as usize + 1;
+            starts[slot] += 1;
+            if starts[slot] > 1 {
+                has_poly = true;
+            }
+        }
+        if !has_poly {
+            // Every triangle already has its own distinct face ID -> no quads/n-gons to reconstruct.
+            return None;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut cursor = starts[..max_fid + 1].to_vec();
+        let mut face_tris_flat = vec![0usize; tc];
+        for t in 0..tc {
+            let fid = geom.tri_to_face[t] as usize;
+            let dst = cursor[fid] as usize;
+            face_tris_flat[dst] = t;
+            cursor[fid] += 1;
+        }
+        let mut offsets: Vec<u32> = Vec::with_capacity(max_fid + 2);
+        let mut verts: Vec<u32> = Vec::with_capacity(tc * 3);
+        offsets.push(0);
+        let mut tri_to_face = vec![0u32; tc];
+        let mut old_ids: Vec<u32> = Vec::with_capacity(max_fid + 1);
+        let mut next_map: crate::det_hash::DetHashMap<u32, u32> =
+            crate::det_hash::DetHashMap::with_capacity_and_hasher(8, Default::default());
+        let mut edge_set: crate::det_hash::DetHashSet<(u32, u32)> =
+            crate::det_hash::DetHashSet::with_capacity_and_hasher(12, Default::default());
+
+        for old_id in 0..=max_fid {
+            let tris = &face_tris_flat[starts[old_id] as usize..starts[old_id + 1] as usize];
+            if tris.is_empty() {
+                continue;
+            }
+            if tris.len() == 1 {
+                tri_to_face[tris[0]] = old_ids.len() as u32;
+                old_ids.push(old_id as u32);
+                let tb = tris[0] * 3;
+                verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                offsets.push(verts.len() as u32);
+                continue;
+            }
+            if tris.len() == 2 {
+                let b0 = tris[0] * 3;
+                let b1 = tris[1] * 3;
+                let t0 = [geom.tri_indices[b0], geom.tri_indices[b0 + 1], geom.tri_indices[b0 + 2]];
+                let t1 = [geom.tri_indices[b1], geom.tri_indices[b1 + 1], geom.tri_indices[b1 + 2]];
+                let mut quad: Option<[u32; 4]> = None;
+                'find_diag: for k in 0..3 {
+                    let u = t0[k];
+                    let v = t0[(k + 1) % 3];
+                    for m in 0..3 {
+                        if t1[m] == v && t1[(m + 1) % 3] == u {
+                            let opp = t1[(m + 2) % 3];
+                            if t0[0] != t0[1]
+                                && t0[1] != t0[2]
+                                && t0[2] != t0[0]
+                                && opp != t0[0]
+                                && opp != t0[1]
+                                && opp != t0[2]
+                            {
+                                quad = Some(match k {
+                                    0 => [t0[1], t0[2], t0[0], opp],
+                                    1 => [t0[0], t0[1], opp, t0[2]],
+                                    _ => [t0[0], t0[1], t0[2], opp],
+                                });
+                            }
+                            break 'find_diag;
+                        }
+                    }
+                }
+                if let Some(q) = quad {
+                    let new_fid = old_ids.len() as u32;
+                    tri_to_face[tris[0]] = new_fid;
+                    tri_to_face[tris[1]] = new_fid;
+                    old_ids.push(old_id as u32);
+                    verts.extend_from_slice(&q);
+                    offsets.push(verts.len() as u32);
+                    continue;
+                }
+            }
+            // Cancel internal diagonals `(a, b)` paired with `(b, a)` within the same polygon face.
+            edge_set.clear();
             for &t in tris {
+                let tb = t * 3;
+                let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                for k in 0..3 {
+                    let a = tri[k];
+                    let b = tri[(k + 1) % 3];
+                    if !edge_set.remove(&(b, a)) {
+                        edge_set.insert((a, b));
+                    }
+                }
+            }
+            let boundary_len = edge_set.len();
+            if boundary_len < 3 {
+                for &t in tris {
+                    tri_to_face[t] = old_ids.len() as u32;
+                    old_ids.push(old_id as u32);
+                    let tb = t * 3;
+                    verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
+                    offsets.push(verts.len() as u32);
+                }
+                continue;
+            }
+            next_map.clear();
+            // A face cut into triangles has two fewer of them than corners. One that surrounds a vertex
+            // or lies in several pieces has not.
+            let mut simple = tris.len() + 2 == boundary_len;
+            // The first corner of the face that is on its rim, so that the same face always starts there.
+            let start = tris
+                .iter()
+                .flat_map(|&t| (0..3).map(move |k| (t * 3 + k, t * 3 + (k + 1) % 3)))
+                .map(|(a, b)| (geom.tri_indices[a], geom.tri_indices[b]))
+                .find(|edge| edge_set.contains(edge))
+                .map_or(0, |edge| edge.0);
+            for &(a, b) in &edge_set {
+                if next_map.insert(a, b).is_some() {
+                    simple = false;
+                    break;
+                }
+            }
+            if simple {
+                let base_len = verts.len();
+                let mut cur = start;
+                let mut ok = true;
+                for walked in 0..boundary_len {
+                    verts.push(cur);
+                    if let Some(&nx) = next_map.get(&cur) {
+                        cur = nx;
+                        if cur == start && walked + 1 < boundary_len {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && cur == start {
+                    tris.iter().for_each(|&t| tri_to_face[t] = old_ids.len() as u32);
+                    old_ids.push(old_id as u32);
+                    offsets.push(verts.len() as u32);
+                    continue;
+                }
+                verts.truncate(base_len);
+            }
+            for &t in tris {
+                tri_to_face[t] = old_ids.len() as u32;
+                old_ids.push(old_id as u32);
                 let tb = t * 3;
                 verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
                 offsets.push(verts.len() as u32);
             }
-            continue;
         }
-        next_map.clear();
-        let mut simple = true;
-        let mut start = 0u32;
-        for &(a, b) in &edge_set {
-            start = a;
-            if next_map.insert(a, b).is_some() {
-                simple = false;
-                break;
-            }
-        }
-        if simple {
-            let base_len = verts.len();
-            let mut cur = start;
-            let mut ok = true;
-            for _ in 0..boundary_len {
-                verts.push(cur);
-                if let Some(&nx) = next_map.get(&cur) {
-                    cur = nx;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && cur == start {
-                offsets.push(verts.len() as u32);
-                continue;
-            }
-            verts.truncate(base_len);
-        }
-        for &t in tris {
-            let tb = t * 3;
-            verts.extend_from_slice(&geom.tri_indices[tb..tb + 3]);
-            offsets.push(verts.len() as u32);
-        }
+        Some(Self { offsets, verts, tri_to_face, old_ids })
     }
-    Some((offsets, verts))
+}
+
+#[cfg(test)]
+mod selection_invariant_tests {
+    use super::*;
+    use crate::primitives::make_cube;
+    use crate::selection::SelectionDomain;
+
+    fn seed_mixed_selection(mesh: &mut Mesh) {
+        mesh.set_mode(MeshMode::Edit);
+        mesh.attrs.vert_select.set(0, true);
+        mesh.attrs.vert_select.set(1, true);
+        mesh.attrs.edge_select.set(0, true);
+        mesh.attrs.edge_select.set(2, true);
+        mesh.attrs.face_select.set(0, true);
+    }
+
+    #[test]
+    fn unselected_mesh_with_mixed_selection_and_edit_mode_is_wiped() {
+        let mut scene = Scene::new();
+        let kept = scene.add_mesh(make_cube(2.0));
+        let other = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(kept).unwrap());
+        seed_mixed_selection(scene.get_mut(other).unwrap());
+
+        let other_gen_before = scene.get(other).unwrap().dirty.attribute_generation;
+        let cleaned = scene.enforce_selection_invariant(&[kept], Some(SelectionDomain::Edge));
+        assert_eq!(cleaned, 2);
+
+        let m_other = scene.get(other).unwrap();
+        assert_eq!(m_other.attrs.vert_select.count_ones(), 0);
+        assert_eq!(m_other.attrs.edge_select.count_ones(), 0);
+        assert_eq!(m_other.attrs.face_select.count_ones(), 0);
+        assert_eq!(m_other.mode, MeshMode::Object);
+        assert_eq!(m_other.dirty.attribute_generation, other_gen_before + 1);
+    }
+
+    #[test]
+    fn selected_mesh_keeps_only_allowed_domain_and_wipes_other_two() {
+        let mut scene = Scene::new();
+        let id = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(id).unwrap());
+
+        let gen_before = scene.get(id).unwrap().dirty.attribute_generation;
+        let cleaned = scene.enforce_selection_invariant(&[id], Some(SelectionDomain::Edge));
+        assert_eq!(cleaned, 1);
+
+        let m = scene.get(id).unwrap();
+        assert_eq!(m.mode, MeshMode::Edit);
+        assert_eq!(m.attrs.vert_select.count_ones(), 0);
+        assert_eq!(m.attrs.edge_select.count_ones(), 2);
+        assert_eq!(m.attrs.face_select.count_ones(), 0);
+        assert_eq!(m.dirty.attribute_generation, gen_before + 1);
+    }
+
+    #[test]
+    fn none_domain_wipes_all_domains_and_resets_edit_mode_to_object() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(make_cube(2.0));
+        let b = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(a).unwrap());
+        scene.get_mut(b).unwrap().set_mode(MeshMode::Sculpt);
+        scene.get_mut(b).unwrap().attrs.vert_select.set(0, true);
+
+        let cleaned = scene.enforce_selection_invariant(&[a, b], None);
+        assert_eq!(cleaned, 2);
+
+        let ma = scene.get(a).unwrap();
+        assert_eq!(ma.mode, MeshMode::Object);
+        assert_eq!(ma.attrs.vert_select.count_ones(), 0);
+        assert_eq!(ma.attrs.edge_select.count_ones(), 0);
+        assert_eq!(ma.attrs.face_select.count_ones(), 0);
+
+        let mb = scene.get(b).unwrap();
+        assert_eq!(mb.mode, MeshMode::Sculpt, "Non-Edit modes such as Sculpt must be preserved");
+        assert_eq!(mb.attrs.vert_select.count_ones(), 0);
+        assert_eq!(mb.attrs.edge_select.count_ones(), 0);
+        assert_eq!(mb.attrs.face_select.count_ones(), 0);
+    }
+
+    #[test]
+    fn clean_second_call_is_zero_dirty_bump_noop() {
+        let mut scene = Scene::new();
+        let a = scene.add_mesh(make_cube(2.0));
+        let b = scene.add_mesh(make_cube(2.0));
+        seed_mixed_selection(scene.get_mut(a).unwrap());
+        seed_mixed_selection(scene.get_mut(b).unwrap());
+
+        assert_eq!(scene.enforce_selection_invariant(&[a], Some(SelectionDomain::Face)), 2);
+        let gen_a = scene.get(a).unwrap().dirty.attribute_generation;
+        let gen_b = scene.get(b).unwrap().dirty.attribute_generation;
+
+        assert_eq!(scene.enforce_selection_invariant(&[a], Some(SelectionDomain::Face)), 0);
+        assert_eq!(scene.get(a).unwrap().dirty.attribute_generation, gen_a);
+        assert_eq!(scene.get(b).unwrap().dirty.attribute_generation, gen_b);
+    }
 }

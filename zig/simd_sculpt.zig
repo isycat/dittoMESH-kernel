@@ -597,6 +597,108 @@ pub export fn dm_zig_sculpt_grab(
     return res;
 }
 
+/// Sculpt Layer brush: raises vertices along `(dir_x, dir_y, dir_z)` until they stand
+/// `height * falloff * (1 - mask)` above `orig_p`, or lowers them if `height` is negative. One that is
+/// already further stays where it is.
+pub export fn dm_zig_sculpt_layer(
+    px: [*]f32,
+    py: [*]f32,
+    pz: [*]f32,
+    orig_px: [*]const f32,
+    orig_py: [*]const f32,
+    orig_pz: [*]const f32,
+    mask: ?[*]const f32,
+    count: usize,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    dir_x: f32,
+    dir_y: f32,
+    dir_z: f32,
+    radius_sq: f32,
+    height: f32,
+    falloff_curve: u32,
+) callconv(.c) AabbResult {
+    const inf: f32 = 3.402823466e+38;
+    var min_xv: V8 = @splat(inf);
+    var min_yv: V8 = @splat(inf);
+    var min_zv: V8 = @splat(inf);
+    var max_xv: V8 = @splat(-inf);
+    var max_yv: V8 = @splat(-inf);
+    var max_zv: V8 = @splat(-inf);
+
+    const cxv: V8 = @splat(cx);
+    const cyv: V8 = @splat(cy);
+    const czv: V8 = @splat(cz);
+    const dxv: V8 = @splat(dir_x);
+    const dyv: V8 = @splat(dir_y);
+    const dzv: V8 = @splat(dir_z);
+    const side: f32 = if (height < 0.0) -1.0 else 1.0;
+    const sidev: V8 = @splat(side);
+    const hv: V8 = @splat(height);
+    const inv_r2_s = if (radius_sq > 1e-20) 1.0 / radius_sq else 0.0;
+    const inv_r2: V8 = @splat(inv_r2_s);
+
+    var modified: u32 = 0;
+    var i: usize = 0;
+    while (i + LANE <= count) : (i += LANE) {
+        var vx = load8(px, i);
+        var vy = load8(py, i);
+        var vz = load8(pz, i);
+        const ox = load8(orig_px, i);
+        const oy = load8(orig_py, i);
+        const oz = load8(orig_pz, i);
+        const rx = ox - cxv;
+        const ry = oy - cyv;
+        const rz = oz - czv;
+        const f = m.evalFalloff8(rx * rx + ry * ry + rz * rz, inv_r2, falloff_curve) * loadMaskFactor8(mask, i);
+        const missing = hv * f - ((vx - ox) * dxv + (vy - oy) * dyv + (vz - oz) * dzv);
+        const push = @select(f32, f > m.ZERO8, sidev * @max(m.ZERO8, sidev * missing), m.ZERO8);
+        const hits: @Vector(LANE, u32) = @select(u32, push != m.ZERO8, @as(@Vector(LANE, u32), @splat(1)), @as(@Vector(LANE, u32), @splat(0)));
+        const h = @reduce(.Add, hits);
+        if (h > 0) {
+            modified += h;
+            vx += dxv * push;
+            vy += dyv * push;
+            vz += dzv * push;
+            store8(px, i, vx);
+            store8(py, i, vy);
+            store8(pz, i, vz);
+        }
+        min_xv = @min(min_xv, vx);
+        min_yv = @min(min_yv, vy);
+        min_zv = @min(min_zv, vz);
+        max_xv = @max(max_xv, vx);
+        max_yv = @max(max_yv, vy);
+        max_zv = @max(max_zv, vz);
+    }
+
+    var res = finishAabb(min_xv, min_yv, min_zv, max_xv, max_yv, max_zv, modified);
+    while (i < count) : (i += 1) {
+        const rx = orig_px[i] - cx;
+        const ry = orig_py[i] - cy;
+        const rz = orig_pz[i] - cz;
+        const f = m.evalFalloffScalar(rx * rx + ry * ry + rz * rz, inv_r2_s, falloff_curve) * loadMaskFactorScalar(mask, i);
+        if (f > 0.0) {
+            const up = (px[i] - orig_px[i]) * dir_x + (py[i] - orig_py[i]) * dir_y + (pz[i] - orig_pz[i]) * dir_z;
+            const push = side * @max(0.0, side * (height * f - up));
+            if (push != 0.0) {
+                res.modified_count += 1;
+                px[i] += dir_x * push;
+                py[i] += dir_y * push;
+                pz[i] += dir_z * push;
+            }
+        }
+        res.min_x = @min(res.min_x, px[i]);
+        res.min_y = @min(res.min_y, py[i]);
+        res.min_z = @min(res.min_z, pz[i]);
+        res.max_x = @max(res.max_x, px[i]);
+        res.max_y = @max(res.max_y, py[i]);
+        res.max_z = @max(res.max_z, pz[i]);
+    }
+    return res;
+}
+
 /// Sculpt Pinch / Crease brush: pulls toward brush center (`pinch_strength`) and optionally pushes along `(dir_x, dir_y, dir_z)` (`normal_strength`).
 pub export fn dm_zig_sculpt_pinch_crease(
     px: [*]f32,

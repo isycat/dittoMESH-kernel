@@ -14,6 +14,7 @@
 use std::f32::consts::TAU;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
+use crate::pool::parallel_for;
 use crate::rigging::{quat_from_axis_angle, quat_from_two_vectors, quat_rotate};
 use crate::scene::Mesh;
 
@@ -99,32 +100,56 @@ impl BezierSpline3D {
         let segs = if self.cyclic { n } else { n - 1 };
         let total = segs * sps + if self.cyclic { 0 } else { 1 };
         let mut out = Vec::with_capacity(total);
+        let inv_sps = 1.0 / sps as f32;
+        let inv_segs = 1.0 / segs as f32;
 
         for s in 0..segs {
             let a = &self.points[s];
             let b = &self.points[(s + 1) % n];
+            let p0 = a.co;
+            let p1 = a.handle_right;
+            let p2 = b.handle_left;
+            let p3 = b.co;
+            let d10 = sub3(p1, p0);
+            let d21 = sub3(p2, p1);
+            let d32 = sub3(p3, p2);
+            let fallback_tan = norm3(sub3(p3, p0));
+            let rad_delta = b.radius - a.radius;
+            let tilt_delta = b.tilt - a.tilt;
+            let s_f = s as f32;
             let steps = if !self.cyclic && s + 1 == segs { sps + 1 } else { sps };
             for k in 0..steps {
-                let t = k as f32 / sps as f32;
+                let t = k as f32 * inv_sps;
                 let u = 1.0 - t;
-                let p0 = a.co;
-                let p1 = a.handle_right;
-                let p2 = b.handle_left;
-                let p3 = b.co;
+                let u2 = u * u;
+                let t2 = t * t;
+                let b0 = u2 * u;
+                let b1 = 3.0 * u2 * t;
+                let b2 = 3.0 * u * t2;
+                let b3 = t2 * t;
                 let pos = [
-                    u * u * u * p0[0] + 3.0 * u * u * t * p1[0] + 3.0 * u * t * t * p2[0] + t * t * t * p3[0],
-                    u * u * u * p0[1] + 3.0 * u * u * t * p1[1] + 3.0 * u * t * t * p2[1] + t * t * t * p3[1],
-                    u * u * u * p0[2] + 3.0 * u * u * t * p1[2] + 3.0 * u * t * t * p2[2] + t * t * t * p3[2],
+                    b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+                    b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+                    b0 * p0[2] + b1 * p1[2] + b2 * p2[2] + b3 * p3[2],
                 ];
+                let db0 = 3.0 * u2;
+                let db1 = 6.0 * u * t;
+                let db2 = 3.0 * t2;
                 let dpos = [
-                    3.0 * u * u * (p1[0] - p0[0]) + 6.0 * u * t * (p2[0] - p1[0]) + 3.0 * t * t * (p3[0] - p2[0]),
-                    3.0 * u * u * (p1[1] - p0[1]) + 6.0 * u * t * (p2[1] - p1[1]) + 3.0 * t * t * (p3[1] - p2[1]),
-                    3.0 * u * u * (p1[2] - p0[2]) + 6.0 * u * t * (p2[2] - p1[2]) + 3.0 * t * t * (p3[2] - p2[2]),
+                    db0 * d10[0] + db1 * d21[0] + db2 * d32[0],
+                    db0 * d10[1] + db1 * d21[1] + db2 * d32[1],
+                    db0 * d10[2] + db1 * d21[2] + db2 * d32[2],
                 ];
-                let tan = if len3(dpos) > 1e-6 { norm3(dpos) } else { norm3(sub3(p3, p0)) };
-                let rad = (a.radius + (b.radius - a.radius) * t).max(1e-4);
-                let tilt = a.tilt + (b.tilt - a.tilt) * t;
-                let global_u = (s as f32 + t) / segs as f32;
+                let dlen2 = dot3(dpos, dpos);
+                let tan = if dlen2 > 1e-12 {
+                    let inv_dl = 1.0 / dlen2.sqrt();
+                    [dpos[0] * inv_dl, dpos[1] * inv_dl, dpos[2] * inv_dl]
+                } else {
+                    fallback_tan
+                };
+                let rad = (a.radius + rad_delta * t).max(1e-4);
+                let tilt = a.tilt + tilt_delta * t;
+                let global_u = (s_f + t) * inv_segs;
                 out.push(SplineSample { pos, tangent: tan, radius: rad, tilt, u: global_u });
             }
         }
@@ -171,6 +196,7 @@ pub fn sweep_samples_with_profile(
     let mut normal = norm3(cross3(t0, up_ref));
     let mut binormal = norm3(cross3(t0, normal));
 
+    let inv_sides = 1.0 / sides as f32;
     for i in 0..n {
         let smp = samples[i];
         if i > 0 {
@@ -192,21 +218,24 @@ pub fn sweep_samples_with_profile(
                 smp.pos[1] + eff_n[1] * rx + eff_b[1] * ry,
                 smp.pos[2] + eff_n[2] * rx + eff_b[2] * ry,
             ]);
-            uvs.push([s as f32 / sides as f32, smp.u]);
+            uvs.push([s as f32 * inv_sides, smp.u]);
         }
     }
 
-    let mut offsets = vec![0u32];
-    let mut flat = Vec::new();
     let segs = if cyclic { n } else { n - 1 };
+    let mut offsets = Vec::with_capacity(segs * sides + 3);
+    offsets.push(0u32);
+    let mut flat = Vec::with_capacity(segs * sides * 4 + sides * 2);
     for i in 0..segs {
-        let ni = (i + 1) % n;
+        let ni = if i + 1 == n { 0 } else { i + 1 };
+        let row_i = i * sides;
+        let row_ni = ni * sides;
         for s in 0..sides {
-            let ns = (s + 1) % sides;
-            let a = (i * sides + s) as u32;
-            let b = (i * sides + ns) as u32;
-            let c = (ni * sides + ns) as u32;
-            let d = (ni * sides + s) as u32;
+            let ns = if s + 1 == sides { 0 } else { s + 1 };
+            let a = (row_i + s) as u32;
+            let b = (row_i + ns) as u32;
+            let c = (row_ni + ns) as u32;
+            let d = (row_ni + s) as u32;
             flat.extend_from_slice(&[a, b, c, d]);
             offsets.push(flat.len() as u32);
         }
@@ -331,12 +360,18 @@ impl NurbsCurve3D {
             num[2] += cp[2] * bw;
             den += bw;
         }
-        if den > 1e-9 { [num[0] / den, num[1] / den, num[2] / den] } else { [0.0; 3] }
+        if den > 1e-9 {
+            let inv = 1.0 / den;
+            [num[0] * inv, num[1] * inv, num[2] * inv]
+        } else {
+            [0.0; 3]
+        }
     }
 
     pub fn sample_points(&self, count: u32) -> Vec<[f32; 3]> {
         let n = count.clamp(2, 2048) as usize;
-        (0..n).map(|i| self.evaluate(i as f32 / (n - 1) as f32)).collect()
+        let inv = 1.0 / (n - 1) as f32;
+        (0..n).map(|i| self.evaluate(i as f32 * inv)).collect()
     }
 }
 
@@ -388,7 +423,12 @@ impl NurbsSurface3D {
                 den += w;
             }
         }
-        if den > 1e-9 { [num[0] / den, num[1] / den, num[2] / den] } else { [0.0; 3] }
+        if den > 1e-9 {
+            let inv = 1.0 / den;
+            [num[0] * inv, num[1] * inv, num[2] * inv]
+        } else {
+            [0.0; 3]
+        }
     }
 
     /// Evaluates this NURBS surface into a clean quad `Mesh` with exact UV0!
@@ -397,23 +437,78 @@ impl NurbsSurface3D {
         let sv = res_v.clamp(2, 256) as usize;
         let mut verts = Vec::with_capacity((su + 1) * (sv + 1));
         let mut uvs = Vec::with_capacity((su + 1) * (sv + 1));
-        for j in 0..=sv {
-            let v = j as f32 / sv as f32;
-            for i in 0..=su {
-                let u = i as f32 / su as f32;
-                verts.push(self.evaluate(u, v));
-                uvs.push([u, v]);
+        let valid = self.nu > 0 && self.nv > 0 && self.grid.len() >= self.nu * self.nv;
+        let inv_su = 1.0 / su as f32;
+        let inv_sv = 1.0 / sv as f32;
+        if valid {
+            let bu_nz: Vec<Vec<(usize, f32)>> = (0..=su)
+                .map(|i| {
+                    bspline_basis(self.nu, self.degree_u, &self.knots_u, i as f32 * inv_su)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(_, b)| b != 0.0)
+                        .collect()
+                })
+                .collect();
+            let bv_nz: Vec<Vec<(usize, f32)>> = (0..=sv)
+                .map(|j| {
+                    bspline_basis(self.nv, self.degree_v, &self.knots_v, j as f32 * inv_sv)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|&(_, b)| b != 0.0)
+                        .collect()
+                })
+                .collect();
+            for j in 0..=sv {
+                let v = j as f32 * inv_sv;
+                let bv = &bv_nz[j];
+                for i in 0..=su {
+                    let u = i as f32 * inv_su;
+                    let bu = &bu_nz[i];
+                    let mut num = [0.0f32; 3];
+                    let mut den = 0.0f32;
+                    for &(cj, bv_j) in bv {
+                        let row_off = cj * self.nu;
+                        for &(ci, bu_i) in bu {
+                            let cp = self.grid[row_off + ci];
+                            let w = bu_i * bv_j * cp[3].max(1e-6);
+                            num[0] += cp[0] * w;
+                            num[1] += cp[1] * w;
+                            num[2] += cp[2] * w;
+                            den += w;
+                        }
+                    }
+                    let pos = if den > 1e-9 {
+                        let inv = 1.0 / den;
+                        [num[0] * inv, num[1] * inv, num[2] * inv]
+                    } else {
+                        [0.0; 3]
+                    };
+                    verts.push(pos);
+                    uvs.push([u, v]);
+                }
+            }
+        } else {
+            for j in 0..=sv {
+                let v = j as f32 * inv_sv;
+                for i in 0..=su {
+                    verts.push([0.0; 3]);
+                    uvs.push([i as f32 * inv_su, v]);
+                }
             }
         }
-        let mut offsets = vec![0u32];
+        let mut offsets = Vec::with_capacity(su * sv + 1);
+        offsets.push(0u32);
         let mut flat = Vec::with_capacity(su * sv * 4);
         let row = su + 1;
         for j in 0..sv {
+            let r0 = j * row;
+            let r1 = (j + 1) * row;
             for i in 0..su {
-                let a = (j * row + i) as u32;
+                let a = (r0 + i) as u32;
                 let b = a + 1;
-                let c = ((j + 1) * row + i + 1) as u32;
-                let d = ((j + 1) * row + i) as u32;
+                let c = (r1 + i + 1) as u32;
+                let d = (r1 + i) as u32;
                 flat.extend_from_slice(&[a, b, c, d]);
                 offsets.push(flat.len() as u32);
             }
@@ -503,11 +598,188 @@ impl MetaballField {
                 }
             };
             if d2_norm < 1.0 {
-                let w = (1.0 - d2_norm).powf(stiff.max(1.0));
+                let w = wyvill_weight(d2_norm, stiff);
                 if neg { sum -= w; } else { sum += w; }
             }
         }
         sum - self.threshold
+    }
+
+    /// Evaluates the signed potential field on an `(nx, ny, nz)` grid by splatting each element
+    /// strictly inside its compact-support voxel AABB, parallelized across disjoint Z slabs.
+    pub(crate) fn eval_grid(&self, bmin: [f32; 3], vs: f32, nx: usize, ny: usize, nz: usize) -> Vec<f32> {
+        struct ElemBounds {
+            elem_idx: usize,
+            x0: usize,
+            x1: usize,
+            y0: usize,
+            y1: usize,
+            z0: usize,
+            z1: usize,
+        }
+
+        let inv_vs = 1.0 / vs;
+        let max_x = (nx - 1) as isize;
+        let max_y = (ny - 1) as isize;
+        let max_z = (nz - 1) as isize;
+        let mut bounds: Vec<ElemBounds> = Vec::with_capacity(self.elements.len());
+        let mut z_counts = vec![0usize; nz];
+
+        for (elem_idx, el) in self.elements.iter().enumerate() {
+            let (emin, emax) = match *el {
+                MetaballPrim::Ball { center, radius, .. } => {
+                    let r = radius * 2.0;
+                    ([center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + r])
+                }
+                MetaballPrim::Capsule { a, b, radius, .. } => {
+                    let r = radius * 2.0;
+                    (
+                        [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[2].min(b[2]) - r],
+                        [a[0].max(b[0]) + r, a[1].max(b[1]) + r, a[2].max(b[2]) + r],
+                    )
+                }
+                MetaballPrim::Ellipsoid { center, radii, .. } => {
+                    let rx = radii[0] * 2.0;
+                    let ry = radii[1] * 2.0;
+                    let rz = radii[2] * 2.0;
+                    ([center[0] - rx, center[1] - ry, center[2] - rz], [center[0] + rx, center[1] + ry, center[2] + rz])
+                }
+            };
+            let lx = ((emin[0] - bmin[0]) * inv_vs).floor() as isize;
+            let hx = ((emax[0] - bmin[0]) * inv_vs).ceil() as isize;
+            let ly = ((emin[1] - bmin[1]) * inv_vs).floor() as isize;
+            let hy = ((emax[1] - bmin[1]) * inv_vs).ceil() as isize;
+            let lz = ((emin[2] - bmin[2]) * inv_vs).floor() as isize;
+            let hz = ((emax[2] - bmin[2]) * inv_vs).ceil() as isize;
+            if hx < 0 || lx > max_x || hy < 0 || ly > max_y || hz < 0 || lz > max_z {
+                continue;
+            }
+            let x0 = lx.max(0) as usize;
+            let x1 = hx.min(max_x) as usize;
+            let y0 = ly.max(0) as usize;
+            let y1 = hy.min(max_y) as usize;
+            let z0 = lz.max(0) as usize;
+            let z1 = hz.min(max_z) as usize;
+            for count in &mut z_counts[z0..=z1] {
+                *count += 1;
+            }
+            bounds.push(ElemBounds { elem_idx, x0, x1, y0, y1, z0, z1 });
+        }
+
+        let mut z_offsets = Vec::with_capacity(nz + 1);
+        let mut total_entries = 0usize;
+        for &c in &z_counts {
+            z_offsets.push(total_entries);
+            total_entries += c;
+        }
+        z_offsets.push(total_entries);
+
+        let mut z_cursor = z_offsets[..nz].to_vec();
+        let mut z_elems = vec![0usize; total_entries];
+        for (bi, b) in bounds.iter().enumerate() {
+            for z in b.z0..=b.z1 {
+                let slot = z_cursor[z];
+                z_elems[slot] = bi;
+                z_cursor[z] = slot + 1;
+            }
+        }
+
+        let mut field = vec![-self.threshold; nx * ny * nz];
+        let slice_len = nx * ny;
+        let field_addr = field.as_mut_ptr() as usize;
+        let elements = &self.elements;
+
+        parallel_for(nz, 1, |z_start, z_end| {
+            for z in z_start..z_end {
+                let pz = bmin[2] + z as f32 * vs;
+                let slab = unsafe {
+                    std::slice::from_raw_parts_mut((field_addr as *mut f32).add(z * slice_len), slice_len)
+                };
+                for &bi in &z_elems[z_offsets[z]..z_offsets[z + 1]] {
+                    let b = &bounds[bi];
+                    match elements[b.elem_idx] {
+                        MetaballPrim::Ball { center, radius, stiffness, negative } => {
+                            let inv_r2 = 1.0 / (4.0 * radius * radius);
+                            let dz = pz - center[2];
+                            let dz2 = dz * dz;
+                            if dz2 * inv_r2 >= 1.0 {
+                                continue;
+                            }
+                            for y in b.y0..=b.y1 {
+                                let dy = (bmin[1] + y as f32 * vs) - center[1];
+                                let dyz2 = dy * dy + dz2;
+                                if dyz2 * inv_r2 >= 1.0 {
+                                    continue;
+                                }
+                                let row = y * nx;
+                                for x in b.x0..=b.x1 {
+                                    let dx = (bmin[0] + x as f32 * vs) - center[0];
+                                    let d2_norm = (dx * dx + dyz2) * inv_r2;
+                                    if d2_norm < 1.0 {
+                                        let w = wyvill_weight(d2_norm, stiffness);
+                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                    }
+                                }
+                            }
+                        }
+                        MetaballPrim::Capsule { a, b: cb, radius, stiffness, negative } => {
+                            let ab = sub3(cb, a);
+                            let inv_ab2 = 1.0 / dot3(ab, ab).max(1e-12);
+                            let inv_r2 = 1.0 / (4.0 * radius * radius);
+                            let apz = pz - a[2];
+                            let apz_abz = apz * ab[2];
+                            for y in b.y0..=b.y1 {
+                                let py = bmin[1] + y as f32 * vs;
+                                let apy = py - a[1];
+                                let apyz_ab = apy * ab[1] + apz_abz;
+                                let row = y * nx;
+                                for x in b.x0..=b.x1 {
+                                    let px = bmin[0] + x as f32 * vs;
+                                    let apx = px - a[0];
+                                    let t = ((apx * ab[0] + apyz_ab) * inv_ab2).clamp(0.0, 1.0);
+                                    let dx = px - (a[0] + ab[0] * t);
+                                    let dy = py - (a[1] + ab[1] * t);
+                                    let dz = pz - (a[2] + ab[2] * t);
+                                    let d2_norm = (dx * dx + dy * dy + dz * dz) * inv_r2;
+                                    if d2_norm < 1.0 {
+                                        let w = wyvill_weight(d2_norm, stiffness);
+                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                    }
+                                }
+                            }
+                        }
+                        MetaballPrim::Ellipsoid { center, radii, stiffness, negative } => {
+                            let inv_rx = 1.0 / (radii[0] * 2.0);
+                            let inv_ry = 1.0 / (radii[1] * 2.0);
+                            let inv_rz = 1.0 / (radii[2] * 2.0);
+                            let nz_n = (pz - center[2]) * inv_rz;
+                            let nz2 = nz_n * nz_n;
+                            if nz2 >= 1.0 {
+                                continue;
+                            }
+                            for y in b.y0..=b.y1 {
+                                let ny_n = ((bmin[1] + y as f32 * vs) - center[1]) * inv_ry;
+                                let nyz2 = ny_n * ny_n + nz2;
+                                if nyz2 >= 1.0 {
+                                    continue;
+                                }
+                                let row = y * nx;
+                                for x in b.x0..=b.x1 {
+                                    let nx_n = ((bmin[0] + x as f32 * vs) - center[0]) * inv_rx;
+                                    let d2_norm = nx_n * nx_n + nyz2;
+                                    if d2_norm < 1.0 {
+                                        let w = wyvill_weight(d2_norm, stiffness);
+                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        field
     }
 
     /// Extracts a watertight quad `Mesh` from this Metaball implicit field via Dual Surface Nets!
@@ -544,20 +816,10 @@ impl MetaballField {
         let ny = (((bmax[1] - bmin[1]) / vs).ceil() as usize + 2).clamp(4, 160);
         let nz = (((bmax[2] - bmin[2]) / vs).ceil() as usize + 2).clamp(4, 160);
 
-        let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * ny + y) * nx + x };
-        let mut field = vec![0.0f32; nx * ny * nz];
-        for z in 0..nz {
-            let pz = bmin[2] + z as f32 * vs;
-            for y in 0..ny {
-                let py = bmin[1] + y as f32 * vs;
-                for x in 0..nx {
-                    let px = bmin[0] + x as f32 * vs;
-                    field[idx3(x, y, z)] = self.eval_signed([px, py, pz]);
-                }
-            }
-        }
+        let slice_len = nx * ny;
+        let field = self.eval_grid(bmin, vs, nx, ny, nz);
 
-        // Surface Nets dual vertices per active cell (sign change across 8 corners)
+        // Surface Nets dual vertices per active cell (sign change across 8 corners), parallel over Z slabs.
         const EDGES: [(usize, usize); 12] = [
             (0, 1), (2, 3), (4, 5), (6, 7),
             (0, 2), (1, 3), (4, 6), (5, 7),
@@ -567,41 +829,71 @@ impl MetaballField {
             [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0],
             [0, 0, 1], [1, 0, 1], [0, 1, 1], [1, 1, 1],
         ];
-        let mut cell_vert = vec![u32::MAX; nx * ny * nz];
-        let mut verts: Vec<[f32; 3]> = Vec::new();
-        for z in 0..(nz - 1) {
-            for y in 0..(ny - 1) {
-                for x in 0..(nx - 1) {
-                    let mut cval = [0.0f32; 8];
-                    let mut mask = 0u8;
-                    for c in 0..8 {
-                        let v = field[idx3(x + CORNERS[c][0], y + CORNERS[c][1], z + CORNERS[c][2])];
-                        cval[c] = v;
-                        if v > 0.0 { mask |= 1 << c; }
-                    }
-                    if mask == 0 || mask == 255 { continue; }
-                    let mut sum = [0.0f32; 3];
-                    let mut cnt = 0u32;
-                    for &(e0, e1) in &EDGES {
-                        let (v0, v1) = (cval[e0], cval[e1]);
-                        if (v0 > 0.0) != (v1 > 0.0) {
-                            let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
-                            for k in 0..3 {
-                                let p0 = CORNERS[e0][k] as f32;
-                                let p1 = CORNERS[e1][k] as f32;
-                                sum[k] += p0 + (p1 - p0) * t;
-                            }
-                            cnt += 1;
+        let z_cells = nz - 1;
+        let mut slab_verts: Vec<Vec<(usize, [f32; 3])>> = (0..z_cells).map(|_| Vec::new()).collect();
+        let slab_addr = slab_verts.as_mut_ptr() as usize;
+        let field_ref = &field;
+        parallel_for(z_cells, 2, |z_start, z_end| {
+            for z in z_start..z_end {
+                let out = unsafe { &mut *(slab_addr as *mut Vec<(usize, [f32; 3])>).add(z) };
+                let z_base = z * slice_len;
+                for y in 0..(ny - 1) {
+                    let row = z_base + y * nx;
+                    for x in 0..(nx - 1) {
+                        let base = row + x;
+                        let base_y = base + nx;
+                        let base_z = base + slice_len;
+                        let base_yz = base_z + nx;
+                        let cval = [
+                            field_ref[base],
+                            field_ref[base + 1],
+                            field_ref[base_y],
+                            field_ref[base_y + 1],
+                            field_ref[base_z],
+                            field_ref[base_z + 1],
+                            field_ref[base_yz],
+                            field_ref[base_yz + 1],
+                        ];
+                        let mut mask = 0u8;
+                        for (c, &v) in cval.iter().enumerate() {
+                            if v > 0.0 { mask |= 1 << c; }
                         }
+                        if mask == 0 || mask == 255 { continue; }
+                        let mut sum = [0.0f32; 3];
+                        let mut cnt = 0u32;
+                        for &(e0, e1) in &EDGES {
+                            let (v0, v1) = (cval[e0], cval[e1]);
+                            if (v0 > 0.0) != (v1 > 0.0) {
+                                let t = (v0 / (v0 - v1)).clamp(0.0, 1.0);
+                                for k in 0..3 {
+                                    let p0 = CORNERS[e0][k] as f32;
+                                    let p1 = CORNERS[e1][k] as f32;
+                                    sum[k] += p0 + (p1 - p0) * t;
+                                }
+                                cnt += 1;
+                            }
+                        }
+                        let inv = 1.0 / cnt.max(1) as f32;
+                        out.push((
+                            base,
+                            [
+                                bmin[0] + (x as f32 + sum[0] * inv) * vs,
+                                bmin[1] + (y as f32 + sum[1] * inv) * vs,
+                                bmin[2] + (z as f32 + sum[2] * inv) * vs,
+                            ],
+                        ));
                     }
-                    let inv = 1.0 / cnt.max(1) as f32;
-                    cell_vert[idx3(x, y, z)] = verts.len() as u32;
-                    verts.push([
-                        bmin[0] + (x as f32 + sum[0] * inv) * vs,
-                        bmin[1] + (y as f32 + sum[1] * inv) * vs,
-                        bmin[2] + (z as f32 + sum[2] * inv) * vs,
-                    ]);
                 }
+            }
+        });
+
+        let total_verts: usize = slab_verts.iter().map(|s| s.len()).sum();
+        let mut cell_vert = vec![u32::MAX; nx * ny * nz];
+        let mut verts: Vec<[f32; 3]> = Vec::with_capacity(total_verts);
+        for slab in slab_verts {
+            for (ci, pos) in slab {
+                cell_vert[ci] = verts.len() as u32;
+                verts.push(pos);
             }
         }
 
@@ -619,47 +911,41 @@ impl MetaballField {
         };
 
         for z in 1..(nz - 1) {
+            let z_base = z * slice_len;
             for y in 1..(ny - 1) {
+                let row = z_base + y * nx;
                 for x in 1..(nx - 1) {
-                    let v0 = field[idx3(x, y, z)] > 0.0;
+                    let i = row + x;
+                    let v0 = field[i] > 0.0;
                     // +X edge
-                    if x + 1 < nx {
-                        let vx = field[idx3(x + 1, y, z)] > 0.0;
-                        if v0 != vx {
-                            push_quad(
-                                cell_vert[idx3(x, y - 1, z - 1)],
-                                cell_vert[idx3(x, y, z - 1)],
-                                cell_vert[idx3(x, y, z)],
-                                cell_vert[idx3(x, y - 1, z)],
-                                !v0,
-                            );
-                        }
+                    if v0 != (field[i + 1] > 0.0) {
+                        push_quad(
+                            cell_vert[i - nx - slice_len],
+                            cell_vert[i - slice_len],
+                            cell_vert[i],
+                            cell_vert[i - nx],
+                            !v0,
+                        );
                     }
                     // +Y edge
-                    if y + 1 < ny {
-                        let vy = field[idx3(x, y + 1, z)] > 0.0;
-                        if v0 != vy {
-                            push_quad(
-                                cell_vert[idx3(x - 1, y, z - 1)],
-                                cell_vert[idx3(x - 1, y, z)],
-                                cell_vert[idx3(x, y, z)],
-                                cell_vert[idx3(x, y, z - 1)],
-                                !v0,
-                            );
-                        }
+                    if v0 != (field[i + nx] > 0.0) {
+                        push_quad(
+                            cell_vert[i - 1 - slice_len],
+                            cell_vert[i - 1],
+                            cell_vert[i],
+                            cell_vert[i - slice_len],
+                            !v0,
+                        );
                     }
                     // +Z edge
-                    if z + 1 < nz {
-                        let vz = field[idx3(x, y, z + 1)] > 0.0;
-                        if v0 != vz {
-                            push_quad(
-                                cell_vert[idx3(x - 1, y - 1, z)],
-                                cell_vert[idx3(x, y - 1, z)],
-                                cell_vert[idx3(x, y, z)],
-                                cell_vert[idx3(x - 1, y, z)],
-                                !v0,
-                            );
-                        }
+                    if v0 != (field[i + slice_len] > 0.0) {
+                        push_quad(
+                            cell_vert[i - 1 - nx],
+                            cell_vert[i - nx],
+                            cell_vert[i],
+                            cell_vert[i - 1],
+                            !v0,
+                        );
                     }
                 }
             }
@@ -669,6 +955,21 @@ impl MetaballField {
         // Ensure consistent outward orientation
         mesh.recalculate_normals_outside();
         mesh
+    }
+}
+
+#[inline]
+fn wyvill_weight(d2_norm: f32, stiff: f32) -> f32 {
+    let one_minus = 1.0 - d2_norm;
+    let s = stiff.max(1.0);
+    if (s - 2.0).abs() < 1e-6 {
+        one_minus * one_minus
+    } else if (s - 1.0).abs() < 1e-6 {
+        one_minus
+    } else if (s - 3.0).abs() < 1e-6 {
+        one_minus * one_minus * one_minus
+    } else {
+        one_minus.powf(s)
     }
 }
 
@@ -682,5 +983,53 @@ impl MetaballField {
 #[inline] fn len3(a: [f32; 3]) -> f32 { dot3(a, a).sqrt() }
 #[inline] fn norm3(a: [f32; 3]) -> [f32; 3] {
     let l = len3(a);
-    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 1.0, 0.0] }
+    if l > 1e-12 {
+        let inv = 1.0 / l;
+        [a[0] * inv, a[1] * inv, a[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metaball_splatted_grid_matches_eval_signed_exactly() {
+        let mut field = MetaballField::new(0.45);
+        field.add_ball([0.0, 0.0, 0.0], 0.4, false);
+        field.add_ball([0.35, 0.1, -0.1], 0.3, true);
+        field.add_capsule([-0.4, -0.2, 0.0], [0.5, 0.3, 0.2], 0.25, false);
+        field.add_ellipsoid([0.1, -0.35, 0.25], [0.4, 0.2, 0.3], false);
+        field.elements.push(MetaballPrim::Ball {
+            center: [-0.2, 0.4, -0.15],
+            radius: 0.28,
+            stiffness: 2.5,
+            negative: false,
+        });
+
+        let bmin = [-1.2, -1.2, -1.2];
+        let vs = 0.12;
+        let (nx, ny, nz) = (22, 22, 22);
+        let grid = field.eval_grid(bmin, vs, nx, ny, nz);
+        let mut max_err = 0.0f32;
+        for z in 0..nz {
+            let pz = bmin[2] + z as f32 * vs;
+            for y in 0..ny {
+                let py = bmin[1] + y as f32 * vs;
+                for x in 0..nx {
+                    let px = bmin[0] + x as f32 * vs;
+                    let expected = field.eval_signed([px, py, pz]);
+                    let got = grid[(z * ny + y) * nx + x];
+                    max_err = max_err.max((got - expected).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-5, "splatted grid diverged from eval_signed: max_err={max_err}");
+
+        let mesh = field.to_mesh(0.12);
+        assert!(mesh.geom.vertex_count() > 20, "expected watertight metaball mesh");
+        assert!(mesh.geom.tri_count() > 20, "expected triangulated surface");
+    }
 }

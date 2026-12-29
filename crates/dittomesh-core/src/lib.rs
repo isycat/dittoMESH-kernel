@@ -2,35 +2,58 @@
 
 pub mod animation;
 pub mod attr;
+mod bevel;
 pub mod bitset;
 pub mod boolean;
 pub mod cad_bridge;
+mod carry;
+pub mod clips;
 pub mod curves;
 pub mod data_transfer;
 pub mod decimate;
+mod deflate;
+mod packed_blocks;
+pub mod det_hash;
 pub mod dirty;
 pub mod dittomat;
+pub mod dynamesh;
 pub mod edit;
 pub mod edit_advanced;
 pub mod edit_b5;
 pub mod edit_b5_ext;
+pub mod edit_preview;
+#[cfg(test)]
+mod edit_preview_tests;
+pub mod edit_history;
 pub mod edit_ops;
 pub mod export_3mf;
 pub mod fluid;
+pub mod fill_maps;
 pub mod geo_nodes;
 pub mod geometry;
 pub mod grease_pencil;
 pub mod hair;
+pub mod hidden_backs;
 pub mod image_io;
 pub mod io;
+mod corner_colors;
+mod own_normals;
 pub mod io_d3d;
 pub mod io_scene;
+pub mod mask_effects;
+mod mask_lanes;
+pub mod mask_pictures;
+pub mod layer_filters;
 pub mod material_graph;
 pub mod mat_graph_runner;
+pub mod face_sets;
 pub mod material_layers;
 pub mod menu_ops;
+pub mod mesh_delta;
 pub mod modifiers;
 pub mod multires;
+#[cfg(test)]
+mod multires_tests;
 pub mod paint;
 pub mod paint_tile_engine;
 pub mod pbvh;
@@ -39,25 +62,55 @@ pub mod point_cache;
 pub mod pool;
 pub mod primitives;
 pub mod ray_bvh;
+pub mod refine_attrs;
 pub mod remesh;
 pub mod retopo;
 pub mod rigging;
+pub mod skeleton_history;
 pub mod scene;
 pub mod sculpt;
 pub mod sculpt_b5;
 pub mod sculpt_b5_ext;
 pub mod sculpt_filters;
 pub mod sculpt_layers;
+#[cfg(test)]
+mod sculpt_layers_tests;
+#[cfg(test)]
+mod sculpt_brush_tests;
 pub mod selection;
 pub mod shapekeys;
 pub mod skin;
+mod skin_rest;
+#[cfg(test)]
+mod edit_attr_tests;
+#[cfg(test)]
+mod edit_shape_tests;
+#[cfg(test)]
+mod posed_edit_tests;
 pub mod subdiv;
+pub mod mesh_bake;
+pub mod tangents;
+pub mod baked_map;
+mod rect_tex;
+pub mod slot_part;
+mod steady_math;
+pub mod strokes;
+mod surface_map;
+pub mod surface_upload;
+mod texture_pack;
+mod tile_blend;
+pub mod tiled_tex;
 pub mod topology;
 pub mod undo;
 pub mod uv;
+mod uv_autoseam;
+mod uv_charts;
 pub mod uv_ext;
 pub mod uv_pack_pro;
+mod uv_seams;
 pub mod viewport;
+mod jpeg_encode;
+mod webp_encode;
 pub mod webp_io;
 pub mod weight_paint;
 pub mod zig_ffi;
@@ -74,10 +127,11 @@ pub use curves::{BezierPoint3D, BezierSpline3D, MetaballField, MetaballPrim, Nur
 pub use data_transfer::{DataTransferFlags, apply_mesh_transform, closest_point_on_triangle, dual_mesh, transfer_mesh_data};
 pub use retopo::{
     SNAP_MASK_EDGE, SNAP_MASK_FACE, SNAP_MASK_VERTEX, ShrinkwrapMode, SnapHit, retopo_add_quad,
-    retopo_extrude_boundary_edge, retopo_snap_and_relax, shrinkwrap_vertices,
-    snap_point_to_surface, snap_query_scene,
+    retopo_extrude_boundary_edge, retopo_snap_and_relax, shrinkwrap_vertices, snap_point_on_mesh,
+    snap_point_to_mesh, snap_point_to_surface, snap_query_scene,
 };
 pub use dirty::{DirtyFlags, DirtyRange, DirtyTracker};
+pub use dynamesh::{DynaMeshError, DynaMeshParams, DynaMeshReport, DynaSize, JobControl, RemeshEngine, incremental_remesh, remesh_engine, set_incremental_remesh, set_remesh_engine};
 pub use edit::EditResult;
 pub use edit_b5::{MiterMode, TriangulateMethod};
 pub use edit_b5_ext::CustomNormalOp;
@@ -90,9 +144,12 @@ pub use image_io::{decode_webp, encode_webp_lossless, is_webp};
 pub use io_scene::SceneAsset;
 pub use material_graph::{
     ColorDepth, ColorSpace, GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode,
-    MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D,
+    MaterialGraph, MeshMapKind, NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, Texture, Composite,
     VoronoiMode, convert_color_space, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear,
 };
+pub use fill_maps::{FillMaps, PackedPbrMaps};
+pub use layer_filters::ChannelFilter;
+pub use mask_pictures::{MaskPicture, PictureChannel};
 pub use material_layers::{
     AnchorChannel, ChannelBlendOverrides, CustomChannelSpec, LayerFilter, MaskEffect, MaskEffectOp,
     MaskStack, MaterialLayer, MaterialLayerKind, MaterialLayerStack, MaterialUndoPatch,
@@ -112,6 +169,7 @@ pub use rigging::{
     CorrectiveShapeDriver, EvaluatedPose, IkLimits, KeyframeInterp, LimitDistanceMode, RigAction,
     RollRecalcMode, Skeleton, SparseWeightTable,
 };
+pub use skeleton_history::SkeletonHistory;
 pub use scene::{Mesh, MeshMode, Scene};
 pub use sculpt::{BrushAlpha, BrushKind, BrushParams, DabResult, FalloffCurve, SculptStroke, SymmetryFlags};
 pub use sculpt_b5_ext::{alpha_stamp_preset, vdm_preset};
@@ -127,6 +185,7 @@ pub use selection::{
     SelectionDomain,
 };
 pub use shapekeys::{ShapeKey, ShapeKeyStack};
+pub use slot_part::{SlotPaint, SlotPart};
 pub use skin::{SkinData, SkinMode};
 pub use topology::{HalfEdgeMesh, NONE};
 pub use undo::UndoStack;
@@ -1045,6 +1104,8 @@ mod tests {
         assert!(uvm.uv_average_islands_scale() >= 1);
         assert_eq!(uvm.uv_lightmap_pack(0.02), 12);
         assert!(uvm.uv_select_overlapping().is_empty(), "Lightmap Pack must have ZERO overlapping UV triangles!");
+        assert_eq!(uvm.uv_follow_active_quads(0), 1, "Follow Active Quads must stop at seams!");
+        uvm.attrs.edge_seam.clear_all();
         assert_eq!(uvm.uv_follow_active_quads(0), 6, "Follow Active Quads must unwrap all 6 cube quads!");
         assert!(uvm.uv_transform(&[0, 1, 2], [0.5, 0.5], [0.05, 0.0], 0.1, [1.0, 1.0], 0.25) >= 3);
         assert!(uvm.uv_align(&[0, 1, 2], UvAlignMode::AlignX) == 3);
@@ -2191,8 +2252,8 @@ mod tests {
         assert_eq!(imp_skel.bones.len(), 3);
         assert_eq!(imp_skel.bones[1].name, "Spine");
         assert_eq!(imp_skel.bones[1].parent, Some(0));
-        assert_eq!(asset.actions.len(), 1);
-        assert!(asset.actions[0].keyframes.len() >= 2);
+        assert_eq!(imp_skel.actions.len(), 1);
+        assert!(imp_skel.actions[0].keyframes.len() >= 2);
 
         // 2. OpenUSD ASCII (.usda) roundtrip
         let usda = io_scene::export_usda(&mesh, Some(&skel));
@@ -2896,8 +2957,8 @@ mod tests {
             Modifier::Boolean { op: BooleanOp::Union, operand: empty_g.clone() },
             Modifier::SmoothByAngle { angle_degrees: 30.0 },
             Modifier::WeightedNormal { keep_sharp: true },
-            Modifier::Shrinkwrap { target: empty_g.clone(), offset: 0.0, mode: 0 },
-            Modifier::Shrinkwrap { target: cube_g, offset: 0.05, mode: 0 },
+            Modifier::Shrinkwrap { target: empty_g.clone(), source: None, offset: 0.0, mode: 0 },
+            Modifier::Shrinkwrap { target: cube_g, source: None, offset: 0.05, mode: 0 },
             Modifier::SimpleDeform { mode: SimpleDeformMode::Twist, factor: f32::NAN, axis: 1 },
             Modifier::Lattice { dims: [0, 0, 0], min: [-1.0; 3], max: [1.0; 3], offsets: Vec::new() },
             Modifier::Weld { threshold: 1e-4 },
@@ -2937,7 +2998,7 @@ mod tests {
             "PixelProcessor div-by-zero / sqrt(-4) leaked NaN/Inf!"
         );
 
-        // 4. All 31 Sculpt BrushKind variants on a real sculpted mesh -> zero panics, zero NaNs!
+        // 4. All 32 Sculpt BrushKind variants on a real sculpted mesh -> zero panics, zero NaNs!
         let mut sc = primitives::make_icosphere(1.0, 2);
         sc.set_mode(MeshMode::Sculpt);
         let all_brushes = [
@@ -2948,7 +3009,7 @@ mod tests {
             BrushKind::Flatten, BrushKind::Scrape, BrushKind::MultiPlaneScrape, BrushKind::Fill,
             BrushKind::Twist, BrushKind::Pose, BrushKind::Boundary, BrushKind::Cloth,
             BrushKind::Mask, BrushKind::WeightPaint, BrushKind::FaceSet, BrushKind::VertexPaint,
-            BrushKind::PaintSmear, BrushKind::SceneProject, BrushKind::Simplify,
+            BrushKind::PaintSmear, BrushKind::SceneProject, BrushKind::Simplify, BrushKind::Remesh,
         ];
         for bk in all_brushes {
             sc.begin_sculpt_stroke(bk, [0.0, 1.0, 0.0]);

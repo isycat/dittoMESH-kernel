@@ -8,19 +8,44 @@
 //!   `LayerElementNormal`, `LayerElementUV`) + `Model::LimbNode` Skeleton hierarchy!
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::image_io;
-use crate::material_graph::{PbrTextureSet, Tex2D};
-use crate::rigging::{BoneKeyframe, KeyframeInterp, RigAction, Skeleton};
+use crate::material_graph::{PbrTextureSet, Tex2D, srgb_to_linear};
+use crate::material_layers::{MaterialLayerStack, SlotMaps};
+use crate::rigging::{RigAction, Skeleton};
 use crate::scene::Mesh;
 
-/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton + Animation Clips + Material Names + PBR Textures).
+mod clip_keys;
+mod fbx_clips;
+mod fbx_text;
+mod fbx_write;
+mod gltf_clips;
+mod gltf_graph;
+mod gltf_materials;
+mod gltf_read;
+mod imported_materials;
+mod materialx_files;
+mod parts;
+mod surface;
+mod usd_read;
+#[cfg(test)]
+mod clip_tests;
+#[cfg(test)]
+mod exchange_tests;
+
+pub use fbx_write::{export_fbx_ascii, export_fbx_binary};
+pub use imported_materials::{ImportedMaterial, ImportedMaterials, ImportedPicture};
+pub use materialx_files::{MaterialFile, export_material_file};
+pub use parts::ImportedPart;
+pub use usd_read::import_usda;
+
+/// Full imported/exported 3D scene bundle (Mesh + optional Skeleton with its Animation Clips + Material Names + PBR Textures).
 #[derive(Debug, Clone)]
 pub struct SceneAsset {
     pub mesh: Mesh,
     pub skeleton: Option<Skeleton>,
-    pub actions: Vec<RigAction>,
     pub material_names: Vec<String>,
     pub pbr_textures: Option<PbrTextureSet>,
 }
@@ -32,7 +57,7 @@ pub struct SceneAsset {
 #[derive(Debug, Clone)]
 enum Json {
     Null,
-    Bool,
+    Bool(bool),
     Num(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -79,8 +104,8 @@ impl<'a> JsonParser<'a> {
             b'{' => self.parse_obj(),
             b'[' => self.parse_arr(),
             b'"' => self.parse_str().map(Json::Str),
-            b't' if self.b[self.i..].starts_with(b"true") => { self.i += 4; Ok(Json::Bool) }
-            b'f' if self.b[self.i..].starts_with(b"false") => { self.i += 5; Ok(Json::Bool) }
+            b't' if self.b[self.i..].starts_with(b"true") => { self.i += 4; Ok(Json::Bool(true)) }
+            b'f' if self.b[self.i..].starts_with(b"false") => { self.i += 5; Ok(Json::Bool(false)) }
             b'n' if self.b[self.i..].starts_with(b"null") => { self.i += 4; Ok(Json::Null) }
             b'-' | b'0'..=b'9' => self.parse_num(),
             c => Err(format!("unexpected JSON char '{}'", c as char)),
@@ -88,30 +113,72 @@ impl<'a> JsonParser<'a> {
         self.depth -= 1;
         res
     }
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.i + 4 > self.b.len() {
+            return Err("truncated \\uXXXX escape in JSON".into());
+        }
+        let s = std::str::from_utf8(&self.b[self.i..self.i + 4]).map_err(|_| "bad utf8 in \\uXXXX")?;
+        let code = u16::from_str_radix(s, 16).map_err(|_| format!("invalid \\uXXXX escape {s}"))?;
+        self.i += 4;
+        Ok(code)
+    }
     fn parse_str(&mut self) -> Result<String, String> {
         if self.i >= self.b.len() || self.b[self.i] != b'"' {
             return Err("expected '\"' for JSON string".into());
         }
         self.i += 1; // '"'
         let mut s = String::new();
+        let mut chunk_start = self.i;
         while self.i < self.b.len() {
             let c = self.b[self.i];
-            self.i += 1;
-            if c == b'"' { return Ok(s); }
-            if c == b'\\' && self.i < self.b.len() {
+            if c == b'"' {
+                let tail = std::str::from_utf8(&self.b[chunk_start..self.i]).map_err(|_| "bad utf8 in JSON string")?;
+                s.push_str(tail);
+                self.i += 1;
+                return Ok(s);
+            }
+            if c == b'\\' {
+                let seg = std::str::from_utf8(&self.b[chunk_start..self.i]).map_err(|_| "bad utf8 in JSON string")?;
+                s.push_str(seg);
+                self.i += 1;
+                if self.i >= self.b.len() {
+                    return Err("unterminated escape in JSON string".into());
+                }
                 let esc = self.b[self.i];
                 self.i += 1;
                 match esc {
                     b'"' => s.push('"'),
                     b'\\' => s.push('\\'),
                     b'/' => s.push('/'),
+                    b'b' => s.push('\u{0008}'),
+                    b'f' => s.push('\u{000C}'),
                     b'n' => s.push('\n'),
                     b'r' => s.push('\r'),
                     b't' => s.push('\t'),
+                    b'u' => {
+                        let hi = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&hi)
+                            && self.i + 2 <= self.b.len()
+                            && self.b[self.i] == b'\\'
+                            && self.b[self.i + 1] == b'u'
+                        {
+                            self.i += 2;
+                            let lo = self.parse_hex4()?;
+                            if (0xDC00..=0xDFFF).contains(&lo) {
+                                let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                                s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            } else {
+                                s.push('\u{FFFD}');
+                            }
+                        } else {
+                            s.push(char::from_u32(hi as u32).unwrap_or('\u{FFFD}'));
+                        }
+                    }
                     _ => s.push(esc as char),
                 }
+                chunk_start = self.i;
             } else {
-                s.push(c as char);
+                self.i += 1;
             }
         }
         Err("unterminated JSON string".into())
@@ -153,105 +220,415 @@ impl<'a> JsonParser<'a> {
 }
 
 fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 // ============================================================================
 // 1. Full glTF 2.0 `.glb` Export & Import (Mesh + Skeleton + Skin + RigActions!)
 // ============================================================================
 
-/// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
-/// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and **`RigAction` animations**!
+/// The painted maps that go into a file.
+enum SceneMaps<'a> {
+    None,
+    /// One set for the whole mesh.
+    One(&'a PbrTextureSet),
+    /// Every material slot has its own.
+    Slots(&'a SlotMaps),
+    /// What layers show on the material slot they belong to, or on all.
+    Layers(&'a [(Option<u32>, &'a MaterialLayerStack)]),
+}
+
+impl<'a> SceneMaps<'a> {
+    /// What these layers show. A single set for the whole mesh can still hold separate maps for each material.
+    fn of(stacks: &'a [(Option<u32>, &'a MaterialLayerStack)]) -> Self {
+        match stacks {
+            [] => Self::None,
+            [(None, stack)] => stack.current_slot_maps().map_or(Self::Layers(stacks), Self::Slots),
+            _ => Self::Layers(stacks),
+        }
+    }
+}
+
+/// Appends `bytes` as a buffer view, and returns its number.
+fn push_bv(bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>) -> usize {
+    while bin.len() % 4 != 0 { bin.push(0); }
+    let target = target.map_or(String::new(), |t| format!(",\"target\":{t}"));
+    bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{},\"byteLength\":{}{target}}}", bin.len(), bytes.len()));
+    bin.extend_from_slice(bytes);
+    bvs.len() - 1
+}
+
+/// The bounds that glTF asks for with positions.
+fn position_range(bytes: &[u8]) -> String {
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for (i, b) in bytes.chunks_exact(4).enumerate() {
+        let c = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (min[i % 3], max[i % 3]) = (min[i % 3].min(c), max[i % 3].max(c));
+    }
+    if bytes.is_empty() { (min, max) = ([0.0; 3], [0.0; 3]); }
+    format!(",\"min\":[{},{},{}],\"max\":[{},{},{}]", min[0], min[1], min[2], max[0], max[1], max[2])
+}
+
+/// The vertex buffer glTF needs: one normal, one UV and one tangent per vertex. A vertex on a crease or a UV
+/// seam, or between mirrored islands, or between coloured faces, is repeated; the copies follow the original vertices.
+struct GltfVertices {
+    /// Mesh vertex behind each exported vertex. The first `vertex_count` entries are the mesh's own.
+    source: Vec<u32>,
+    indices: Vec<u32>,
+    normals: Vec<[f32; 3]>,
+    /// UVs with V up, as in the mesh.
+    uvs: Option<Vec<[f32; 2]>>,
+    tangents: Option<Vec<[f32; 4]>>,
+    /// sRGB, as in the mesh.
+    colors: Option<Vec<[f32; 4]>>,
+}
+
+fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
+    let g = &mesh.geom;
+    let vc = g.vertex_count();
+    let mut source: Vec<u32> = (0..vc as u32).collect();
+    let mut indices = g.tri_indices.clone();
+    let corner_normals = mesh.shown_corner_normals();
+    // A vertex no triangle uses keeps its own.
+    let mut normals: Vec<[f32; 3]> = (0..vc).map(|v| [g.nx[v], g.ny[v], g.nz[v]]).collect();
+    let corner_colors = if colored { mesh.corner_colors() } else { None };
+    let mut colors = if colored { mesh.attrs.color0_vertex().filter(|c| c.len() == vc).map(<[_]>::to_vec) } else { None };
+    if let (Some(corner_colors), None) = (&corner_colors, &colors) {
+        colors = Some(vec![corner_colors[0]; vc]);
+    }
+    if indices.is_empty() {
+        return GltfVertices { source, indices, normals, uvs: None, tangents: None, colors };
+    }
+    let has_uvs = mesh.has_uv0();
+    let tri_uvs = if has_uvs { mesh.extract_triangle_uvs() } else { Vec::new() };
+    let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, &tri_uvs, &corner_normals) } else { Vec::new() };
+    let mut uvs = vec![[0.0f32; 2]; vc];
+    let mut tangents: Vec<[f32; 4]> = (0..vc)
+        .map(|v| {
+            let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
+            [t[0], t[1], t[2], 1.0]
+        })
+        .collect();
+    let bits = |n: [f32; 3], uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
+        [n[0], n[1], n[2], uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
+    };
+    let mut used = vec![false; vc];
+    let mut copies: crate::det_hash::DetHashMap<(u32, [u32; 13]), u32> = crate::det_hash::DetHashMap::default();
+    for (corner, index) in indices.iter_mut().enumerate() {
+        let v = *index as usize;
+        let n = corner_normals[corner];
+        // Triangles without UVs have none to split a vertex by.
+        let (uv, t) = if has_uvs { (tri_uvs[corner], corner_tangents[corner]) } else { (uvs[v], tangents[v]) };
+        let own = |at: usize| colors.as_ref().map_or([0.0; 4], |c| c[at]);
+        let color = corner_colors.as_ref().map_or_else(|| own(v), |c| c[corner]);
+        if !used[v] {
+            used[v] = true;
+            normals[v] = n;
+            uvs[v] = uv;
+            tangents[v] = t;
+            if let Some(colors) = &mut colors { colors[v] = color; }
+        } else if bits(normals[v], uvs[v], tangents[v], own(v)) != bits(n, uv, t, color) {
+            *index = *copies.entry((v as u32, bits(n, uv, t, color))).or_insert_with(|| {
+                source.push(v as u32);
+                normals.push(n);
+                uvs.push(uv);
+                tangents.push(t);
+                if let Some(colors) = &mut colors { colors.push(color); }
+                source.len() as u32 - 1
+            });
+        }
+    }
+    GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
+}
+
+/// The triangles of one material slot on one UV tile, which become a primitive with vertices of its own.
+struct SlotPart {
+    slot: u32,
+    /// Counted from the lower left. The first one for a material whose textures have no tiles.
+    tile: (u32, u32),
+    vertices: std::ops::Range<usize>,
+    /// Counted from the first of `vertices`.
+    indices: std::ops::Range<usize>,
+}
+
+impl GltfVertices {
+    /// Puts the triangles of every material slot and UV tile together. A vertex between two of them is repeated.
+    fn split(&mut self, places: &[Place]) -> Vec<SlotPart> {
+        let mut used = places.to_vec();
+        used.sort_unstable();
+        used.dedup();
+        let place_of = |Place { slot, v, u }: Place| (slot, (u, v));
+        if used.len() < 2 {
+            let (slot, tile) = place_of(used.first().copied().unwrap_or_default());
+            return vec![SlotPart { slot, tile, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
+        }
+        let mut order: Vec<u32> = (0..places.len() as u32).collect();
+        order.sort_by_key(|&t| places[t as usize]);
+        const NOWHERE: u32 = u32::MAX;
+        let mut place = vec![NOWHERE; self.source.len()];
+        let mut from: Vec<u32> = Vec::with_capacity(self.source.len());
+        let mut indices = Vec::with_capacity(self.indices.len());
+        let mut parts = Vec::with_capacity(used.len());
+        for triangles in order.chunk_by(|&a, &b| places[a as usize] == places[b as usize]) {
+            let (first_vertex, first_index) = (from.len(), indices.len());
+            for v in triangles.iter().flat_map(|&t| &self.indices[t as usize * 3..t as usize * 3 + 3]) {
+                let at = &mut place[*v as usize];
+                // A place from an earlier part doesn't count.
+                if *at == NOWHERE || (*at as usize) < first_vertex {
+                    *at = from.len() as u32;
+                    from.push(*v);
+                }
+                indices.push(*at - first_vertex as u32);
+            }
+            let (slot, tile) = place_of(places[triangles[0] as usize]);
+            parts.push(SlotPart { slot, tile, vertices: first_vertex..from.len(), indices: first_index..indices.len() });
+        }
+        // Vertices without a triangle go with the last part.
+        from.extend((0..place.len() as u32).filter(|&v| place[v as usize] == NOWHERE));
+        if let Some(last) = parts.last_mut() {
+            last.vertices.end = from.len();
+        }
+        fn pick<T: Copy>(values: &mut Vec<T>, from: &[u32]) {
+            *values = from.iter().map(|&v| values[v as usize]).collect();
+        }
+        pick(&mut self.source, &from);
+        pick(&mut self.normals, &from);
+        if let Some(uvs) = &mut self.uvs { pick(uvs, &from); }
+        if let Some(tangents) = &mut self.tangents { pick(tangents, &from); }
+        if let Some(colors) = &mut self.colors { pick(colors, &from); }
+        self.indices = indices;
+        parts
+    }
+}
+
+/// How a mesh is shaded: one normal for each vertex if that is enough, or one for each triangle corner.
+enum ShownNormals {
+    OfVertices(Vec<[f32; 3]>),
+    OfCorners(Vec<[f32; 3]>),
+}
+
+fn shown_normals(mesh: &Mesh) -> ShownNormals {
+    let g = &mesh.geom;
+    let corners = mesh.shown_corner_normals();
+    let mut of_vertices = vec![None; g.vertex_count()];
+    let one_each = corners.iter().zip(&g.tri_indices).all(|(n, &v)| of_vertices[v as usize].get_or_insert(*n) == n);
+    if !one_each {
+        return ShownNormals::OfCorners(corners);
+    }
+    ShownNormals::OfVertices(of_vertices.into_iter().enumerate().map(|(v, n)| n.unwrap_or([g.nx[v], g.ny[v], g.nz[v]])).collect())
+}
+
+/// Where a triangle belongs. In the order that the materials have in a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    slot: u32,
+    /// The UV tile, counted upwards and to the right.
+    v: u32,
+    u: u32,
+}
+
+/// The material slot of every triangle, and the UV tile for materials whose textures have several.
+fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
+    let slots = triangle_slots(mesh);
+    let count = slots.iter().max().map_or(0, |&slot| slot + 1);
+    let grids: Vec<(u32, u32)> = (0..count).map(|slot| maps.look(slot).map_or((1, 1), |look| look.grid())).collect();
+    let tiled = grids.iter().any(|&grid| grid != (1, 1)) && mesh.has_uv0();
+    let uvs = if tiled { mesh.extract_triangle_uvs() } else { Vec::new() };
+    let place = |(t, &slot): (usize, &u32)| {
+        let Some(corners) = uvs.get(t * 3..t * 3 + 3) else { return Place { slot, u: 0, v: 0 } };
+        let (columns, rows) = grids[slot as usize];
+        let tile = |axis: usize, count: u32| (corners.iter().map(|uv| uv[axis]).sum::<f32>() / 3.0).clamp(0.0, count as f32 - 1.0) as u32;
+        Place { slot, u: tile(0, columns), v: tile(1, rows) }
+    };
+    slots.iter().enumerate().map(place).collect()
+}
+
+/// The material slot of every triangle.
+fn triangle_slots(mesh: &Mesh) -> Vec<u32> {
+    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    let faces = &mesh.geom.tri_to_face;
+    (0..mesh.geom.tri_count()).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
+}
+
+/// Bones pose a mesh from its shape at rest, which for one from a file is the shape that it came with.
+fn bind_as_read(mesh: &mut Mesh) {
+    if crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count()).is_some() {
+        mesh.skin.capture_rest_pose(&mesh.geom);
+    }
+}
+
+/// The bones for a file that shows `mesh` as it is posed now, so their place now is their rest there. None when nothing
+/// binds the mesh to them.
+pub fn exported_skeleton(mesh: &Mesh, skeleton: &Skeleton) -> Option<Skeleton> {
+    let (bones, _) = crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count())?;
+    if crate::skin::max_bone_index(bones) >= skeleton.bones.len() {
+        return None;
+    }
+    let mut posed = skeleton.clone();
+    posed.apply_pose_as_rest();
+    Some(posed)
+}
+
+/// The mesh and the bones for a file that has clips: the mesh as it is at rest, and the bones with their clips and the pose
+/// that they have now. None when the skeleton has no clips or nothing binds the mesh to it.
+pub fn exported_clips(mesh: &Mesh, skeleton: &Skeleton) -> Option<(Mesh, Skeleton)> {
+    if skeleton.actions.is_empty() {
+        return None;
+    }
+    let (bones, _) = crate::skin_rest::influences(&mesh.attrs, mesh.geom.vertex_count())?;
+    if crate::skin::max_bone_index(bones) >= skeleton.bones.len() {
+        return None;
+    }
+    Some((mesh.at_rest()?, skeleton.clone()))
+}
+
+/// The format of the textures in a `.glb`. Channels that need more than 256 steps are PNG in any case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureFormat {
+    /// Lossless and the smallest, with `EXT_texture_webp`. Programs without that extension can't open the file.
+    #[default]
+    Webp,
+    /// Lossless, for every program.
+    Png,
+    /// Colours lose a little. Everything else, and colours with transparency, is PNG.
+    Jpeg,
+}
+
+/// Exports a full **glTF 2.0 `.glb`** containing Mesh (`POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `COLOR_0`,
+/// `JOINTS_0`, `WEIGHTS_0`), optional **`Skeleton` hierarchy + Inverse Bind Matrices**, and its clips, with those of `actions`
+/// after them. `mesh` is the shape at rest, and the nodes have the pose of the skeleton.
 pub fn export_glb_scene(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction]) -> Vec<u8> {
-    export_glb_scene_with_pbr(mesh, skeleton, actions, None, false)
+    export_glb_scene_with_pbr(mesh, skeleton, actions, None, TextureFormat::Png)
 }
 
 /// Exports a full **glTF 2.0 `.glb`** with optional embedded PBR textures (`baseColor`, `metallicRoughness` + `occlusion`,
-/// `normal`, `emissive`). When `use_webp` is true, embeds RFC 9649 lossless WebP images using Khronos `EXT_texture_webp`!
+/// `normal`, `emissive`).
 pub fn export_glb_scene_with_pbr(
     mesh: &Mesh,
     skeleton: Option<&Skeleton>,
     actions: &[RigAction],
     pbr: Option<&PbrTextureSet>,
-    use_webp: bool,
+    format: TextureFormat,
 ) -> Vec<u8> {
+    write_glb(mesh, skeleton, actions, pbr.map_or(SceneMaps::None, SceneMaps::One), format)
+}
+
+/// Exports a `.glb` with what the layers of `stack` show. While these still hold separate maps for the material slots
+/// of the mesh, every material gets its own.
+pub fn export_glb_scene_painted(
+    mesh: &Mesh,
+    skeleton: Option<&Skeleton>,
+    actions: &[RigAction],
+    stack: &MaterialLayerStack,
+    format: TextureFormat,
+) -> Vec<u8> {
+    export_glb_scene_with_stacks(mesh, skeleton, actions, &[(None, stack)], format)
+}
+
+/// [`export_glb_scene_painted`] for a mesh with several sets of layers, each with the material slot that it belongs to.
+pub fn export_glb_scene_with_stacks(
+    mesh: &Mesh,
+    skeleton: Option<&Skeleton>,
+    actions: &[RigAction],
+    stacks: &[(Option<u32>, &MaterialLayerStack)],
+    format: TextureFormat,
+) -> Vec<u8> {
+    write_glb(mesh, skeleton, actions, SceneMaps::of(stacks), format)
+}
+
+fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], maps: SceneMaps, format: TextureFormat) -> Vec<u8> {
     let g = &mesh.geom;
-    let vc = g.vertex_count();
-    let ic = g.tri_indices.len();
+    let mesh_vc = g.vertex_count();
+    // glTF multiplies vertex colours with the base colour, which already has them once the mesh is painted.
+    let mut verts = gltf_vertices(mesh, matches!(maps, SceneMaps::None));
+    let parts = verts.split(&triangle_places(mesh, &maps));
+    let source = || verts.source.iter().map(|&v| v as usize);
+    let vc = verts.source.len();
+    let ic = verts.indices.len();
     let mut bin: Vec<u8> = Vec::with_capacity(vc * 64 + ic * 4 + 4096);
     let mut bvs: Vec<String> = Vec::new();
     let mut accs: Vec<String> = Vec::new();
 
-    let push_bv = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, bytes: &[u8], target: Option<u32>| -> usize {
-        while bin.len() % 4 != 0 { bin.push(0); }
-        let off = bin.len();
-        bin.extend_from_slice(bytes);
-        let id = bvs.len();
-        if let Some(t) = target {
-            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{},\"target\":{t}}}", bytes.len()));
-        } else {
-            bvs.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{}}}", bytes.len()));
-        }
-        id
-    };
-
     // 0. Indices (u32 SCALAR)
     let mut idx_bytes = Vec::with_capacity(ic * 4);
-    for &i in &g.tri_indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
+    for &i in &verts.indices { idx_bytes.extend_from_slice(&i.to_le_bytes()); }
     let bv_idx = push_bv(&mut bin, &mut bvs, &idx_bytes, Some(34963));
-    let acc_idx = accs.len();
-    accs.push(format!("{{\"bufferView\":{bv_idx},\"componentType\":5125,\"count\":{ic},\"type\":\"SCALAR\"}}"));
+    let part_indices: Vec<usize> = parts
+        .iter()
+        .map(|part| {
+            let (offset, count) = (part.indices.start * 4, part.indices.len());
+            accs.push(format!("{{\"bufferView\":{bv_idx},\"byteOffset\":{offset},\"componentType\":5125,\"count\":{count},\"type\":\"SCALAR\"}}"));
+            accs.len() - 1
+        })
+        .collect();
+    // Every part reads its own stretch of the same attributes.
+    let mut part_attrs: Vec<Vec<String>> = vec![Vec::new(); parts.len()];
+    let mut push_attribute = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, accs: &mut Vec<String>, name: &str, kind: (u32, &str), bytes: &[u8]| {
+        let stride = bytes.len().checked_div(vc).unwrap_or(0);
+        let bv = push_bv(bin, bvs, bytes, Some(34962));
+        if parts.len() > 1 {
+            // Accessors that share a view need its stride.
+            let view = bvs[bv].len() - 1;
+            bvs[bv].insert_str(view, &format!(",\"byteStride\":{stride}"));
+        }
+        for (part, attrs) in parts.iter().zip(&mut part_attrs) {
+            let (offset, count) = (part.vertices.start * stride, part.vertices.len());
+            let range = if name == "POSITION" { position_range(&bytes[offset..offset + count * stride]) } else { String::new() };
+            attrs.push(format!("\"{name}\":{}", accs.len()));
+            accs.push(format!("{{\"bufferView\":{bv},\"byteOffset\":{offset},\"componentType\":{},\"count\":{count},\"type\":\"{}\"{range}}}", kind.0, kind.1));
+        }
+    };
 
     // 1. Positions (VEC3 f32 + min/max)
     let mut pos_bytes = Vec::with_capacity(vc * 12);
-    let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for v in 0..vc {
-        let p = [g.px[v], g.py[v], g.pz[v]];
-        for k in 0..3 { mn[k] = mn[k].min(p[k]); mx[k] = mx[k].max(p[k]); pos_bytes.extend_from_slice(&p[k].to_le_bytes()); }
+    for v in source() {
+        for c in [g.px[v], g.py[v], g.pz[v]] { pos_bytes.extend_from_slice(&c.to_le_bytes()); }
     }
-    if vc == 0 { mn = [0.0; 3]; mx = [0.0; 3]; }
-    let bv_pos = push_bv(&mut bin, &mut bvs, &pos_bytes, Some(34962));
-    let acc_pos = accs.len();
-    accs.push(format!(
-        "{{\"bufferView\":{bv_pos},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\",\"min\":[{},{},{}],\"max\":[{},{},{}]}}",
-        mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]
-    ));
+    push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), &pos_bytes);
 
     // 2. Normals (VEC3 f32)
     let mut nrm_bytes = Vec::with_capacity(vc * 12);
-    for v in 0..vc {
-        for val in [g.nx.get(v).copied().unwrap_or(0.0), g.ny.get(v).copied().unwrap_or(1.0), g.nz.get(v).copied().unwrap_or(0.0)] {
-            nrm_bytes.extend_from_slice(&val.to_le_bytes());
-        }
+    for normal in &verts.normals {
+        for val in normal { nrm_bytes.extend_from_slice(&val.to_le_bytes()); }
     }
-    let bv_nrm = push_bv(&mut bin, &mut bvs, &nrm_bytes, Some(34962));
-    let acc_nrm = accs.len();
-    accs.push(format!("{{\"bufferView\":{bv_nrm},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC3\"}}"));
+    push_attribute(&mut bin, &mut bvs, &mut accs, "NORMAL", (5126, "VEC3"), &nrm_bytes);
 
-    let mut prim_attrs = vec![format!("\"POSITION\":{acc_pos}"), format!("\"NORMAL\":{acc_nrm}")];
+    // 3. Optional UV0 (glTF counts V downwards) and MikkTSpace tangents. With V up in `uvs`, the
+    //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
+    if let (Some(uvs), Some(tangents)) = (&verts.uvs, &verts.tangents) {
+        let mut b = Vec::with_capacity(vc * 8);
+        for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&(1.0 - uv[1]).to_le_bytes()); }
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), &b);
 
-    // 3. Optional UV0
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            let mut b = Vec::with_capacity(vc * 8);
-            for uv in uvs { b.extend_from_slice(&uv[0].to_le_bytes()); b.extend_from_slice(&uv[1].to_le_bytes()); }
-            let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-            let acc = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC2\"}}"));
-            prim_attrs.push(format!("\"TEXCOORD_0\":{acc}"));
-        }
+        let mut b = Vec::with_capacity(vc * 16);
+        for t in tangents { for c in t { b.extend_from_slice(&c.to_le_bytes()); } }
+        push_attribute(&mut bin, &mut bvs, &mut accs, "TANGENT", (5126, "VEC4"), &b);
     }
 
-    // 4. Optional COLOR_0
-    if let Some(cols) = mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::COLOR0) {
-        if cols.len() == vc {
-            let mut b = Vec::with_capacity(vc * 16);
-            for c in cols { for k in 0..4 { b.extend_from_slice(&c[k].to_le_bytes()); } }
-            let bv = push_bv(&mut bin, &mut bvs, &b, Some(34962));
-            let acc = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
-            prim_attrs.push(format!("\"COLOR_0\":{acc}"));
+    // 4. Optional COLOR_0, which is linear in glTF
+    if let Some(colors) = &verts.colors {
+        let mut b = Vec::with_capacity(vc * 16);
+        for &[r, g, bl, a] in colors {
+            for c in [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(bl), a] { b.extend_from_slice(&c.to_le_bytes()); }
         }
+        push_attribute(&mut bin, &mut bvs, &mut accs, "COLOR_0", (5126, "VEC4"), &b);
     }
 
     // 5. Optional Skin JOINTS_0 & WEIGHTS_0
@@ -259,20 +636,14 @@ pub fn export_glb_scene_with_pbr(
         mesh.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4),
         mesh.attrs.get_vec4(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4),
     ) {
-        (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == vc && wi.len() == vc => {
+        (Some(AttrColumn::U16x4(ji)), Some(wi)) if ji.len() == mesh_vc && wi.len() == mesh_vc => {
             let mut jb = Vec::with_capacity(vc * 8);
-            for j in ji { for k in 0..4 { jb.extend_from_slice(&j[k].to_le_bytes()); } }
-            let bv_j = push_bv(&mut bin, &mut bvs, &jb, Some(34962));
-            let acc_j = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv_j},\"componentType\":5123,\"count\":{vc},\"type\":\"VEC4\"}}"));
-            prim_attrs.push(format!("\"JOINTS_0\":{acc_j}"));
+            for v in source() { for k in 0..4 { jb.extend_from_slice(&ji[v][k].to_le_bytes()); } }
+            push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), &jb);
 
             let mut wb = Vec::with_capacity(vc * 16);
-            for w in wi { for k in 0..4 { wb.extend_from_slice(&w[k].to_le_bytes()); } }
-            let bv_w = push_bv(&mut bin, &mut bvs, &wb, Some(34962));
-            let acc_w = accs.len();
-            accs.push(format!("{{\"bufferView\":{bv_w},\"componentType\":5126,\"count\":{vc},\"type\":\"VEC4\"}}"));
-            prim_attrs.push(format!("\"WEIGHTS_0\":{acc_w}"));
+            for v in source() { for k in 0..4 { wb.extend_from_slice(&wi[v][k].to_le_bytes()); } }
+            push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), &wb);
             true
         }
         _ => false,
@@ -298,13 +669,10 @@ pub fn export_glb_scene_with_pbr(
                     scene_roots.push(base_node + bi);
                 }
             }
-            for (bi, b) in skel.bones.iter().enumerate() {
-                let rel_pos = if let Some(p) = b.parent {
-                    let ph = skel.bones[p as usize].head;
-                    [b.head[0] - ph[0], b.head[1] - ph[1], b.head[2] - ph[2]]
-                } else {
-                    b.head
-                };
+            // The nodes show the bones as they are posed, and so do the ends of the bones, which glTF doesn't know.
+            let mut posed = Skeleton { bones: skel.bones.clone(), ..Skeleton::default() };
+            posed.apply_pose_as_rest();
+            for (bi, b) in posed.bones.iter().enumerate() {
                 let ch_str = if children[bi].is_empty() {
                     String::new()
                 } else {
@@ -312,23 +680,17 @@ pub fn export_glb_scene_with_pbr(
                     format!(",\"children\":[{}]", list.join(","))
                 };
                 nodes.push(format!(
-                    "{{\"name\":\"{}\",\"translation\":[{},{},{}],\"extras\":{{\"tail\":[{},{},{}],\"roll\":{}}}{ch_str}}}",
+                    "{{\"name\":\"{}\",{},\"extras\":{{\"tail\":[{},{},{}],\"roll\":{}}}{ch_str}}}",
                     json_escape(&b.name),
-                    rel_pos[0], rel_pos[1], rel_pos[2],
+                    gltf_clips::node_place(skel, bi),
                     b.tail[0], b.tail[1], b.tail[2],
                     b.roll
                 ));
             }
-            // Inverse Bind Matrices (column-major 4x4 translation = -head)
             let mut ibm_bytes = Vec::with_capacity(nb * 64);
             for b in &skel.bones {
-                let m: [f32; 16] = [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                    -b.head[0], -b.head[1], -b.head[2], 1.0,
-                ];
-                for val in m { ibm_bytes.extend_from_slice(&val.to_le_bytes()); }
+                let bind = clip_keys::matrix_of(&b.rest_transform().inverse());
+                for val in bind { ibm_bytes.extend_from_slice(&(val as f32).to_le_bytes()); }
             }
             let bv_ibm = push_bv(&mut bin, &mut bvs, &ibm_bytes, None);
             let acc_ibm = accs.len();
@@ -336,66 +698,8 @@ pub fn export_glb_scene_with_pbr(
             let j_list: Vec<String> = (0..nb).map(|i| (base_node + i).to_string()).collect();
             skins_json = format!(",\"skins\":[{{\"name\":\"{}\",\"inverseBindMatrices\":{acc_ibm},\"joints\":[{}]}}]", json_escape(&skel.name), j_list.join(","));
 
-            // Serialize RigActions as glTF `animations`!
-            if !actions.is_empty() {
-                let mut anim_entries = Vec::new();
-                for act in actions {
-                    let mut channels = Vec::new();
-                    let mut samplers = Vec::new();
-                    // Group flat RigAction keyframes by bone_id for glTF channels
-                    let mut grouped: BTreeMap<u16, Vec<&BoneKeyframe>> = BTreeMap::new();
-                    for kf in &act.keyframes {
-                        grouped.entry(kf.bone_id).or_default().push(kf);
-                    }
-                    for (bone_idx, kfs) in grouped {
-                        if (bone_idx as usize) >= nb || kfs.is_empty() { continue; }
-                        let mut tb = Vec::with_capacity(kfs.len() * 4);
-                        let mut rb = Vec::with_capacity(kfs.len() * 16);
-                        let mut trb = Vec::with_capacity(kfs.len() * 12);
-                        let (mut tmin, mut tmax) = (f32::INFINITY, f32::NEG_INFINITY);
-                        let rest_rel = if let Some(p) = skel.bones[bone_idx as usize].parent {
-                            let ph = skel.bones[p as usize].head;
-                            let h = skel.bones[bone_idx as usize].head;
-                            [h[0] - ph[0], h[1] - ph[1], h[2] - ph[2]]
-                        } else {
-                            skel.bones[bone_idx as usize].head
-                        };
-                        for kf in &kfs {
-                            let sec = kf.time;
-                            tmin = tmin.min(sec); tmax = tmax.max(sec);
-                            tb.extend_from_slice(&sec.to_le_bytes());
-                            for c in kf.rotation { rb.extend_from_slice(&c.to_le_bytes()); }
-                            for k in 0..3 { trb.extend_from_slice(&(rest_rel[k] + kf.location[k]).to_le_bytes()); }
-                        }
-                        let bv_t = push_bv(&mut bin, &mut bvs, &tb, None);
-                        let acc_t = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_t},\"componentType\":5126,\"count\":{},\"type\":\"SCALAR\",\"min\":[{tmin}],\"max\":[{tmax}]}}", kfs.len()));
-
-                        let bv_r = push_bv(&mut bin, &mut bvs, &rb, None);
-                        let acc_r = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_r},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}", kfs.len()));
-                        let samp_r = samplers.len();
-                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_r}}}"));
-                        channels.push(format!("{{\"sampler\":{samp_r},\"target\":{{\"node\":{},\"path\":\"rotation\"}}}}", base_node + bone_idx as usize));
-
-                        let bv_tr = push_bv(&mut bin, &mut bvs, &trb, None);
-                        let acc_tr = accs.len();
-                        accs.push(format!("{{\"bufferView\":{bv_tr},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"}}", kfs.len()));
-                        let samp_tr = samplers.len();
-                        samplers.push(format!("{{\"input\":{acc_t},\"interpolation\":\"LINEAR\",\"output\":{acc_tr}}}"));
-                        channels.push(format!("{{\"sampler\":{samp_tr},\"target\":{{\"node\":{},\"path\":\"translation\"}}}}", base_node + bone_idx as usize));
-                    }
-                    if !channels.is_empty() {
-                        anim_entries.push(format!(
-                            "{{\"name\":\"{}\",\"channels\":[{}],\"samplers\":[{}]}}",
-                            json_escape(&act.name), channels.join(","), samplers.join(",")
-                        ));
-                    }
-                }
-                if !anim_entries.is_empty() {
-                    anims_json = format!(",\"animations\":[{}]", anim_entries.join(","));
-                }
-            }
+            let clips: Vec<&RigAction> = skel.actions.iter().map(Arc::as_ref).chain(actions).collect();
+            anims_json = gltf_clips::write(skel, &clips, base_node, &mut bin, &mut bvs, &mut accs);
         } else {
             nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
         }
@@ -403,147 +707,30 @@ pub fn export_glb_scene_with_pbr(
         nodes.push(format!("{{\"name\":\"{}\",\"mesh\":0}}", json_escape(&mesh.name)));
     }
 
-    // 7. Optional embedded PBR textures (glTF 2.0 PNG or Khronos `EXT_texture_webp`!)
-    let mut extensions_json = String::new();
-    let mut materials_json = String::new();
-    let mut textures_json = String::new();
-    let mut images_json = String::new();
-    let mut prim_mat_suffix = String::new();
-
-    if let Some(set) = pbr {
-        let mime = if use_webp { "image/webp" } else { "image/png" };
-        let encode_img = |tex: &Tex2D, srgb: bool| -> Vec<u8> {
-            if use_webp {
-                image_io::encode_webp_lossless(tex, srgb)
-            } else {
-                image_io::encode_png(tex, false, srgb)
-            }
-        };
-        let mut img_entries: Vec<String> = Vec::new();
-        let mut tex_entries: Vec<String> = Vec::new();
-        let mut push_tex = |bin: &mut Vec<u8>, bvs: &mut Vec<String>, tex: &Tex2D, srgb: bool| -> usize {
-            let encoded = encode_img(tex, srgb);
-            let bv = push_bv(bin, bvs, &encoded, None);
-            let img_idx = img_entries.len();
-            img_entries.push(format!("{{\"bufferView\":{bv},\"mimeType\":\"{mime}\"}}"));
-            let tex_idx = tex_entries.len();
-            if use_webp {
-                tex_entries.push(format!("{{\"extensions\":{{\"EXT_texture_webp\":{{\"source\":{img_idx}}}}}}}"));
-            } else {
-                tex_entries.push(format!("{{\"source\":{img_idx}}}"));
-            }
-            tex_idx
-        };
-
-        let find_custom = |names: &[&str]| -> Option<&Tex2D> {
-            set.custom.iter().find_map(|(k, v)| {
-                let kl = k.to_ascii_lowercase();
-                if names.iter().any(|&n| kl == n) { Some(v) } else { None }
-            })
-        };
-        let opacity_custom = find_custom(&["opacity"]);
-        let mut base_for_glb = set.base_color.clone();
-        let mut has_alpha = false;
-        for (i, p) in base_for_glb.data.iter_mut().enumerate() {
-            if let Some(op) = opacity_custom {
-                let a = op.data.get(i).map_or(p[3], |o| o[0]).clamp(0.0, 1.0);
-                p[3] = a;
-            }
-            if p[3] < 0.995 {
-                has_alpha = true;
-            }
-        }
-        let bc_tex = push_tex(&mut bin, &mut bvs, &base_for_glb, true);
-        // glTF standard ORM packing: R = AO, G = Roughness, B = Metallic, A = 1
-        let mut orm = Tex2D::new(set.roughness.width, set.roughness.height, [1.0, 0.5, 0.0, 1.0]);
-        for i in 0..orm.data.len() {
-            let ao = set.ao.data.get(i).map_or(1.0, |p| p[0]);
-            let rg = set.roughness.data.get(i).map_or(0.5, |p| p[0]);
-            let mt = set.metallic.data.get(i).map_or(0.0, |p| p[0]);
-            orm.data[i] = [ao, rg, mt, 1.0];
-        }
-        let orm_tex = push_tex(&mut bin, &mut bvs, &orm, false);
-        let nrm_tex = push_tex(&mut bin, &mut bvs, &set.normal, false);
-        let has_emissive = set.emissive.data.iter().any(|p| p[0] > 1e-3 || p[1] > 1e-3 || p[2] > 1e-3);
-        let em_part = if has_emissive {
-            let em_tex = push_tex(&mut bin, &mut bvs, &set.emissive, true);
-            format!(",\"emissiveTexture\":{{\"index\":{em_tex}}},\"emissiveFactor\":[1,1,1]")
-        } else {
-            String::new()
-        };
-
-        let mut used_exts: Vec<&str> = Vec::new();
-        let mut req_exts: Vec<&str> = Vec::new();
-        if use_webp {
-            used_exts.push("EXT_texture_webp");
-            req_exts.push("EXT_texture_webp");
-        }
-        let mut mat_exts: Vec<String> = Vec::new();
-        if let Some(coat_tex_data) = find_custom(&["coat", "clearcoat"]) {
-            if coat_tex_data.data.iter().any(|p| p[0] > 1e-3) {
-                used_exts.push("KHR_materials_clearcoat");
-                let cc_tex = push_tex(&mut bin, &mut bvs, coat_tex_data, false);
-                let mut cc_fields = format!("\"clearcoatFactor\":1,\"clearcoatTexture\":{{\"index\":{cc_tex}}}");
-                if let Some(cr_data) = find_custom(&["coat_roughness", "coat roughness", "clearcoat_roughness"]) {
-                    let mut cr_g = Tex2D::new(cr_data.width, cr_data.height, [0.0, 0.1, 0.0, 1.0]);
-                    for (dst, src) in cr_g.data.iter_mut().zip(cr_data.data.iter()) {
-                        let v = src[0].clamp(0.0, 1.0);
-                        *dst = [v, v, v, 1.0];
-                    }
-                    let cr_tex = push_tex(&mut bin, &mut bvs, &cr_g, false);
-                    cc_fields.push_str(&format!(
-                        ",\"clearcoatRoughnessFactor\":1,\"clearcoatRoughnessTexture\":{{\"index\":{cr_tex}}}"
-                    ));
-                } else {
-                    cc_fields.push_str(",\"clearcoatRoughnessFactor\":0.1");
-                }
-                mat_exts.push(format!("\"KHR_materials_clearcoat\":{{{cc_fields}}}"));
-            }
-        }
-        if let Some(sheen_data) = find_custom(&["sheen", "fuzz"]) {
-            if sheen_data.data.iter().any(|p| p[0] > 1e-3) {
-                used_exts.push("KHR_materials_sheen");
-                let sh_tex = push_tex(&mut bin, &mut bvs, sheen_data, true);
-                mat_exts.push(format!(
-                    "\"KHR_materials_sheen\":{{\"sheenColorFactor\":[1,1,1],\"sheenRoughnessFactor\":0.5,\"sheenColorTexture\":{{\"index\":{sh_tex}}}}}"
-                ));
-            }
-        }
-        let mat_ext_part = if mat_exts.is_empty() {
-            String::new()
-        } else {
-            format!(",\"extensions\":{{{}}}", mat_exts.join(","))
-        };
-        let alpha_part = if has_alpha { ",\"alphaMode\":\"BLEND\"" } else { "" };
-
-        let mat_name = mesh.material_names.first().map(|s| s.as_str()).unwrap_or("Material");
-        if !used_exts.is_empty() {
-            let u_json: Vec<String> = used_exts.iter().map(|e| format!("\"{e}\"")).collect();
-            let r_part = if req_exts.is_empty() {
-                String::new()
-            } else {
-                let r_json: Vec<String> = req_exts.iter().map(|e| format!("\"{e}\"")).collect();
-                format!(",\"extensionsRequired\":[{}]", r_json.join(","))
-            };
-            extensions_json = format!(",\"extensionsUsed\":[{}]{r_part}", u_json.join(","));
-        }
-        images_json = format!(",\"images\":[{}]", img_entries.join(","));
-        textures_json = format!(",\"textures\":[{}]", tex_entries.join(","));
-        materials_json = format!(
-            ",\"materials\":[{{\"name\":\"{}\",\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":{bc_tex}}},\"metallicRoughnessTexture\":{{\"index\":{orm_tex}}},\"metallicFactor\":1,\"roughnessFactor\":1}},\"occlusionTexture\":{{\"index\":{orm_tex}}},\"normalTexture\":{{\"index\":{nrm_tex}}}{em_part}{alpha_part}{mat_ext_part}}}]",
-            json_escape(mat_name)
-        );
-        prim_mat_suffix = ",\"material\":0".to_string();
-    }
+    // 7. A material for every slot, with its textures
+    let materials = gltf_materials::write(mesh, &parts, &maps, format, &mut bin, &mut bvs);
+    // Blender numbers the materials by the primitives that use them, so those come in the order of the materials.
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&part| materials.of_parts.get(part));
+    let primitives: Vec<String> = order
+        .into_iter()
+        .map(|part| {
+            let (attrs, indices) = (&part_attrs[part], part_indices[part]);
+            let material = materials.of_parts.get(part).map_or_else(String::new, |material| format!(",\"material\":{material}"));
+            format!("{{\"attributes\":{{{}}},\"indices\":{indices}{material}}}", attrs.join(","))
+        })
+        .collect();
 
     while bin.len() % 4 != 0 { bin.push(0); }
     let roots_str: Vec<String> = scene_roots.iter().map(|r| r.to_string()).collect();
     let json = format!(
-        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}}{extensions_json},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{{\"attributes\":{{{}}},\"indices\":{acc_idx}{prim_mat_suffix}}}]}}]{materials_json}{textures_json}{images_json}{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"dittomesh\"}}{},\"scene\":0,\"scenes\":[{{\"nodes\":[{}]}}],\"nodes\":[{}],\"meshes\":[{{\"name\":\"{}\",\"primitives\":[{}]}}]{}{skins_json}{anims_json},\"buffers\":[{{\"byteLength\":{}}}],\"bufferViews\":[{}],\"accessors\":[{}]}}",
+        materials.extensions,
         roots_str.join(","),
         nodes.join(","),
         json_escape(&mesh.name),
-        prim_attrs.join(","),
+        primitives.join(","),
+        materials.json,
         bin.len(),
         bvs.join(","),
         accs.join(","),
@@ -565,8 +752,18 @@ pub fn export_glb_scene_with_pbr(
     glb
 }
 
-/// Imports a full **glTF 2.0 `.glb`** binary into `SceneAsset { mesh, skeleton, actions }`!
+/// Imports a full **glTF 2.0 `.glb`** binary, with the animations of its joints as clips of the skeleton.
 pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
+    read_glb(bytes, true)
+}
+
+/// As [`import_glb_scene`], without decoding the pictures of the first material, which takes a while. All pictures are in
+/// [`Mesh::imported_materials`] as they lie in the file.
+pub fn import_glb_scene_undecoded(bytes: &[u8]) -> Result<SceneAsset, String> {
+    read_glb(bytes, false)
+}
+
+fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
     if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
         return Err("invalid GLB magic".into());
     }
@@ -589,243 +786,17 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
     let bvs = root.get("bufferViews").and_then(Json::as_arr).ok_or("missing bufferViews")?;
     let accs = root.get("accessors").and_then(Json::as_arr).ok_or("missing accessors")?;
 
-    let read_acc_slice = |acc_idx: usize| -> Result<(&[u8], usize, u32, usize), String> {
-        let acc = accs.get(acc_idx).ok_or("accessor OOB")?;
-        let bv_i = acc.get("bufferView").and_then(Json::as_usize).ok_or("missing bufferView")?;
-        let bv = bvs.get(bv_i).ok_or("bufferView OOB")?;
-        let bv_off = bv.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
-        let acc_off = acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
-        let count = acc.get("count").and_then(Json::as_usize).unwrap_or(0);
-        let ctype = acc.get("componentType").and_then(Json::as_usize).unwrap_or(5126) as u32;
-        let stride = bv.get("byteStride").and_then(Json::as_usize).unwrap_or(0);
-        let start = bv_off.checked_add(acc_off).ok_or("accessor offset overflow")?;
-        if start > bin.len() { return Err("accessor offset OOB".into()); }
-        Ok((&bin[start..], count, ctype, stride))
-    };
+    let data = gltf_read::Accessors { views: bvs, accessors: accs, bin };
+    let nodes = gltf_read::Nodes::of(&root);
+    let rig = gltf_read::Rig::read(&root, &nodes, &data);
+    let mut mesh = gltf_read::read_mesh(&root, &nodes, rig.as_ref(), &data)?;
+    mesh.imported_materials = imported_materials::of_gltf(&root, bin);
+    let skeleton = rig.map(|mut rig| {
+        rig.skeleton.actions = gltf_clips::read(&root, &nodes, &rig, &data).into_iter().map(Arc::new).collect();
+        rig.skeleton
+    });
 
-    let read_f32s = |acc_idx: usize, comps: usize| -> Result<Vec<f32>, String> {
-        let (sl, cnt, _, stride) = read_acc_slice(acc_idx)?;
-        let step = if stride > 0 { stride } else { comps * 4 };
-        let req_bytes = cnt.saturating_sub(1).checked_mul(step).and_then(|v| v.checked_add(comps * 4)).unwrap_or(usize::MAX);
-        if cnt > 0 && req_bytes > sl.len() { return Err("truncated float accessor".into()); }
-        let mut out = Vec::with_capacity(cnt * comps);
-        for i in 0..cnt {
-            let base = i * step;
-            for k in 0..comps {
-                let o = base + k * 4;
-                out.push(f32::from_le_bytes(sl[o..o + 4].try_into().unwrap()));
-            }
-        }
-        Ok(out)
-    };
-
-    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("missing meshes")?;
-    let m0 = meshes.first().ok_or("empty meshes")?;
-    let m_name = m0.get("name").and_then(Json::as_str).unwrap_or("GltfMesh").to_string();
-    let prim = m0.get("primitives").and_then(Json::as_arr).and_then(|a| a.first()).ok_or("missing primitive")?;
-    let attrs = prim.get("attributes").ok_or("missing attributes")?;
-
-    let pos_acc = attrs.get("POSITION").and_then(Json::as_usize).ok_or("missing POSITION")?;
-    let pos_xyz = read_f32s(pos_acc, 3)?;
-    let vc = pos_xyz.len() / 3;
-
-    let indices: Vec<u32> = if let Some(ia) = prim.get("indices").and_then(Json::as_usize) {
-        let (sl, cnt, ctype, _) = read_acc_slice(ia)?;
-        let elem_sz = match ctype { 5125 => 4usize, 5123 => 2, 5121 => 1, _ => return Err(format!("unsupported index componentType {ctype}")) };
-        if cnt.checked_mul(elem_sz).is_none_or(|b| b > sl.len()) { return Err("truncated index accessor".into()); }
-        let mut idx = Vec::with_capacity(cnt);
-        match ctype {
-            5125 => for i in 0..cnt { idx.push(u32::from_le_bytes(sl[i * 4..i * 4 + 4].try_into().unwrap())); },
-            5123 => for i in 0..cnt { idx.push(u16::from_le_bytes([sl[i * 2], sl[i * 2 + 1]]) as u32); },
-            5121 => for i in 0..cnt { idx.push(sl[i] as u32); },
-            _ => unreachable!(),
-        }
-        if idx.iter().any(|&v| v as usize >= vc) { return Err("GLB vertex index out of bounds".into()); }
-        idx
-    } else {
-        (0..vc as u32).collect()
-    };
-
-    let mut mesh = Mesh::from_triangles(m_name, &pos_xyz, &indices);
-    if let Some(na) = attrs.get("NORMAL").and_then(Json::as_usize) {
-        if let Ok(nrms) = read_f32s(na, 3) {
-            if nrms.len() == vc * 3 {
-                for v in 0..vc { mesh.geom.nx[v] = nrms[v * 3]; mesh.geom.ny[v] = nrms[v * 3 + 1]; mesh.geom.nz[v] = nrms[v * 3 + 2]; }
-            }
-        }
-    }
-    if let Some(ua) = attrs.get("TEXCOORD_0").and_then(Json::as_usize) {
-        if let Ok(uvs) = read_f32s(ua, 2) {
-            if uvs.len() == vc * 2 {
-                let v2: Vec<[f32; 2]> = (0..vc).map(|i| [uvs[i * 2], uvs[i * 2 + 1]]).collect();
-                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
-            }
-        }
-    }
-    if let Some(ca) = attrs.get("COLOR_0").and_then(Json::as_usize) {
-        if let Ok(cols) = read_f32s(ca, 4) {
-            if cols.len() == vc * 4 {
-                let v4: Vec<[f32; 4]> = (0..vc).map(|i| [cols[i * 4], cols[i * 4 + 1], cols[i * 4 + 2], cols[i * 4 + 3]]).collect();
-                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::COLOR0.to_string()), AttrColumn::Vec4(v4));
-            }
-        }
-    }
-    if let Some(ja) = attrs.get("JOINTS_0").and_then(Json::as_usize) {
-        let (sl, cnt, ctype, stride) = read_acc_slice(ja)?;
-        let elem_w = if ctype == 5123 { 8usize } else { 4 };
-        let step = if stride > 0 { stride } else { elem_w };
-        let req = cnt.saturating_sub(1).checked_mul(step).and_then(|v| v.checked_add(elem_w)).unwrap_or(usize::MAX);
-        if cnt > 0 && req > sl.len() { return Err("truncated JOINTS_0 accessor".into()); }
-        let mut j4 = Vec::with_capacity(cnt);
-        for i in 0..cnt {
-            let b = i * step;
-            let row = if ctype == 5123 {
-                [
-                    u16::from_le_bytes([sl[b], sl[b + 1]]),
-                    u16::from_le_bytes([sl[b + 2], sl[b + 3]]),
-                    u16::from_le_bytes([sl[b + 4], sl[b + 5]]),
-                    u16::from_le_bytes([sl[b + 6], sl[b + 7]]),
-                ]
-            } else {
-                [sl[b] as u16, sl[b + 1] as u16, sl[b + 2] as u16, sl[b + 3] as u16]
-            };
-            j4.push(row);
-        }
-        if j4.len() == vc {
-            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(j4));
-        }
-    }
-    if let Some(wa) = attrs.get("WEIGHTS_0").and_then(Json::as_usize) {
-        if let Ok(wts) = read_f32s(wa, 4) {
-            if wts.len() == vc * 4 {
-                let v4: Vec<[f32; 4]> = (0..vc).map(|i| [wts[i * 4], wts[i * 4 + 1], wts[i * 4 + 2], wts[i * 4 + 3]]).collect();
-                mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(v4));
-            }
-        }
-    }
-
-    // Reconstruct Skeleton & RigActions if `skins` exists!
-    let mut skeleton = None;
-    let mut actions = Vec::new();
-    let mut node_to_bone: BTreeMap<usize, u16> = BTreeMap::new();
-    let mut bone_rest_rel: Vec<[f32; 3]> = Vec::new();
-
-    if let (Some(nodes), Some(skins)) = (root.get("nodes").and_then(Json::as_arr), root.get("skins").and_then(Json::as_arr)) {
-        if let Some(skin) = skins.first() {
-            let sname = skin.get("name").and_then(Json::as_str).unwrap_or("Skeleton");
-            let joints: Vec<usize> = skin.get("joints").and_then(Json::as_arr)
-                .map(|a| a.iter().filter_map(Json::as_usize).collect())
-                .unwrap_or_default();
-            let mut parent_node: BTreeMap<usize, usize> = BTreeMap::new();
-            for (ni, nd) in nodes.iter().enumerate() {
-                if let Some(chs) = nd.get("children").and_then(Json::as_arr) {
-                    for c in chs {
-                        if let Some(ci) = c.as_usize() { parent_node.insert(ci, ni); }
-                    }
-                }
-            }
-            let ibms: Vec<f32> = skin.get("inverseBindMatrices").and_then(Json::as_usize)
-                .and_then(|ia| read_f32s(ia, 16).ok())
-                .unwrap_or_default();
-
-            let mut skel = Skeleton::new(sname);
-            for (ji, &nid) in joints.iter().enumerate() {
-                node_to_bone.insert(nid, ji as u16);
-            }
-            for (ji, &nid) in joints.iter().enumerate() {
-                let nd = &nodes[nid];
-                let bname = nd.get("name").and_then(Json::as_str).unwrap_or("Bone");
-                let parent_b = parent_node.get(&nid).and_then(|pn| node_to_bone.get(pn).copied());
-                let head = if ibms.len() >= (ji + 1) * 16 {
-                    [-ibms[ji * 16 + 12], -ibms[ji * 16 + 13], -ibms[ji * 16 + 14]]
-                } else {
-                    nd.get("translation").and_then(Json::as_arr)
-                        .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
-                        .unwrap_or([0.0; 3])
-                };
-                let tail = nd.get("extras").and_then(|e| e.get("tail")).and_then(Json::as_arr)
-                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
-                    .unwrap_or([head[0], head[1] + 0.25, head[2]]);
-                let roll = nd.get("extras").and_then(|e| e.get("roll")).and_then(Json::as_f64).unwrap_or(0.0) as f32;
-                let rel = nd.get("translation").and_then(Json::as_arr)
-                    .map(|a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32, a[2].as_f64().unwrap_or(0.0) as f32])
-                    .unwrap_or([0.0; 3]);
-                bone_rest_rel.push(rel);
-                skel.add_bone(bname, parent_b, head, tail, roll);
-            }
-            skeleton = Some(skel);
-        }
-    }
-
-    if let Some(anims) = root.get("animations").and_then(Json::as_arr) {
-        for an in anims {
-            let aname = an.get("name").and_then(Json::as_str).unwrap_or("Action");
-            let mut act = RigAction::new(aname);
-            let samplers = an.get("samplers").and_then(Json::as_arr).unwrap_or(&[]);
-            let channels = an.get("channels").and_then(Json::as_arr).unwrap_or(&[]);
-            // Collect per-bone keyframes keyed by timestamp index
-            let mut bone_kfs: BTreeMap<u16, Vec<BoneKeyframe>> = BTreeMap::new();
-            for ch in channels {
-                let Some(si) = ch.get("sampler").and_then(Json::as_usize) else { continue; };
-                let Some(samp) = samplers.get(si) else { continue; };
-                let Some(tgt) = ch.get("target") else { continue; };
-                let Some(nid) = tgt.get("node").and_then(Json::as_usize) else { continue; };
-                let Some(&bi) = node_to_bone.get(&nid) else { continue; };
-                let path = tgt.get("path").and_then(Json::as_str).unwrap_or("");
-                let (Some(in_acc), Some(out_acc)) = (samp.get("input").and_then(Json::as_usize), samp.get("output").and_then(Json::as_usize)) else { continue; };
-                let times = read_f32s(in_acc, 1).unwrap_or_default();
-                let entry = bone_kfs.entry(bi).or_insert_with(|| {
-                    times.iter().map(|&t| BoneKeyframe {
-                        time: t,
-                        bone_id: bi,
-                        location: [0.0; 3],
-                        rotation: [0.0, 0.0, 0.0, 1.0],
-                        scale: [1.0; 3],
-                        interp: KeyframeInterp::Linear,
-                    }).collect()
-                });
-                match path {
-                    "rotation" => {
-                        if let Ok(rots) = read_f32s(out_acc, 4) {
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 4 <= rots.len() {
-                                    kf.rotation = [rots[k * 4], rots[k * 4 + 1], rots[k * 4 + 2], rots[k * 4 + 3]];
-                                }
-                            }
-                        }
-                    }
-                    "translation" => {
-                        if let Ok(trs) = read_f32s(out_acc, 3) {
-                            let rest = bone_rest_rel.get(bi as usize).copied().unwrap_or([0.0; 3]);
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 3 <= trs.len() {
-                                    kf.location = [trs[k * 3] - rest[0], trs[k * 3 + 1] - rest[1], trs[k * 3 + 2] - rest[2]];
-                                }
-                            }
-                        }
-                    }
-                    "scale" => {
-                        if let Ok(scs) = read_f32s(out_acc, 3) {
-                            for (k, kf) in entry.iter_mut().enumerate() {
-                                if (k + 1) * 3 <= scs.len() {
-                                    kf.scale = [scs[k * 3], scs[k * 3 + 1], scs[k * 3 + 2]];
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for (_bi, kfs) in bone_kfs {
-                for kf in kfs {
-                    act.add_keyframe(kf.time, kf.bone_id, kf.location, kf.rotation, kf.scale, kf.interp);
-                }
-            }
-            actions.push(act);
-        }
-    }
-
-    let mut material_names = Vec::new();
+    let material_names = mesh.material_names.clone();
     let mut pbr_textures: Option<PbrTextureSet> = None;
     let gltf_textures = root.get("textures").and_then(Json::as_arr);
     let gltf_images = root.get("images").and_then(Json::as_arr);
@@ -849,24 +820,17 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
             return None;
         }
         let img_bytes = &bin[off..end];
-        if image_io::is_webp(img_bytes) {
+        let tex = if image_io::is_webp(img_bytes) {
             image_io::decode_webp(img_bytes, decode_srgb).ok()
         } else if img_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             image_io::decode_png(img_bytes, decode_srgb).ok()
         } else {
             None
-        }
+        };
+        tex.map(|t| t.flipped_v())
     };
 
-    if let Some(mats) = root.get("materials").and_then(Json::as_arr) {
-        for (mi, m) in mats.iter().enumerate() {
-            let mname = m
-                .get("name")
-                .and_then(Json::as_str)
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("Material_{mi}"));
-            material_names.push(mname);
-        }
+    if let Some(mats) = root.get("materials").and_then(Json::as_arr).filter(|_| decode) {
         if let Some(m0) = mats.first() {
             let pbr_obj = m0.get("pbrMetallicRoughness");
             let bc = pbr_obj
@@ -975,6 +939,27 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
                         }
                     }
                 }
+                if let Some(sss) = m0.get("extras").and_then(|e| e.get("open_pbr_surface")) {
+                    let weight = sss.get("subsurface_weight").and_then(Json::as_f64).map_or(1.0, |v| v as f32);
+                    if let Some(st) = sss
+                        .get("subsurface_weight_texture")
+                        .and_then(|t| t.get("index"))
+                        .and_then(Json::as_usize)
+                        .and_then(|ti| decode_gltf_tex(ti, false))
+                    {
+                        let mut subsurface = Tex2D::new(st.width, st.height, [0.0, 0.0, 0.0, 1.0]);
+                        for (dst, src) in subsurface.data.iter_mut().zip(st.data.iter()) {
+                            let v = (src[0] * weight).clamp(0.0, 1.0);
+                            *dst = [v, v, v, 1.0];
+                        }
+                        set.custom.insert("subsurface".to_string(), subsurface);
+                    }
+                }
+                set.custom.extend(gltf_graph::read_channels(&root, m0, &decode_gltf_tex));
+                if let Some(height) = set.custom.remove(gltf_graph::HEIGHT) {
+                    let one = (height.data.len() == 1).then(|| Tex2D::new(set.base_color.width, set.base_color.height, height.data[0]));
+                    set.height = one.unwrap_or(height);
+                }
                 if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
                     let mut op = Tex2D::new(set.base_color.width, set.base_color.height, [1.0, 1.0, 1.0, 1.0]);
                     for (dst, src) in op.data.iter_mut().zip(set.base_color.data.iter()) {
@@ -986,22 +971,111 @@ pub fn import_glb_scene(bytes: &[u8]) -> Result<SceneAsset, String> {
             }
         }
     }
-    mesh.material_names = material_names.clone();
-    Ok(SceneAsset { mesh, skeleton, actions, material_names, pbr_textures })
+    bind_as_read(&mut mesh);
+    Ok(SceneAsset { mesh, skeleton, material_names, pbr_textures })
 }
 
 // ============================================================================
 // 2. OpenUSD ASCII (`.usda`) Export & Import (Mesh + Normals + UVs + Skeleton!)
 // ============================================================================
 
+/// A name that USD accepts: letters, digits and underscores, with no digit in front.
+fn usd_name(name: &str) -> String {
+    let mut out: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn has_materials(mesh: &Mesh) -> bool {
+    !mesh.material_names.is_empty() || triangle_slots(mesh).iter().any(|&slot| slot > 0)
+}
+
+/// The material slots of a mesh as USD has them.
+#[derive(Default)]
+struct UsdMaterials {
+    /// What the mesh says about them.
+    on_mesh: String,
+    /// The materials, beside the mesh.
+    scope: String,
+}
+
+/// `taken` are the names beside the mesh that are in use.
+fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
+    if !has_materials(mesh) {
+        return UsdMaterials::default();
+    }
+    let slots = triangle_slots(mesh);
+    let count = slots.iter().max().map_or(0, |&slot| slot as usize + 1).max(mesh.material_names.len());
+    let labels: Vec<String> = (0..count).map(|slot| mesh.material_names.get(slot).cloned().unwrap_or_else(|| format!("Material_{slot}"))).collect();
+    let names = surface::file_names(labels.iter().map(String::as_str));
+    let mut scope = "Materials".to_string();
+    while taken.contains(&scope.as_str()) { scope.push('_'); }
+
+    let mut out = UsdMaterials::default();
+    let mut used = slots.clone();
+    used.sort_unstable();
+    used.dedup();
+    if let [slot] = used[..] {
+        out.on_mesh = format!("        rel material:binding = </Root/{scope}/{}>\n", names[slot as usize]);
+    } else {
+        use std::fmt::Write as _;
+        out.on_mesh.push_str("        uniform token subsetFamily:materialBind:familyType = \"partition\"\n");
+        for slot in used {
+            let name = &names[slot as usize];
+            let _ = write!(
+                out.on_mesh,
+                "\n        def GeomSubset \"{name}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = ["
+            );
+            let mut first = true;
+            for (t, &s) in slots.iter().enumerate() {
+                if s == slot {
+                    if !first {
+                        out.on_mesh.push_str(", ");
+                    }
+                    let _ = write!(out.on_mesh, "{t}");
+                    first = false;
+                }
+            }
+            let _ = write!(
+                out.on_mesh,
+                "]\n            rel material:binding = </Root/{scope}/{name}>\n        }}\n"
+            );
+        }
+    }
+    out.scope = format!("    def Scope \"{scope}\"\n    {{\n");
+    for (name, label) in names.iter().zip(&labels) {
+        let shown = if name == label { String::new() } else { format!(" (\n            displayName = \"{}\"\n        )", json_escape(label)) };
+        out.scope.push_str(&format!("        def Material \"{name}\"{shown}\n        {{\n        }}\n"));
+    }
+    out.scope.push_str("    }\n");
+    out
+}
+
 /// Exports `Mesh` (plus optional `Skeleton`) as standard **OpenUSD ASCII (`.usda` v1.0)**!
 pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
+    use std::fmt::Write as _;
     let g = &mesh.geom;
     let vc = g.vertex_count();
     let tc = g.tri_count();
-    let mut out = String::with_capacity(vc * 40 + tc * 20 + 512);
-    out.push_str("#usda 1.0\n(\n    upAxis = \"Y\"\n    metersPerUnit = 1\n)\n\n");
-    out.push_str(&format!("def Xform \"Root\"\n{{\n    def Mesh \"{}\"\n    {{\n", mesh.name.replace(' ', "_")));
+    let mut out = String::with_capacity(vc * 48 + tc * 24 + 512);
+    out.push_str("#usda 1.0\n(\n    defaultPrim = \"Root\"\n    upAxis = \"Y\"\n    metersPerUnit = 1\n)\n\n");
+    let skeleton = skeleton.filter(|s| !s.bones.is_empty());
+    let influences = skeleton.and_then(|_| crate::skin_rest::influences(&mesh.attrs, vc));
+    let mesh_name = usd_name(&mesh.name);
+    let skeleton_name = skeleton.map(|s| usd_name(&s.name)).map(|n| if n == mesh_name { format!("{n}_Skeleton") } else { n }).unwrap_or_default();
+    let root = if skeleton.is_some() { "SkelRoot" } else { "Xform" };
+    let schemas: Vec<&str> = [(influences.is_some(), "\"SkelBindingAPI\""), (has_materials(mesh), "\"MaterialBindingAPI\"")]
+        .into_iter()
+        .filter_map(|(used, name)| used.then_some(name))
+        .collect();
+    let schemas = if schemas.is_empty() { String::new() } else { format!(" (\n        prepend apiSchemas = [{}]\n    )", schemas.join(", ")) };
+    let _ = write!(out, "def {root} \"Root\"\n{{\n    def Mesh \"{mesh_name}\"{schemas}\n    {{\n");
+    // Without this a mesh is the cage of a subdivision surface.
+    out.push_str("        uniform token subdivisionScheme = \"none\"\n");
+    // USD has this only for a whole mesh, and not for a material.
+    let _ = writeln!(out, "        uniform bool doubleSided = {}", u8::from(!mesh.hides_all_backs()));
     out.push_str("        int[] faceVertexCounts = [");
     for t in 0..tc {
         if t > 0 { out.push_str(", "); }
@@ -1010,245 +1084,185 @@ pub fn export_usda(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
     out.push_str("]\n        int[] faceVertexIndices = [");
     for (i, &idx) in g.tri_indices.iter().enumerate() {
         if i > 0 { out.push_str(", "); }
-        out.push_str(&idx.to_string());
+        let _ = write!(out, "{idx}");
     }
     out.push_str("]\n        point3f[] points = [");
     for v in 0..vc {
         if v > 0 { out.push_str(", "); }
-        out.push_str(&format!("({}, {}, {})", g.px[v], g.py[v], g.pz[v]));
+        let _ = write!(out, "({}, {}, {})", g.px[v], g.py[v], g.pz[v]);
     }
     out.push_str("]\n        normal3f[] normals = [");
-    for v in 0..vc {
-        if v > 0 { out.push_str(", "); }
-        out.push_str(&format!("({}, {}, {})", g.nx[v], g.ny[v], g.nz[v]));
+    let (normals, interpolation) = match shown_normals(mesh) {
+        ShownNormals::OfVertices(normals) => (normals, "vertex"),
+        ShownNormals::OfCorners(normals) => (normals, "faceVarying"),
+    };
+    for (i, n) in normals.iter().enumerate() {
+        if i > 0 { out.push_str(", "); }
+        let _ = write!(out, "({}, {}, {})", n[0], n[1], n[2]);
     }
-    out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
-    if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            out.push_str("        texCoord2f[] primvars:st = [");
-            for (v, uv) in uvs.iter().enumerate() {
-                if v > 0 { out.push_str(", "); }
-                out.push_str(&format!("({}, {})", uv[0], uv[1]));
-            }
-            out.push_str("] (\n            interpolation = \"vertex\"\n        )\n");
+    let _ = write!(out, "] (\n            interpolation = \"{interpolation}\"\n        )\n");
+    // Per corner when the mesh has corner UVs: per-vertex UVs cannot hold a seam.
+    let per_vertex = || mesh.attrs.uv0_vertex().filter(|u| u.len() == vc).map(<[_]>::to_vec);
+    let st = match mesh.attrs.uv0_corner() {
+        Some(c) if !c.is_empty() => Some((mesh.extract_triangle_uvs(), "faceVarying")),
+        _ => per_vertex().map(|u| (u, "vertex")),
+    };
+    if let Some((uvs, interpolation)) = st {
+        out.push_str("        texCoord2f[] primvars:st = [");
+        for (i, uv) in uvs.iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            let _ = write!(out, "({}, {})", uv[0], uv[1]);
         }
+        let _ = write!(out, "] (\n            interpolation = \"{interpolation}\"\n        )\n");
     }
+    if let Some((bones, weights)) = influences {
+        let last = skeleton.map_or(0, |s| s.bones.len() - 1);
+        let held = |b: u16, w: f32| if usize::from(b) <= last { (b, w) } else { (0, 0.0) };
+        out.push_str("        int[] primvars:skel:jointIndices = [");
+        for v in 0..vc {
+            for k in 0..4 {
+                if v + k > 0 { out.push_str(", "); }
+                let (b, _) = held(bones[v][k], weights[v][k]);
+                let _ = write!(out, "{b}");
+            }
+        }
+        out.push_str("] (\n            elementSize = 4\n            interpolation = \"vertex\"\n        )\n");
+        out.push_str("        float[] primvars:skel:jointWeights = [");
+        for v in 0..vc {
+            for k in 0..4 {
+                if v + k > 0 { out.push_str(", "); }
+                let (_, w) = held(bones[v][k], weights[v][k]);
+                let _ = write!(out, "{w}");
+            }
+        }
+        out.push_str("] (\n            elementSize = 4\n            interpolation = \"vertex\"\n        )\n");
+        out.push_str("        matrix4d primvars:skel:geomBindTransform = ((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))\n");
+        let _ = writeln!(out, "        rel skel:skeleton = </Root/{skeleton_name}>");
+    }
+    let materials = usd_materials(mesh, &[&mesh_name, &skeleton_name]);
+    out.push_str(&materials.on_mesh);
     out.push_str("    }\n");
+    out.push_str(&materials.scope);
     if let Some(skel) = skeleton {
-        if !skel.bones.is_empty() {
-            out.push_str(&format!("    def Skeleton \"{}\"\n    {{\n        uniform token[] joints = [", skel.name.replace(' ', "_")));
-            for (i, b) in skel.bones.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
-                out.push_str(&format!("\"{}\"", b.name));
+        let parent = |i: usize| skel.bones[i].parent.map(usize::from).filter(|&p| p < skel.bones.len());
+        // Bones of the same name under the same parent would be one joint.
+        let mut paths: Vec<String> = Vec::with_capacity(skel.bones.len());
+        let mut taken = crate::det_hash::DetHashSet::default();
+        for i in 0..skel.bones.len() {
+            let mut line: Vec<usize> = std::iter::successors(Some(i), |&b| parent(b)).take(skel.bones.len()).collect();
+            line.reverse();
+            let mut path = line.iter().map(|&b| usd_name(&skel.bones[b].name)).collect::<Vec<_>>().join("/");
+            if let Some(p) = parent(i).filter(|&p| p < i) {
+                path = format!("{}/{}", paths[p], usd_name(&skel.bones[i].name));
             }
-            out.push_str("]\n        uniform matrix4d[] bindTransforms = [");
-            for (i, b) in skel.bones.iter().enumerate() {
-                if i > 0 { out.push_str(", "); }
-                out.push_str(&format!("((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), ({}, {}, {}, 1))", b.head[0], b.head[1], b.head[2]));
-            }
-            out.push_str("]\n    }\n");
+            while !taken.insert(path.clone()) { path.push('_'); }
+            paths.push(path);
         }
+        let list = |out: &mut String, name: &str, value: &dyn Fn(usize) -> String| {
+            let values: Vec<String> = (0..skel.bones.len()).map(value).collect();
+            out.push_str(&format!("        uniform {name} = [{}]\n", values.join(", ")));
+        };
+        let matrix = |t: [f32; 3]| format!("((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), ({}, {}, {}, 1))", t[0], t[1], t[2]);
+        out.push_str(&format!("    def Skeleton \"{skeleton_name}\"\n    {{\n"));
+        list(&mut out, "token[] joints", &|i| format!("\"{}\"", paths[i]));
+        list(&mut out, "matrix4d[] bindTransforms", &|i| matrix(skel.bones[i].head));
+        list(&mut out, "matrix4d[] restTransforms", &|i| {
+            let from = parent(i).map_or([0.0; 3], |p| skel.bones[p].head);
+            matrix(std::array::from_fn(|k| skel.bones[i].head[k] - from[k]))
+        });
+        out.push_str("    }\n");
     }
     out.push_str("}\n");
     out
-}
-
-/// Imports an **OpenUSD ASCII (`.usda`)** file into `SceneAsset` (supports arbitrary n-gons, normals, UVs & `Skeleton`!)
-pub fn import_usda(src: &str) -> Result<SceneAsset, String> {
-    let extract_bracket = |key: &str| -> Option<String> {
-        let p = src.find(key)?;
-        let rest = &src[p + key.len()..];
-        let eq = rest.find('=')?;
-        let after = &rest[eq + 1..];
-        let s = after.find('[')?;
-        let mut depth = 0i32;
-        for (idx, ch) in after[s..].char_indices() {
-            if ch == '[' { depth += 1; }
-            else if ch == ']' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(after[s + 1..s + idx].to_string());
-                }
-            }
-        }
-        None
-    };
-
-    let parse_nums = |s: &str| -> Vec<f32> {
-        s.split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-            .filter(|t| !t.is_empty())
-            .filter_map(|t| t.parse::<f32>().ok())
-            .collect()
-    };
-
-    let pts_raw = extract_bracket("points").ok_or("missing USDA points")?;
-    let pts = parse_nums(&pts_raw);
-    let fvc_raw = extract_bracket("faceVertexCounts").ok_or("missing USDA faceVertexCounts")?;
-    let fvc: Vec<usize> = parse_nums(&fvc_raw).into_iter().map(|v| v as usize).collect();
-    let fvi_raw = extract_bracket("faceVertexIndices").ok_or("missing USDA faceVertexIndices")?;
-    let fvi: Vec<u32> = parse_nums(&fvi_raw).into_iter().map(|v| v as u32).collect();
-
-    let verts: Vec<[f32; 3]> = pts.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-    let mut offsets = Vec::with_capacity(fvc.len() + 1);
-    let mut flat = Vec::with_capacity(fvi.len());
-    offsets.push(0u32);
-    let mut cur = 0usize;
-    let max_v = verts.len() as u32;
-    for cnt in fvc {
-        if let Some(end) = cur.checked_add(cnt) {
-            if end <= fvi.len() && cnt >= 3 && fvi[cur..end].iter().all(|&vi| vi < max_v) {
-                flat.extend_from_slice(&fvi[cur..end]);
-                offsets.push(flat.len() as u32);
-            }
-            cur = end;
-        } else {
-            break;
-        }
-    }
-    let mut mesh = Mesh::from_polygons("UsdMesh", &verts, &offsets, &flat);
-    if let Some(uv_raw) = extract_bracket("primvars:st") {
-        let uvs = parse_nums(&uv_raw);
-        if uvs.len() == verts.len() * 2 {
-            let v2: Vec<[f32; 2]> = uvs.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-            mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(v2));
-        }
-    }
-
-    let mut skeleton = None;
-    if let Some(joints_raw) = extract_bracket("joints") {
-        let jnames: Vec<String> = joints_raw.split('"').enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, s)| s.to_string()).collect();
-        let binds = extract_bracket("bindTransforms").map(|s| parse_nums(&s)).unwrap_or_default();
-        if !jnames.is_empty() {
-            let mut skel = Skeleton::new("UsdSkeleton");
-            for (i, jn) in jnames.iter().enumerate() {
-                let head = if binds.len() >= (i + 1) * 16 {
-                    [binds[i * 16 + 12], binds[i * 16 + 13], binds[i * 16 + 14]]
-                } else { [0.0; 3] };
-                let parent = if i == 0 { None } else { Some((i - 1) as u16) };
-                skel.add_bone(jn, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
-            }
-            skeleton = Some(skel);
-        }
-    }
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new(), pbr_textures: None })
 }
 
 // ============================================================================
 // 3. Autodesk FBX ASCII (`.fbx` v7.4) Export & Import (Mesh + UVs + Skeleton!)
 // ============================================================================
 
-/// Exports `Mesh` (plus optional `Skeleton`) as standard **FBX ASCII 7.4 (`.fbx`)**!
-pub fn export_fbx_ascii(mesh: &Mesh, skeleton: Option<&Skeleton>) -> String {
-    let g = &mesh.geom;
-    let vc = g.vertex_count();
-    let tc = g.tri_count();
-    let mut out = String::with_capacity(vc * 36 + tc * 24 + 512);
-    out.push_str("; FBX 7.4.0 project file (generated by dittomesh)\n");
-    out.push_str("FBXHeaderExtension: {\n    FBXVersion: 7400\n}\n\nObjects: {\n");
-    out.push_str(&format!("    Geometry: 1001, \"Geometry::{}\", \"Mesh\" {{\n", mesh.name));
-    out.push_str(&format!("        Vertices: *{} {{\n            a: ", vc * 3));
-    for v in 0..vc {
-        if v > 0 { out.push(','); }
-        out.push_str(&format!("{},{},{}", g.px[v], g.py[v], g.pz[v]));
-    }
-    out.push_str(&format!("\n        }}\n        PolygonVertexIndex: *{} {{\n            a: ", tc * 3));
-    for t in 0..tc {
-        if t > 0 { out.push(','); }
-        let tb = t * 3;
-        let a = g.tri_indices[tb] as i32;
-        let b = g.tri_indices[tb + 1] as i32;
-        let c = -(g.tri_indices[tb + 2] as i32) - 1; // FBX negative bitwise-NOT marks polygon end!
-        out.push_str(&format!("{a},{b},{c}"));
-    }
-    out.push_str("\n        }\n");
-    let tri_uvs = mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3);
-    if let Some(uvs) = tri_uvs {
-        out.push_str(&format!(
-            "        LayerElementUV: 0 {{\n            MappingInformationType: \"ByPolygonVertex\"\n            ReferenceInformationType: \"Direct\"\n            UV: *{} {{\n                a: ",
-            uvs.len() * 2
-        ));
-        for (i, uv) in uvs.iter().enumerate() {
-            if i > 0 { out.push(','); }
-            out.push_str(&format!("{},{}", uv[0], uv[1]));
-        }
-        out.push_str("\n            }\n        }\n");
-    } else if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            out.push_str(&format!(
-                "        LayerElementUV: 0 {{\n            MappingInformationType: \"ByControlPoint\"\n            ReferenceInformationType: \"Direct\"\n            UV: *{} {{\n                a: ",
-                vc * 2
-            ));
-            for (v, uv) in uvs.iter().enumerate() {
-                if v > 0 { out.push(','); }
-                out.push_str(&format!("{},{}", uv[0], uv[1]));
-            }
-            out.push_str("\n            }\n        }\n");
-        }
-    }
-    out.push_str("    }\n");
-    if let Some(skel) = skeleton {
-        for (bi, b) in skel.bones.iter().enumerate() {
-            out.push_str(&format!(
-                "    Model: {}, \"Model::{}\", \"LimbNode\" {{\n        Properties70: {{\n            P: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",{},{},{}\n        }}\n    }}\n",
-                2000 + bi, b.name, b.head[0], b.head[1], b.head[2]
-            ));
-        }
-    }
-    out.push_str("}\n");
-    out
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FbxMapping {
+    ControlPoint,
+    Polygon,
+    AllSame,
+    PolygonVertex,
+    Auto,
 }
 
-fn fbx_resolve_uv(
-    uv_mapping: &str,
-    uv_ref: &str,
-    uv_raw: &[[f32; 2]],
-    uv_idx: &[i32],
-    vert_count: usize,
-    pvi_len: usize,
-    pv_i: usize,
-    local_vi: u32,
-    local_poly_idx: usize,
-) -> [f32; 2] {
-    if uv_raw.is_empty() {
-        return [0.0, 0.0];
-    }
-    let indexed = !uv_idx.is_empty() && (uv_ref.is_empty() || uv_ref == "IndexToDirect" || uv_ref == "Index");
-    let map_i = match uv_mapping {
-        "ByControlPoint" | "ByVertice" => local_vi as usize,
-        "ByPolygon" => local_poly_idx,
-        "AllSame" => 0,
-        "ByPolygonVertex" => pv_i,
-        _ => {
-            let domain_len = if indexed { uv_idx.len() } else { uv_raw.len() };
-            if domain_len == vert_count && domain_len != pvi_len {
-                local_vi as usize
-            } else {
-                pv_i
-            }
+/// The values of a layer of an FBX geometry, UVs or normals, and how they belong to its corners.
+struct FbxLayer<const N: usize> {
+    layer: i32,
+    mapping: FbxMapping,
+    indexed: bool,
+    values: Vec<[f32; N]>,
+    index: Vec<i32>,
+}
+
+/// A corner of a polygon in an FBX geometry.
+struct FbxCorner {
+    /// Its place in the list of all corners.
+    at: usize,
+    vertex: u32,
+    polygon: usize,
+}
+
+impl<const N: usize> FbxLayer<N> {
+    /// Reads a layer whose values and numbers are in the children of these names. None if it has no values.
+    fn read(node: &FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
+        let layer = match node.props.first() {
+            Some(FbxProp::I32(v)) => *v,
+            Some(FbxProp::I64(v)) => *v as i32,
+            _ => 0,
+        };
+        let child = |name: &str| node.children.iter().find(|c| c.name == name);
+        let word = |name: &str| match child(name).and_then(|c| c.props.first()) {
+            Some(FbxProp::Str(s)) => s.as_str(),
+            _ => "",
+        };
+        let values: Vec<[f32; N]> = fbx_floats(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
+        let index = child(index_name).and_then(fbx_integers).unwrap_or_default();
+        if values.is_empty() {
+            return None;
         }
-    };
-    let lookup = if indexed {
-        uv_idx.get(map_i).copied().unwrap_or(-1)
-    } else {
-        map_i as i32
-    };
-    if lookup >= 0 && (lookup as usize) < uv_raw.len() {
-        uv_raw[lookup as usize]
-    } else {
-        [0.0, 0.0]
+        let mapping = match word("MappingInformationType") {
+            "ByControlPoint" | "ByVertice" | "ByVertex" => FbxMapping::ControlPoint,
+            "ByPolygon" => FbxMapping::Polygon,
+            "AllSame" => FbxMapping::AllSame,
+            "ByPolygonVertex" => FbxMapping::PolygonVertex,
+            _ => FbxMapping::Auto,
+        };
+        let reference = word("ReferenceInformationType");
+        let indexed = !index.is_empty() && matches!(reference, "" | "IndexToDirect" | "Index");
+        Some(Self { layer, mapping, indexed, values, index })
+    }
+
+    #[inline]
+    fn at(&self, corner: &FbxCorner, vertices: usize, corners: usize) -> Option<[f32; N]> {
+        let place = match self.mapping {
+            FbxMapping::ControlPoint => corner.vertex as usize,
+            FbxMapping::Polygon => corner.polygon,
+            FbxMapping::AllSame => 0,
+            FbxMapping::PolygonVertex => corner.at,
+            FbxMapping::Auto => {
+                let len = if self.indexed { self.index.len() } else { self.values.len() };
+                if len == vertices && len != corners { corner.vertex as usize } else { corner.at }
+            }
+        };
+        let place = if self.indexed { usize::try_from(*self.index.get(place)?).ok()? } else { place };
+        self.values.get(place).copied()
     }
 }
 
-/// Expands polygon-corner UVs (`len == flat.len()`) into exact triangle-corner UVs (`len == tri_count * 3`),
-/// preserving per-corner UV seams across shortest-diagonal quad splits and ear-clipped n-gons.
-fn expand_polygon_corner_uvs_to_triangles(
+/// Expands values of polygon corners (`len == flat.len()`), UVs or normals, into those of triangle corners
+/// (`len == tri_count * 3`), preserving seams across shortest-diagonal quad splits and ear-clipped n-gons.
+pub(crate) fn expand_polygon_corners_to_triangles<const N: usize>(
     mesh: &Mesh,
     offsets: &[u32],
     flat: &[u32],
-    poly_corner_uvs: &[[f32; 2]],
-) -> Vec<[f32; 2]> {
+    poly_corner_uvs: &[[f32; N]],
+) -> Vec<[f32; N]> {
     let tc = mesh.geom.tri_count();
-    let mut tri_uvs = vec![[0.0f32; 2]; tc * 3];
+    let mut tri_uvs = vec![[0.0f32; N]; tc * 3];
     if tc == 0 || poly_corner_uvs.len() != flat.len() {
         return tri_uvs;
     }
@@ -1261,6 +1275,14 @@ fn expand_polygon_corner_uvs_to_triangles(
         let beg = offsets[f] as usize;
         let end = (offsets[f + 1] as usize).min(flat.len());
         let tb = t * 3;
+        if end - beg == 3
+            && flat[beg] == mesh.geom.tri_indices[tb]
+            && flat[beg + 1] == mesh.geom.tri_indices[tb + 1]
+            && flat[beg + 2] == mesh.geom.tri_indices[tb + 2]
+        {
+            tri_uvs[tb..tb + 3].copy_from_slice(&poly_corner_uvs[beg..beg + 3]);
+            continue;
+        }
         let mut used_mask = 0u64;
         for c in 0..3 {
             let v = mesh.geom.tri_indices[tb + c];
@@ -1289,7 +1311,15 @@ fn expand_polygon_corner_uvs_to_triangles(
     tri_uvs
 }
 
-fn attach_fbx_uvs(
+/// Gives every face the slot of its material. A mesh with one slot needs none.
+pub(crate) fn attach_face_slots(mesh: &mut Mesh, slots: Vec<u32>) {
+    let faces = mesh.topo.as_ref().map_or(mesh.geom.tri_count(), |t| t.face_alive.len());
+    if slots.len() == faces && slots.iter().any(|&s| s != 0) {
+        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(slots));
+    }
+}
+
+pub(crate) fn attach_polygon_corner_uvs(
     mesh: &mut Mesh,
     vert_count: usize,
     offsets: &[u32],
@@ -1299,7 +1329,7 @@ fn attach_fbx_uvs(
     if poly_corner_uvs.len() != flat.len() || mesh.geom.tri_count() == 0 {
         return;
     }
-    let tri_uvs = expand_polygon_corner_uvs_to_triangles(mesh, offsets, flat, poly_corner_uvs);
+    let tri_uvs = expand_polygon_corners_to_triangles(mesh, offsets, flat, poly_corner_uvs);
     let mut vert_uvs = vec![[0.0f32; 2]; vert_count];
     let mut seen = vec![false; vert_count];
     for (&vi, &uv) in flat.iter().zip(poly_corner_uvs.iter()) {
@@ -1311,161 +1341,6 @@ fn attach_fbx_uvs(
     }
     mesh.attrs.columns.insert((AttrDomain::Corner, semantic::UV0.to_string()), AttrColumn::Vec2(tri_uvs));
     mesh.attrs.columns.insert((AttrDomain::Vertex, semantic::UV0.to_string()), AttrColumn::Vec2(vert_uvs));
-}
-
-fn fbx_ascii_extract_block(src: &str, open_brace: usize) -> Option<&str> {
-    let bytes = src.as_bytes();
-    if bytes.get(open_brace) != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut i = open_brace;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str {
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&src[open_brace + 1..i]);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn fbx_ascii_extract_a_in(src: &str, section: &str) -> Option<Vec<f32>> {
-    let mut cursor = src;
-    while let Some(p) = cursor.find(section) {
-        let prev_ok = p == 0
-            || !matches!(
-                cursor.as_bytes()[p - 1],
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_'
-            );
-        if prev_ok {
-            let rest = &cursor[p + section.len()..];
-            let a_pos = rest.find("a:")?;
-            let after = &rest[a_pos + 2..];
-            let end = after.find('}')?;
-            let nums: Vec<f32> = after[..end]
-                .split(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-                .filter(|t| !t.is_empty())
-                .filter_map(|t| t.parse::<f32>().ok())
-                .collect();
-            return Some(nums);
-        }
-        cursor = &cursor[p + section.len()..];
-    }
-    None
-}
-
-fn fbx_ascii_extract_quoted(src: &str, key: &str) -> Option<String> {
-    let p = src.find(key)?;
-    let rest = &src[p + key.len()..];
-    let q0 = rest.find('"')?;
-    let after = &rest[q0 + 1..];
-    let q1 = after.find('"')?;
-    Some(after[..q1].to_string())
-}
-
-/// Imports an **FBX ASCII (`.fbx`)** file into `SceneAsset` (decodes n-gon negative-end `PolygonVertexIndex`, UVs, and `LimbNode` Skeleton)!
-pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
-    let v_raw = fbx_ascii_extract_a_in(src, "Vertices:").ok_or("missing FBX Vertices")?;
-    let pvi_raw = fbx_ascii_extract_a_in(src, "PolygonVertexIndex:").ok_or("missing FBX PolygonVertexIndex")?;
-    let verts: Vec<[f32; 3]> = v_raw.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-
-    // Parse all LayerElementUV blocks and pick the lowest-index non-empty UV layer (UV0).
-    let mut best_layer_idx = i32::MAX;
-    let mut uv_raw: Vec<[f32; 2]> = Vec::new();
-    let mut uv_idx: Vec<i32> = Vec::new();
-    let mut uv_mapping = String::new();
-    let mut uv_ref = String::new();
-    let mut uv_cursor = src;
-    while let Some(pos) = uv_cursor.find("LayerElementUV:") {
-        let after = &uv_cursor[pos + "LayerElementUV:".len()..];
-        let Some(brace_rel) = after.find('{') else { break; };
-        let layer_idx = after[..brace_rel].trim().parse::<i32>().unwrap_or(0);
-        if let Some(block) = fbx_ascii_extract_block(after, brace_rel) {
-            if let Some(raw_f) = fbx_ascii_extract_a_in(block, "UV:") {
-                if raw_f.len() >= 2 && layer_idx < best_layer_idx {
-                    best_layer_idx = layer_idx;
-                    uv_raw = raw_f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-                    uv_idx = fbx_ascii_extract_a_in(block, "UVIndex:")
-                        .map(|a| a.into_iter().map(|v| v.round() as i32).collect())
-                        .unwrap_or_default();
-                    uv_mapping = fbx_ascii_extract_quoted(block, "MappingInformationType:").unwrap_or_default();
-                    uv_ref = fbx_ascii_extract_quoted(block, "ReferenceInformationType:").unwrap_or_default();
-                }
-            }
-            uv_cursor = &after[brace_rel + 1..];
-        } else {
-            break;
-        }
-    }
-    if uv_raw.is_empty() {
-        if let Some(raw_f) = fbx_ascii_extract_a_in(src, "UV:") {
-            uv_raw = raw_f.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
-        }
-    }
-
-    let mut offsets = vec![0u32];
-    let mut flat = Vec::with_capacity(pvi_raw.len());
-    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(pvi_raw.len());
-    let mut poly = Vec::new();
-    let mut poly_uvs = Vec::new();
-    let max_v = verts.len() as u32;
-    let pvi_len = pvi_raw.len();
-    let mut poly_idx = 0usize;
-    for (pv_i, &v) in pvi_raw.iter().enumerate() {
-        let iv = v as i32;
-        let is_end = iv < 0;
-        let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
-        let uv_pt = fbx_resolve_uv(&uv_mapping, &uv_ref, &uv_raw, &uv_idx, verts.len(), pvi_len, pv_i, local_vi, poly_idx);
-        poly.push(local_vi);
-        poly_uvs.push(uv_pt);
-        if is_end {
-            if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_v) {
-                flat.extend_from_slice(&poly);
-                corner_uvs.extend_from_slice(&poly_uvs);
-                offsets.push(flat.len() as u32);
-            }
-            poly.clear();
-            poly_uvs.clear();
-            poly_idx += 1;
-        }
-    }
-    let mut mesh = Mesh::from_polygons("FbxMesh", &verts, &offsets, &flat);
-    if !uv_raw.is_empty() {
-        attach_fbx_uvs(&mut mesh, verts.len(), &offsets, &flat, &corner_uvs);
-    }
-
-    // Parse any `Model::..., "LimbNode"` entries into a `Skeleton`.
-    let mut skel = Skeleton::new("FbxSkeleton");
-    let mut cursor = src;
-    while let Some(pos) = cursor.find("\"LimbNode\"") {
-        let before = &cursor[..pos];
-        let bname = before.rsplit("\"Model::").next()
-            .and_then(|s| s.split('"').next())
-            .unwrap_or("Bone")
-            .to_string();
-        let after = &cursor[pos..];
-        let head = after.find("\"Lcl Translation\"").and_then(|tp| {
-            let line = after[tp..].lines().next()?;
-            let nums: Vec<f32> = line.split(',').filter_map(|t| t.trim().parse::<f32>().ok()).collect();
-            if nums.len() >= 3 { Some([nums[nums.len() - 3], nums[nums.len() - 2], nums[nums.len() - 1]]) } else { None }
-        }).unwrap_or([0.0; 3]);
-        let parent = if skel.bones.is_empty() { None } else { Some((skel.bones.len() - 1) as u16) };
-        skel.add_bone(&bname, parent, head, [head[0], head[1] + 0.25, head[2]], 0.0);
-        cursor = &cursor[pos + 10..];
-    }
-    let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names: Vec::new(), pbr_textures: None })
 }
 
 // ============================================================================
@@ -1481,7 +1356,11 @@ enum FbxProp {
     F64(f64),
     Str(String),
     ArrF64(Vec<f64>),
+    ArrF32(Vec<f32>),
     ArrI32(Vec<i32>),
+    ArrI64(Vec<i64>),
+    Bool(bool),
+    Raw(Vec<u8>),
     Other,
 }
 
@@ -1490,6 +1369,17 @@ struct FbxNode {
     name: String,
     props: Vec<FbxProp>,
     children: Vec<FbxNode>,
+}
+
+fn fbx_write_array<const N: usize>(out: &mut Vec<u8>, kind: u8, values: impl ExactSizeIterator<Item = [u8; N]>, compress: bool) {
+    out.push(kind);
+    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    let raw: Vec<u8> = values.flatten().collect();
+    let packed = (compress && raw.len() > 64).then(|| crate::image_io::zlib_encode_stored(&raw));
+    out.extend_from_slice(&u32::from(packed.is_some()).to_le_bytes());
+    let bytes = packed.as_ref().unwrap_or(&raw);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
@@ -1520,43 +1410,24 @@ fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
                 out.extend_from_slice(&(sb.len() as u32).to_le_bytes());
                 out.extend_from_slice(sb);
             }
-            FbxProp::ArrF64(arr) => {
-                out.push(b'd');
-                let mut raw = Vec::with_capacity(arr.len() * 8);
-                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
-                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                if compress_arrays && raw.len() > 64 {
-                    let z = crate::image_io::zlib_encode_stored(&raw);
-                    out.extend_from_slice(&1u32.to_le_bytes());
-                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&z);
-                } else {
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&raw);
-                }
+            FbxProp::ArrF64(arr) => fbx_write_array(out, b'd', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrF32(arr) => fbx_write_array(out, b'f', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrI32(arr) => fbx_write_array(out, b'i', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::ArrI64(arr) => fbx_write_array(out, b'l', arr.iter().map(|v| v.to_le_bytes()), compress_arrays),
+            FbxProp::Bool(v) => {
+                out.push(b'C');
+                out.push(u8::from(*v));
             }
-            FbxProp::ArrI32(arr) => {
-                out.push(b'i');
-                let mut raw = Vec::with_capacity(arr.len() * 4);
-                for &v in arr { raw.extend_from_slice(&v.to_le_bytes()); }
-                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
-                if compress_arrays && raw.len() > 64 {
-                    let z = crate::image_io::zlib_encode_stored(&raw);
-                    out.extend_from_slice(&1u32.to_le_bytes());
-                    out.extend_from_slice(&(z.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&z);
-                } else {
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&raw);
-                }
+            FbxProp::Raw(bytes) => {
+                out.push(b'R');
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
             }
             FbxProp::Other => {}
         }
     }
     let prop_len = (out.len() - prop_start) as u32;
-    if !node.children.is_empty() {
+    if !node.children.is_empty() || node.props.is_empty() {
         for ch in &node.children {
             fbx_write_node(out, ch, compress_arrays);
         }
@@ -1564,108 +1435,9 @@ fn fbx_write_node(out: &mut Vec<u8>, node: &FbxNode, compress_arrays: bool) {
     }
     let end_off = out.len() as u32;
     out[hdr_pos..hdr_pos + 4].copy_from_slice(&end_off.to_le_bytes());
-    out[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
+    let written = node.props.iter().filter(|p| !matches!(p, FbxProp::Other)).count() as u32;
+    out[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&written.to_le_bytes());
     out[hdr_pos + 8..hdr_pos + 12].copy_from_slice(&prop_len.to_le_bytes());
-}
-
-/// Exports `Mesh` (plus optional `Skeleton`) as standard **Kaydara FBX Binary 7.4 (`.fbx`)**
-/// with zlib-compressed vertex/index/UV arrays!
-pub fn export_fbx_binary(mesh: &Mesh, skeleton: Option<&Skeleton>) -> Vec<u8> {
-    let g = &mesh.geom;
-    let vc = g.vertex_count();
-    let tc = g.tri_count();
-    let mut out = Vec::with_capacity(vc * 32 + tc * 16 + 1024);
-    out.extend_from_slice(FBX_BIN_MAGIC);
-    out.extend_from_slice(&7400u32.to_le_bytes());
-
-    let mut verts_d = Vec::with_capacity(vc * 3);
-    for v in 0..vc {
-        verts_d.push(g.px[v] as f64);
-        verts_d.push(g.py[v] as f64);
-        verts_d.push(g.pz[v] as f64);
-    }
-    let mut pvi = Vec::with_capacity(tc * 3);
-    for t in 0..tc {
-        let tb = t * 3;
-        pvi.push(g.tri_indices[tb] as i32);
-        pvi.push(g.tri_indices[tb + 1] as i32);
-        pvi.push(-(g.tri_indices[tb + 2] as i32) - 1);
-    }
-
-    let mut geom_children = vec![
-        FbxNode { name: "Vertices".into(), props: vec![FbxProp::ArrF64(verts_d)], children: Vec::new() },
-        FbxNode { name: "PolygonVertexIndex".into(), props: vec![FbxProp::ArrI32(pvi)], children: Vec::new() },
-    ];
-    let tri_uvs = mesh.attrs.uv0_corner().filter(|u| u.len() == tc * 3);
-    if let Some(uvs) = tri_uvs {
-        let mut uv_d = Vec::with_capacity(uvs.len() * 2);
-        for uv in uvs { uv_d.push(uv[0] as f64); uv_d.push(uv[1] as f64); }
-        geom_children.push(FbxNode {
-            name: "LayerElementUV".into(),
-            props: vec![FbxProp::I32(0)],
-            children: vec![
-                FbxNode { name: "MappingInformationType".into(), props: vec![FbxProp::Str("ByPolygonVertex".into())], children: Vec::new() },
-                FbxNode { name: "ReferenceInformationType".into(), props: vec![FbxProp::Str("Direct".into())], children: Vec::new() },
-                FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() },
-            ],
-        });
-    } else if let Some(uvs) = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0) {
-        if uvs.len() == vc {
-            let mut uv_d = Vec::with_capacity(vc * 2);
-            for uv in uvs { uv_d.push(uv[0] as f64); uv_d.push(uv[1] as f64); }
-            geom_children.push(FbxNode {
-                name: "LayerElementUV".into(),
-                props: vec![FbxProp::I32(0)],
-                children: vec![
-                    FbxNode { name: "MappingInformationType".into(), props: vec![FbxProp::Str("ByControlPoint".into())], children: Vec::new() },
-                    FbxNode { name: "ReferenceInformationType".into(), props: vec![FbxProp::Str("Direct".into())], children: Vec::new() },
-                    FbxNode { name: "UV".into(), props: vec![FbxProp::ArrF64(uv_d)], children: Vec::new() },
-                ],
-            });
-        }
-    }
-
-    let mut obj_children = vec![FbxNode {
-        name: "Geometry".into(),
-        props: vec![FbxProp::I64(1001), FbxProp::Str(format!("{}\0\x01Geometry", mesh.name)), FbxProp::Str("Mesh".into())],
-        children: geom_children,
-    }];
-    if let Some(skel) = skeleton {
-        for (bi, b) in skel.bones.iter().enumerate() {
-            obj_children.push(FbxNode {
-                name: "Model".into(),
-                props: vec![FbxProp::I64(2000 + bi as i64), FbxProp::Str(format!("{}\0\x01Model", b.name)), FbxProp::Str("LimbNode".into())],
-                children: vec![FbxNode {
-                    name: "Properties70".into(),
-                    props: Vec::new(),
-                    children: vec![FbxNode {
-                        name: "P".into(),
-                        props: vec![
-                            FbxProp::Str("Lcl Translation".into()),
-                            FbxProp::Str("Lcl Translation".into()),
-                            FbxProp::Str(String::new()),
-                            FbxProp::Str("A".into()),
-                            FbxProp::F64(b.head[0] as f64),
-                            FbxProp::F64(b.head[1] as f64),
-                            FbxProp::F64(b.head[2] as f64),
-                        ],
-                        children: Vec::new(),
-                    }],
-                }],
-            });
-        }
-    }
-
-    let hdr_node = FbxNode {
-        name: "FBXHeaderExtension".into(),
-        props: Vec::new(),
-        children: vec![FbxNode { name: "FBXVersion".into(), props: vec![FbxProp::I32(7400)], children: Vec::new() }],
-    };
-    let objs_node = FbxNode { name: "Objects".into(), props: Vec::new(), children: obj_children };
-    fbx_write_node(&mut out, &hdr_node, true);
-    fbx_write_node(&mut out, &objs_node, true);
-    out.extend_from_slice(&[0u8; 13]); // Root null sentinel
-    out
 }
 
 fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result<Option<FbxNode>, String> {
@@ -1707,7 +1479,7 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
         *pos += 1;
         let prop = match code {
             b'Y' => { if *pos + 2 > props_end { return Err("truncated Y".into()); } *pos += 2; FbxProp::Other }
-            b'C' => { if *pos + 1 > props_end { return Err("truncated C".into()); } *pos += 1; FbxProp::Other }
+            b'C' => { if *pos + 1 > props_end { return Err("truncated C".into()); } *pos += 1; FbxProp::Bool(b[*pos - 1] != 0) }
             b'I' => {
                 if *pos + 4 > props_end { return Err("truncated I".into()); }
                 let v = i32::from_le_bytes(b[*pos..*pos + 4].try_into().unwrap());
@@ -1765,6 +1537,10 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                         let v: Vec<f64> = (0..arr_len).map(|k| f64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect();
                         FbxProp::ArrF64(v)
                     }
+                    b'l' => {
+                        if arr_len.checked_mul(8).is_none_or(|n| n > raw.len()) { return Err("truncated i64 FBX array".into()); }
+                        FbxProp::ArrI64((0..arr_len).map(|k| i64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().unwrap())).collect())
+                    }
                     b'f' => {
                         if arr_len.checked_mul(4).is_none_or(|n| n > raw.len()) { return Err("truncated f32 FBX array".into()); }
                         let v: Vec<f64> = (0..arr_len).map(|k| f32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap()) as f64).collect();
@@ -1796,7 +1572,7 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
     Ok(Some(FbxNode { name, props, children }))
 }
 
-fn fbx_mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
+fn mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     let mut out = [0.0f64; 16];
     for c in 0..4 {
         for r in 0..4 {
@@ -1809,7 +1585,7 @@ fn fbx_mat4_mul(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     out
 }
 
-fn fbx_mat4_identity() -> [f64; 16] {
+fn mat4_identity() -> [f64; 16] {
     [
         1.0, 0.0, 0.0, 0.0,
         0.0, 1.0, 0.0, 0.0,
@@ -1818,7 +1594,7 @@ fn fbx_mat4_identity() -> [f64; 16] {
     ]
 }
 
-fn fbx_mat4_euler_xyz_deg(deg: [f64; 3]) -> [f64; 16] {
+fn mat4_euler_xyz_deg(deg: [f64; 3]) -> [f64; 16] {
     let (rx, ry, rz) = (deg[0].to_radians(), deg[1].to_radians(), deg[2].to_radians());
     let (sx, cx) = rx.sin_cos();
     let (sy, cy) = ry.sin_cos();
@@ -1826,18 +1602,143 @@ fn fbx_mat4_euler_xyz_deg(deg: [f64; 3]) -> [f64; 16] {
     let mx = [1.0, 0.0, 0.0, 0.0,  0.0, cx, sx, 0.0,  0.0, -sx, cx, 0.0,  0.0, 0.0, 0.0, 1.0];
     let my = [cy, 0.0, -sy, 0.0,  0.0, 1.0, 0.0, 0.0,  sy, 0.0, cy, 0.0,  0.0, 0.0, 0.0, 1.0];
     let mz = [cz, sz, 0.0, 0.0,  -sz, cz, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
-    fbx_mat4_mul(&mz, &fbx_mat4_mul(&my, &mx))
+    mat4_mul(&mz, &mat4_mul(&my, &mx))
 }
 
-fn fbx_mat4_trs(t: [f64; 3], pre_r: [f64; 3], lcl_r: [f64; 3], s: [f64; 3]) -> [f64; 16] {
-    let mt = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  t[0], t[1], t[2], 1.0];
-    let mr_pre = fbx_mat4_euler_xyz_deg(pre_r);
-    let mr_lcl = fbx_mat4_euler_xyz_deg(lcl_r);
-    let ms = [s[0], 0.0, 0.0, 0.0,  0.0, s[1], 0.0, 0.0,  0.0, 0.0, s[2], 0.0,  0.0, 0.0, 0.0, 1.0];
-    fbx_mat4_mul(&mt, &fbx_mat4_mul(&mr_pre, &fbx_mat4_mul(&mr_lcl, &ms)))
+fn mat4_translation(t: [f64; 3]) -> [f64; 16] {
+    let mut m = mat4_identity();
+    m[12..15].copy_from_slice(&t);
+    m
 }
 
-fn fbx_mat4_point(m: &[f64; 16], p: [f64; 3]) -> [f32; 3] {
+fn mat4_scale(s: [f64; 3]) -> [f64; 16] {
+    let mut m = mat4_identity();
+    (m[0], m[5], m[10]) = (s[0], s[1], s[2]);
+    m
+}
+
+/// Turns by `deg` around the three axes, the first of `order` first.
+fn mat4_euler_deg(deg: [f64; 3], order: [usize; 3]) -> [f64; 16] {
+    order.iter().fold(mat4_identity(), |m, &axis| {
+        let mut one = [0.0; 3];
+        one[axis] = deg[axis];
+        mat4_mul(&mat4_euler_xyz_deg(one), &m)
+    })
+}
+
+/// The inverse of a matrix whose last row is `0 0 0 1`.
+fn mat4_inverse(m: &[f64; 16]) -> Option<[f64; 16]> {
+    let det = mat4_det3(m);
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let mut out = mat4_identity();
+    for c in 0..3 {
+        for r in 0..3 {
+            let (a, b) = ((c + 1) % 3, (c + 2) % 3);
+            let (d, e) = ((r + 1) % 3, (r + 2) % 3);
+            out[c * 4 + r] = (m[d * 4 + a] * m[e * 4 + b] - m[e * 4 + a] * m[d * 4 + b]) / det;
+        }
+    }
+    for r in 0..3 {
+        out[12 + r] = -(0..3).map(|c| out[c * 4 + r] * m[12 + c]).sum::<f64>();
+    }
+    Some(out)
+}
+
+/// The local transform of an FBX object: `T Roff Rp Rpre R Rpost⁻¹ Rp⁻¹ Soff Sp S Sp⁻¹`.
+#[derive(Clone)]
+struct FbxTransform {
+    translation: [f64; 3],
+    rotation: [f64; 3],
+    scaling: [f64; 3],
+    pre_rotation: [f64; 3],
+    post_rotation: [f64; 3],
+    rotation_order: i64,
+    /// Whether the rotation uses the order, the pre-rotation and the post-rotation.
+    rotation_active: bool,
+    rotation_offset: [f64; 3],
+    rotation_pivot: [f64; 3],
+    scaling_offset: [f64; 3],
+    scaling_pivot: [f64; 3],
+}
+
+impl Default for FbxTransform {
+    fn default() -> Self {
+        let zero = [0.0; 3];
+        Self {
+            translation: zero,
+            rotation: zero,
+            scaling: [1.0; 3],
+            pre_rotation: zero,
+            post_rotation: zero,
+            rotation_order: 0,
+            rotation_active: true,
+            rotation_offset: zero,
+            rotation_pivot: zero,
+            scaling_offset: zero,
+            scaling_pivot: zero,
+        }
+    }
+}
+
+impl FbxTransform {
+    fn read(&mut self, property: &FbxNode) {
+        let Some(FbxProp::Str(name)) = property.props.first() else { return };
+        match name.as_str() {
+            "RotationOrder" => self.rotation_order = property.props.last().and_then(fbx_number).unwrap_or(0.0) as i64,
+            "RotationActive" => self.rotation_active = property.props.last().and_then(fbx_number) != Some(0.0),
+            _ => {
+                let slot = match name.as_str() {
+                    "Lcl Translation" => &mut self.translation,
+                    "Lcl Rotation" => &mut self.rotation,
+                    "Lcl Scaling" => &mut self.scaling,
+                    "PreRotation" => &mut self.pre_rotation,
+                    "PostRotation" => &mut self.post_rotation,
+                    "RotationOffset" => &mut self.rotation_offset,
+                    "RotationPivot" => &mut self.rotation_pivot,
+                    "ScalingOffset" => &mut self.scaling_offset,
+                    "ScalingPivot" => &mut self.scaling_pivot,
+                    _ => return,
+                };
+                if let Some(value) = fbx_prop_f64_triple(property) {
+                    *slot = value;
+                }
+            }
+        }
+    }
+
+    fn matrix(&self) -> [f64; 16] {
+        let back = |v: [f64; 3]| mat4_translation(v.map(|c| -c));
+        let rotation = if self.rotation_active {
+            let order = match self.rotation_order {
+                1 => [0, 2, 1],
+                2 => [1, 2, 0],
+                3 => [1, 0, 2],
+                4 => [2, 0, 1],
+                5 => [2, 1, 0],
+                _ => [0, 1, 2],
+            };
+            let after = mat4_inverse(&mat4_euler_xyz_deg(self.post_rotation)).unwrap_or_else(mat4_identity);
+            mat4_mul(&mat4_mul(&mat4_euler_xyz_deg(self.pre_rotation), &mat4_euler_deg(self.rotation, order)), &after)
+        } else {
+            mat4_euler_xyz_deg(self.rotation)
+        };
+        let steps = [
+            mat4_translation(self.rotation_offset),
+            mat4_translation(self.rotation_pivot),
+            rotation,
+            back(self.rotation_pivot),
+            mat4_translation(self.scaling_offset),
+            mat4_translation(self.scaling_pivot),
+            mat4_scale(self.scaling),
+            back(self.scaling_pivot),
+        ];
+        steps.iter().fold(mat4_translation(self.translation), |m, step| mat4_mul(&m, step))
+    }
+}
+
+fn mat4_point(m: &[f64; 16], p: [f64; 3]) -> [f32; 3] {
     [
         (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) as f32,
         (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) as f32,
@@ -1845,26 +1746,44 @@ fn fbx_mat4_point(m: &[f64; 16], p: [f64; 3]) -> [f32; 3] {
     ]
 }
 
-fn fbx_mat4_det3(m: &[f64; 16]) -> f64 {
+fn mat4_det3(m: &[f64; 16]) -> f64 {
     m[0] * (m[5] * m[10] - m[9] * m[6])
         - m[4] * (m[1] * m[10] - m[9] * m[2])
         + m[8] * (m[1] * m[6] - m[5] * m[2])
 }
 
-fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
-    let mut vals = Vec::new();
-    for p in &pn.props {
-        match *p {
-            FbxProp::F64(v) => vals.push(v),
-            FbxProp::I32(v) => vals.push(v as f64),
-            _ => {}
-        }
+fn fbx_number(prop: &FbxProp) -> Option<f64> {
+    match *prop {
+        FbxProp::F64(v) => Some(v),
+        FbxProp::I32(v) => Some(f64::from(v)),
+        FbxProp::I64(v) => Some(v as f64),
+        FbxProp::Bool(v) => Some(f64::from(u8::from(v))),
+        _ => None,
     }
-    if vals.len() >= 3 {
-        let n = vals.len();
-        Some([vals[n - 3], vals[n - 2], vals[n - 1]])
-    } else {
-        None
+}
+
+/// The last three values of a property.
+fn fbx_prop_f64_triple(pn: &FbxNode) -> Option<[f64; 3]> {
+    let values: Vec<f64> = pn.props.iter().filter_map(fbx_number).collect();
+    values.last_chunk().copied()
+}
+
+/// The numbers of an array. Text files do not say whether they are whole.
+fn fbx_floats(node: &FbxNode) -> Option<Vec<f64>> {
+    match node.props.first()? {
+        FbxProp::ArrF64(a) => Some(a.clone()),
+        FbxProp::ArrF32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
+        FbxProp::ArrI64(a) => Some(a.iter().map(|&v| v as f64).collect()),
+        FbxProp::ArrI32(a) => Some(a.iter().map(|&v| f64::from(v)).collect()),
+        _ => None,
+    }
+}
+
+fn fbx_integers(node: &FbxNode) -> Option<Vec<i32>> {
+    match node.props.first()? {
+        FbxProp::ArrI32(a) => Some(a.clone()),
+        FbxProp::ArrF64(a) => Some(a.iter().map(|&v| v as i32).collect()),
+        _ => None,
     }
 }
 
@@ -1901,25 +1820,39 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         let Some(node) = fbx_read_node(bytes, &mut pos, is_64, 0)? else { break; };
         roots.push(node);
     }
+    import_fbx_nodes(&roots)
+}
 
-    // 1. Read GlobalSettings UpAxis (2 = Z-up -> convert to Y-up via Rx(-90°)).
+/// Imports a text FBX file, see [`import_fbx_binary`].
+pub fn import_fbx_ascii(src: &str) -> Result<SceneAsset, String> {
+    import_fbx_nodes(&fbx_text::read(src)?)
+}
+
+/// What a `Culling` says when an object shows only the fronts of its faces.
+const FBX_HIDES_BACKS: &str = "CullingOnCCW";
+
+/// The scene that the nodes of a binary or a text file describe.
+fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
+    // 1. Read GlobalSettings: UpAxis (2 = Z-up -> convert to Y-up via Rx(-90°)) and UnitScaleFactor, the size of a unit in
+    //    centimeters. Files without any settings, as ditto3D used to write them, are in meters.
     let mut up_axis = 1i32;
-    if let Some(gs) = roots.iter().find(|n| n.name == "GlobalSettings") {
+    let mut unit = None;
+    let settings = roots.iter().find(|n| n.name == "GlobalSettings");
+    if let Some(gs) = settings {
         if let Some(p70) = gs.children.iter().find(|n| n.name == "Properties70") {
             for pn in &p70.children {
-                if matches!(pn.props.first(), Some(FbxProp::Str(s)) if s == "UpAxis") {
-                    if let Some(FbxProp::I32(v)) = pn.props.last() {
-                        up_axis = *v;
-                    }
+                let value = pn.props.last().and_then(fbx_number);
+                match pn.props.first() {
+                    Some(FbxProp::Str(s)) if s == "UpAxis" => up_axis = value.map_or(up_axis, |v| v as i32),
+                    Some(FbxProp::Str(s)) if s == "UnitScaleFactor" => unit = value.filter(|v| *v > 0.0),
+                    _ => {}
                 }
             }
         }
     }
-    let axis_fix = if up_axis == 2 {
-        fbx_mat4_euler_xyz_deg([-90.0, 0.0, 0.0])
-    } else {
-        fbx_mat4_identity()
-    };
+    let meters = if settings.is_some() { unit.unwrap_or(1.0) / 100.0 } else { 1.0 };
+    let turn = if up_axis == 2 { mat4_euler_xyz_deg([-90.0, 0.0, 0.0]) } else { mat4_identity() };
+    let axis_fix = mat4_mul(&mat4_scale([meters; 3]), &turn);
 
     // 2. Parse Connections ("OO", child_id, parent_id).
     let mut child_to_parents: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
@@ -1942,8 +1875,9 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     struct FbxModelInfo {
         name: String,
         kind: String,
-        lcl_mat: [f64; 16],
+        local: FbxTransform,
         geom_mat: [f64; 16],
+        hides_backs: bool,
     }
     struct FbxClusterInfo {
         id: i64,
@@ -1957,6 +1891,8 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     let mut geometries: Vec<&FbxNode> = Vec::new();
     let mut material_id_to_slot: BTreeMap<i64, usize> = BTreeMap::new();
     let mut material_names: Vec<String> = Vec::new();
+    let mut looks: Vec<Option<ImportedMaterial>> = Vec::new();
+    let template = imported_materials::fbx_template(roots);
     let mut skin_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut clusters: BTreeMap<i64, FbxClusterInfo> = BTreeMap::new();
 
@@ -1971,6 +1907,7 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                     let mname = fbx_clean_name(ch, "Material");
                     let slot = material_names.len();
                     material_names.push(mname);
+                    looks.push(Some(imported_materials::of_fbx(ch, template)));
                     if id != 0 { material_id_to_slot.insert(id, slot); }
                 }
                 "Model" => {
@@ -1979,35 +1916,28 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                     let kind = ch.props.get(2)
                         .and_then(|p| if let FbxProp::Str(s) = p { Some(s.clone()) } else { None })
                         .unwrap_or_default();
-                    let mut lcl_t = [0.0f64; 3];
-                    let mut pre_r = [0.0f64; 3];
-                    let mut lcl_r = [0.0f64; 3];
-                    let mut lcl_s = [1.0f64; 3];
-                    let mut geo_t = [0.0f64; 3];
-                    let mut geo_r = [0.0f64; 3];
-                    let mut geo_s = [1.0f64; 3];
+                    let mut local = FbxTransform::default();
+                    let (mut geo_t, mut geo_r, mut geo_s) = ([0.0; 3], [0.0; 3], [1.0; 3]);
                     if let Some(p70) = ch.children.iter().find(|n| n.name == "Properties70") {
                         for pn in &p70.children {
-                            let Some(FbxProp::Str(pname)) = pn.props.first() else { continue; };
-                            if let Some(v) = fbx_prop_f64_triple(pn) {
-                                match pname.as_str() {
-                                    "Lcl Translation" => lcl_t = v,
-                                    "PreRotation" => pre_r = v,
-                                    "Lcl Rotation" => lcl_r = v,
-                                    "Lcl Scaling" => lcl_s = v,
-                                    "GeometricTranslation" => geo_t = v,
-                                    "GeometricRotation" => geo_r = v,
-                                    "GeometricScaling" => geo_s = v,
-                                    _ => {}
-                                }
+                            local.read(pn);
+                            let (Some(FbxProp::Str(name)), Some(value)) = (pn.props.first(), fbx_prop_f64_triple(pn)) else { continue };
+                            match name.as_str() {
+                                "GeometricTranslation" => geo_t = value,
+                                "GeometricRotation" => geo_r = value,
+                                "GeometricScaling" => geo_s = value,
+                                _ => {}
                             }
                         }
                     }
                     let info = FbxModelInfo {
                         name: mname,
                         kind,
-                        lcl_mat: fbx_mat4_trs(lcl_t, pre_r, lcl_r, lcl_s),
-                        geom_mat: fbx_mat4_trs(geo_t, [0.0; 3], geo_r, geo_s),
+                        local,
+                        geom_mat: FbxTransform { translation: geo_t, rotation: geo_r, scaling: geo_s, ..Default::default() }.matrix(),
+                        hides_backs: ch.children.iter().any(|n| {
+                            n.name == "Culling" && matches!(n.props.first(), Some(FbxProp::Str(culling)) if culling == FBX_HIDES_BACKS)
+                        }),
                     };
                     models.insert(id, info);
                     model_order.push(id);
@@ -2025,12 +1955,12 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                         let mut transform_link = None;
                         for dc in &ch.children {
                             match dc.name.as_str() {
-                                "Indexes" => if let Some(FbxProp::ArrI32(a)) = dc.props.first() { indexes = a.clone(); },
-                                "Weights" => if let Some(FbxProp::ArrF64(a)) = dc.props.first() { weights = a.clone(); },
-                                "TransformLink" => if let Some(FbxProp::ArrF64(a)) = dc.props.first() {
+                                "Indexes" => indexes = fbx_integers(dc).unwrap_or_default(),
+                                "Weights" => weights = fbx_floats(dc).unwrap_or_default(),
+                                "TransformLink" => if let Some(a) = fbx_floats(dc) {
                                     if a.len() == 16 {
                                         let mut m = [0.0f64; 16];
-                                        m.copy_from_slice(a);
+                                        m.copy_from_slice(&a);
                                         transform_link = Some(m);
                                     }
                                 },
@@ -2053,14 +1983,14 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         depth: usize,
     ) -> [f64; 16] {
         if let Some(&m) = cache.get(&id) { return m; }
-        if depth > 64 { return fbx_mat4_identity(); }
-        let Some(info) = models.get(&id) else { return fbx_mat4_identity(); };
+        if depth > 64 { return mat4_identity(); }
+        let Some(info) = models.get(&id) else { return mat4_identity(); };
         let parent_m = child_to_parents
             .get(&id)
             .and_then(|ps| ps.iter().copied().find(|pid| models.contains_key(pid)))
             .map(|pid| compute_model_world(pid, models, child_to_parents, cache, depth + 1))
-            .unwrap_or_else(fbx_mat4_identity);
-        let w = fbx_mat4_mul(&parent_m, &info.lcl_mat);
+            .unwrap_or_else(mat4_identity);
+        let w = mat4_mul(&parent_m, &info.local.matrix());
         cache.insert(id, w);
         w
     }
@@ -2073,67 +2003,46 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     let mut flat: Vec<u32> = Vec::new();
     let mut corner_uvs: Vec<[f32; 2]> = Vec::new();
     let mut has_any_uv = false;
-    let mut face_mat_ids: Vec<i32> = Vec::new();
-    let mut geom_vert_base: BTreeMap<i64, (usize, usize)> = BTreeMap::new();
+    // Zeros for corners without a normal.
+    let mut corner_normals: Vec<[f32; 3]> = Vec::new();
+    let mut face_mat_ids: Vec<u32> = Vec::new();
+    let mut geom_vert_base: BTreeMap<i64, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut parts: Vec<ImportedPart> = Vec::new();
+    let mut parts_hide_backs: Vec<bool> = Vec::new();
 
+    // Where the vertices of each geometry are, once for every object that shows it.
     for gnode in &geometries {
         let gid = fbx_node_id(gnode);
         let mut raw_verts: Vec<[f64; 3]> = Vec::new();
         let mut pvi: Vec<i32> = Vec::new();
-        let mut uv_best_layer = i32::MAX;
-        let mut uv_raw: Vec<[f32; 2]> = Vec::new();
-        let mut uv_idx: Vec<i32> = Vec::new();
-        let mut uv_mapping = String::new();
-        let mut uv_ref = String::new();
+        let mut uvs: Option<FbxLayer<2>> = None;
+        let mut normals: Option<FbxLayer<3>> = None;
         let mut mat_indices: Vec<i32> = Vec::new();
         let mut mat_mapping = String::new();
 
         for gch in &gnode.children {
             match gch.name.as_str() {
                 "Vertices" => {
-                    if let Some(FbxProp::ArrF64(a)) = gch.props.first() {
+                    if let Some(a) = fbx_floats(gch) {
                         raw_verts = a.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
                     }
                 }
                 "PolygonVertexIndex" => {
-                    if let Some(FbxProp::ArrI32(a)) = gch.props.first() {
-                        pvi = a.clone();
-                    }
+                    pvi = fbx_integers(gch).unwrap_or_default();
                 }
                 "LayerElementUV" => {
-                    let layer_idx = match gch.props.first() {
-                        Some(FbxProp::I32(v)) => *v,
-                        Some(FbxProp::I64(v)) => *v as i32,
-                        _ => 0,
-                    };
-                    let mut cand_raw: Vec<[f32; 2]> = Vec::new();
-                    let mut cand_idx: Vec<i32> = Vec::new();
-                    let mut cand_mapping = String::new();
-                    let mut cand_ref = String::new();
-                    for sc in &gch.children {
-                        match sc.name.as_str() {
-                            "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_mapping = s.clone(); },
-                            "ReferenceInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { cand_ref = s.clone(); },
-                            "UV" => if let Some(FbxProp::ArrF64(a)) = sc.props.first() {
-                                cand_raw = a.chunks_exact(2).map(|c| [c[0] as f32, c[1] as f32]).collect();
-                            },
-                            "UVIndex" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { cand_idx = a.clone(); },
-                            _ => {}
-                        }
-                    }
-                    if !cand_raw.is_empty() && layer_idx < uv_best_layer {
-                        uv_best_layer = layer_idx;
-                        uv_raw = cand_raw;
-                        uv_idx = cand_idx;
-                        uv_mapping = cand_mapping;
-                        uv_ref = cand_ref;
-                    }
+                    let found = FbxLayer::read(gch, "UV", "UVIndex");
+                    uvs = [uvs, found].into_iter().flatten().min_by_key(|l| l.layer);
+                }
+                "LayerElementNormal" => {
+                    let found = FbxLayer::read(gch, "Normals", "NormalsIndex");
+                    normals = [normals, found].into_iter().flatten().min_by_key(|l| l.layer);
                 }
                 "LayerElementMaterial" if mat_indices.is_empty() => {
                     for sc in &gch.children {
                         match sc.name.as_str() {
                             "MappingInformationType" => if let Some(FbxProp::Str(s)) = sc.props.first() { mat_mapping = s.clone(); },
-                            "Materials" => if let Some(FbxProp::ArrI32(a)) = sc.props.first() { mat_indices = a.clone(); },
+                            "Materials" => mat_indices = fbx_integers(sc).unwrap_or_default(),
                             _ => {}
                         }
                     }
@@ -2145,103 +2054,109 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
             continue;
         }
 
-        let owner_model_id = child_to_parents
-            .get(&gid)
-            .and_then(|ps| ps.iter().copied().find(|pid| models.contains_key(pid)));
-        let xform = if let Some(mid) = owner_model_id {
-            let wm = compute_model_world(mid, &models, &child_to_parents, &mut world_cache, 0);
-            let gm = models[&mid].geom_mat;
-            fbx_mat4_mul(&axis_fix, &fbx_mat4_mul(&wm, &gm))
-        } else {
-            axis_fix
-        };
-        let model_mats: Vec<i32> = owner_model_id
-            .and_then(|mid| parent_to_children.get(&mid))
-            .map(|ch_ids| {
-                ch_ids
-                    .iter()
-                    .filter_map(|cid| material_id_to_slot.get(cid).map(|&s| s as i32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let owners: Vec<i64> =
+            child_to_parents.get(&gid).into_iter().flatten().copied().filter(|pid| models.contains_key(pid)).collect();
+        let owners = if owners.is_empty() { vec![None] } else { owners.into_iter().map(Some).collect() };
+        for owner_model_id in owners {
+            let xform = if let Some(mid) = owner_model_id {
+                let wm = compute_model_world(mid, &models, &child_to_parents, &mut world_cache, 0);
+                let gm = models[&mid].geom_mat;
+                mat4_mul(&axis_fix, &mat4_mul(&wm, &gm))
+            } else {
+                axis_fix
+            };
+            let model_mats: Vec<i32> = owner_model_id
+                .and_then(|mid| parent_to_children.get(&mid))
+                .map(|ch_ids| {
+                    ch_ids
+                        .iter()
+                        .filter_map(|cid| material_id_to_slot.get(cid).map(|&s| s as i32))
+                        .collect()
+                })
+                .unwrap_or_default();
 
-        let v_base = all_verts.len();
-        for p in &raw_verts {
-            all_verts.push(fbx_mat4_point(&xform, *p));
-        }
-        geom_vert_base.insert(gid, (v_base, raw_verts.len()));
-
-        let flip_winding = fbx_mat4_det3(&xform) < 0.0;
-        let max_local = raw_verts.len() as u32;
-        let pvi_len = pvi.len();
-        if !uv_raw.is_empty() {
-            has_any_uv = true;
-        }
-        let mut poly: Vec<u32> = Vec::with_capacity(8);
-        let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
-        let mut local_poly_idx = 0usize;
-
-        for (pv_i, &iv) in pvi.iter().enumerate() {
-            let is_end = iv < 0;
-            let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
-            let uv_pt = fbx_resolve_uv(
-                &uv_mapping,
-                &uv_ref,
-                &uv_raw,
-                &uv_idx,
-                raw_verts.len(),
-                pvi_len,
-                pv_i,
-                local_vi,
-                local_poly_idx,
-            );
-
-            poly.push(local_vi);
-            poly_uvs.push(uv_pt);
-
-            if is_end {
-                if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
-                    if flip_winding {
-                        poly.reverse();
-                        poly_uvs.reverse();
-                    }
-                    for &vi in &poly {
-                        flat.push((v_base as u32) + vi);
-                    }
-                    corner_uvs.extend_from_slice(&poly_uvs);
-                    offsets.push(flat.len() as u32);
-
-                    let local_slot = if mat_mapping == "AllSame" {
-                        mat_indices.first().copied().unwrap_or(0)
-                    } else {
-                        mat_indices.get(local_poly_idx).copied().unwrap_or(0)
-                    };
-                    let global_slot = model_mats
-                        .get(local_slot.max(0) as usize)
-                        .copied()
-                        .unwrap_or(local_slot.max(0));
-                    face_mat_ids.push(global_slot);
-                }
-                poly.clear();
-                poly_uvs.clear();
-                local_poly_idx += 1;
+            let v_base = all_verts.len();
+            let first_face = face_mat_ids.len();
+            for p in &raw_verts {
+                all_verts.push(mat4_point(&xform, *p));
             }
+            geom_vert_base.entry(gid).or_default().push((v_base, raw_verts.len()));
+
+            let flip_winding = mat4_det3(&xform) < 0.0;
+            let max_local = raw_verts.len() as u32;
+            has_any_uv |= uvs.is_some();
+            let mut poly: Vec<u32> = Vec::with_capacity(8);
+            let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
+            let mut poly_normals: Vec<[f32; 3]> = Vec::with_capacity(8);
+            let mut local_poly_idx = 0usize;
+
+            for (pv_i, &iv) in pvi.iter().enumerate() {
+                let is_end = iv < 0;
+                let local_vi = if is_end { (!iv) as u32 } else { iv as u32 };
+                let corner = FbxCorner { at: pv_i, vertex: local_vi, polygon: local_poly_idx };
+
+                poly.push(local_vi);
+                poly_uvs.push(uvs.as_ref().and_then(|uvs| uvs.at(&corner, raw_verts.len(), pvi.len())).unwrap_or_default());
+                let normal = normals.as_ref().and_then(|normals| normals.at(&corner, raw_verts.len(), pvi.len()));
+                poly_normals.push(normal.map_or([0.0; 3], |n| gltf_read::mat4_normal(&xform, n)));
+
+                if is_end {
+                    if poly.len() >= 3 && poly.iter().all(|&vi| vi < max_local) {
+                        if flip_winding {
+                            poly.reverse();
+                            poly_uvs.reverse();
+                            poly_normals.reverse();
+                        }
+                        for &vi in &poly {
+                            flat.push((v_base as u32) + vi);
+                        }
+                        corner_uvs.extend_from_slice(&poly_uvs);
+                        corner_normals.extend_from_slice(&poly_normals);
+                        offsets.push(flat.len() as u32);
+
+                        let local_slot = if mat_mapping == "AllSame" {
+                            mat_indices.first().copied().unwrap_or(0)
+                        } else {
+                            mat_indices.get(local_poly_idx).copied().unwrap_or(0)
+                        };
+                        let global_slot = model_mats
+                            .get(local_slot.max(0) as usize)
+                            .copied()
+                            .unwrap_or(local_slot.max(0));
+                        face_mat_ids.push(global_slot.max(0) as u32);
+                    }
+                    poly.clear();
+                    poly_uvs.clear();
+                    poly_normals.clear();
+                    local_poly_idx += 1;
+                }
+            }
+            parts.push(ImportedPart {
+                name: owner_model_id.map_or_else(|| "Mesh".to_string(), |id| models[&id].name.clone()),
+                vertices: v_base..all_verts.len(),
+                faces: first_face..face_mat_ids.len(),
+            });
+            parts_hide_backs.push(owner_model_id.is_some_and(|id| models[&id].hides_backs));
         }
     }
 
     if all_verts.is_empty() {
-        return Err("no Geometry Vertices found in binary FBX".into());
+        return Err("there is no mesh in the file".into());
     }
-    let mut mesh = Mesh::from_polygons("FbxBinMesh", &all_verts, &offsets, &flat);
+    let name = model_order.iter().filter_map(|id| models.get(id)).find(|m| m.kind == "Mesh").map_or("Mesh", |m| &m.name);
+    let mut mesh = Mesh::from_polygons(name, &all_verts, &offsets, &flat);
     if has_any_uv && corner_uvs.len() == flat.len() {
-        attach_fbx_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
+        attach_polygon_corner_uvs(&mut mesh, all_verts.len(), &offsets, &flat, &corner_uvs);
     }
+    let normals = expand_polygon_corners_to_triangles(&mesh, &offsets, &flat, &corner_normals);
+    crate::own_normals::keep_imported(&mut mesh, &normals);
+    mesh.hidden_backs = parts::hidden_backs(&parts, &parts_hide_backs, &face_mat_ids);
     if !face_mat_ids.is_empty() && face_mat_ids.len() == mesh.topo.as_ref().map_or(0, |t| t.face_alive.len()) {
-        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::I32(face_mat_ids));
+        mesh.attrs.columns.insert((AttrDomain::Face, semantic::MATERIAL_SLOT.to_string()), AttrColumn::U32(face_mat_ids));
     }
 
     // 5. Build real Skeleton hierarchy from LimbNode models + Connections!
-    let mut skel = Skeleton::new("FbxBinSkeleton");
+    let mut skel = Skeleton::new("Skeleton");
     let limb_ids: Vec<i64> = model_order
         .iter()
         .copied()
@@ -2263,12 +2178,14 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
         let limb_set: std::collections::BTreeSet<i64> = limb_ids.iter().copied().collect();
         let mut bone_id_map: BTreeMap<i64, u16> = BTreeMap::new();
         let mut head_by_id: BTreeMap<i64, [f32; 3]> = BTreeMap::new();
+        let mut place_by_id: BTreeMap<i64, [f64; 16]> = BTreeMap::new();
         for &lid in &limb_ids {
             let m = bone_bind_world.get(&lid).copied().unwrap_or_else(|| {
                 compute_model_world(lid, &models, &child_to_parents, &mut world_cache, 0)
             });
-            let w = fbx_mat4_mul(&axis_fix, &m);
+            let w = mat4_mul(&axis_fix, &m);
             head_by_id.insert(lid, [w[12] as f32, w[13] as f32, w[14] as f32]);
+            place_by_id.insert(lid, w);
         }
 
         let mut remaining = limb_ids.clone();
@@ -2296,12 +2213,27 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                         let d2 = (t[0] - head[0]).powi(2) + (t[1] - head[1]).powi(2) + (t[2] - head[2]).powi(2);
                         d2 > 1e-6
                     })
-                    .unwrap_or([head[0], head[1] + 0.25, head[2]]);
+                    .unwrap_or_else(|| end_of_last_bone(&skel, parent_idx, head));
                 let bidx = skel.add_bone(&models[&lid].name, parent_idx, head, tail, 0.0);
                 bone_id_map.insert(lid, bidx);
             }
             remaining = next_rem;
         }
+
+        // A bone moves with all objects between it and the bone that it hangs on.
+        let holder = |id: i64| child_to_parents.get(&id).and_then(|ps| ps.iter().copied().find(|p| models.contains_key(p)));
+        let file_bones: Vec<fbx_clips::FileBone> = bone_id_map
+            .iter()
+            .filter_map(|(&lid, &bone)| {
+                let hangs_on = |id: &i64| skel.bones[usize::from(bone)].parent.is_some_and(|p| bone_id_map.get(id) == Some(&p));
+                let mut way: Vec<i64> = std::iter::successors(Some(lid), |&id| holder(id)).take(models.len()).take_while(|id| !hangs_on(id)).collect();
+                let above = way.last().and_then(|&top| holder(top)).and_then(|id| place_by_id.get(&id)).unwrap_or(&axis_fix);
+                way.reverse();
+                Some(fbx_clips::FileBone { way, place: clip_keys::BonePlace::new(&skel, bone, above, &place_by_id[&lid])? })
+            })
+            .collect();
+        let transforms = models.iter().map(|(&id, model)| (id, &model.local)).collect();
+        skel.actions = fbx_clips::read(roots, &transforms, &file_bones).into_iter().map(Arc::new).collect();
 
         // 6. Populate real Deformer/Cluster skin weights -> SparseWeightTable -> GPU Top-4!
         let mut sw = crate::rigging::SparseWeightTable::new(all_verts.len());
@@ -2312,21 +2244,23 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
                 .get(&cl.id)
                 .and_then(|chs| chs.iter().find_map(|c| bone_id_map.get(c).copied()))
             else { continue; };
-            let geom_base = child_to_parents
+            let ranges = child_to_parents
                 .get(&cl.id)
                 .and_then(|ps| ps.iter().copied().find(|p| skin_ids.contains(p)))
                 .and_then(|sid| child_to_parents.get(&sid))
-                .and_then(|ps| ps.iter().find_map(|gid| geom_vert_base.get(gid).copied()))
-                .unwrap_or((0, all_verts.len()));
+                .and_then(|ps| ps.iter().find_map(|gid| geom_vert_base.get(gid).cloned()))
+                .unwrap_or_else(|| vec![(0, all_verts.len())]);
             let n = cl.indexes.len().min(cl.weights.len());
-            for k in 0..n {
-                let vi = cl.indexes[k];
-                let w = cl.weights[k] as f32;
-                if vi >= 0 && (vi as usize) < geom_base.1 && w.is_finite() && w > 1e-6 {
-                    let gv = geom_base.0 + (vi as usize);
-                    let prev = sw.get_weight(gv, bone_id);
-                    sw.set_weight(gv, bone_id, (prev + w).min(1.0));
-                    any_weights = true;
+            for (first, count) in ranges {
+                for k in 0..n {
+                    let vi = cl.indexes[k];
+                    let w = cl.weights[k] as f32;
+                    if vi >= 0 && (vi as usize) < count && w.is_finite() && w > 1e-6 {
+                        let gv = first + (vi as usize);
+                        let prev = sw.get_weight(gv, bone_id);
+                        sw.set_weight(gv, bone_id, (prev + w).min(1.0));
+                        any_weights = true;
+                    }
                 }
             }
         }
@@ -2337,8 +2271,25 @@ pub fn import_fbx_binary(bytes: &[u8]) -> Result<SceneAsset, String> {
     }
 
     mesh.material_names = material_names.clone();
+    mesh.imported_materials = ImportedMaterials { slots: looks, ..Default::default() };
     let skeleton = if skel.bones.is_empty() { None } else { Some(skel) };
-    Ok(SceneAsset { mesh, skeleton, actions: Vec::new(), material_names, pbr_textures: None })
+    bind_as_read(&mut mesh);
+    parts::note_parts(&mut mesh, parts);
+    Ok(SceneAsset { mesh, skeleton, material_names, pbr_textures: None })
+}
+
+/// Where a bone ends that no other bone hangs on. A file of joints doesn't say, so the bone goes on in the direction
+/// from the bone it hangs on, and is as long as that one.
+fn end_of_last_bone(skeleton: &Skeleton, parent: Option<u16>, head: [f32; 3]) -> [f32; 3] {
+    let Some(above) = parent.and_then(|p| skeleton.bones.get(usize::from(p))) else {
+        return [head[0], head[1] + 0.25, head[2]];
+    };
+    let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let along = |to: [f32; 3]| std::array::from_fn::<f32, 3, _>(|k| to[k] - above.head[k]);
+    let whole = along(above.tail);
+    let way = if length(along(head)) > 1e-5 { along(head) } else { whole };
+    let scale = length(whole) / length(way).max(1e-9);
+    std::array::from_fn(|k| head[k] + way[k] * scale)
 }
 
 /// Auto-detects **Binary FBX 7.4/7.5+** vs **ASCII FBX** and imports into `SceneAsset`!
@@ -2346,8 +2297,7 @@ pub fn import_fbx_auto(bytes: &[u8]) -> Result<SceneAsset, String> {
     if bytes.len() >= 23 && &bytes[0..23] == FBX_BIN_MAGIC {
         import_fbx_binary(bytes)
     } else {
-        let s = std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in ASCII FBX")?;
-        import_fbx_ascii(s)
+        import_fbx_ascii(&String::from_utf8_lossy(bytes))
     }
 }
 
@@ -2452,7 +2402,8 @@ impl OpenPbrMaterialDesc {
             base_weight: 1.0,
             base_color: bc,
             base_metalness: mean_scalar(&set.metallic, 0, 0.0).clamp(0.0, 1.0),
-            base_diffuse_roughness: rough.clamp(0.0, 1.0),
+            // No painted map drives it, so it stays at OpenPBR's default, which is also what the viewport shows.
+            base_diffuse_roughness: 0.0,
             specular_weight: 1.0,
             specular_color: [1.0, 1.0, 1.0],
             specular_roughness: rough.clamp(0.0, 1.0),
@@ -2632,7 +2583,7 @@ mod webp_glb_tests {
         }
 
         // 1. Khronos EXT_texture_webp GLB roundtrip!
-        let glb_webp = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), true);
+        let glb_webp = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), TextureFormat::Webp);
         let json_len = u32::from_le_bytes(glb_webp[12..16].try_into().unwrap()) as usize;
         let json_str = std::str::from_utf8(&glb_webp[20..20 + json_len]).unwrap();
         assert!(json_str.contains("EXT_texture_webp"), "GLB must declare EXT_texture_webp");
@@ -2648,7 +2599,7 @@ mod webp_glb_tests {
         assert!((tex_w.emissive.data[0][0] - 0.4).abs() < 0.015);
 
         // 2. Standard PNG GLB fallback roundtrip!
-        let glb_png = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), false);
+        let glb_png = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), TextureFormat::Png);
         let reimp_png = import_glb_scene(&glb_png).expect("import PNG GLB");
         let tex_p = reimp_png.pbr_textures.expect("decoded PNG PBR texture set");
         assert!((tex_p.base_color.data[0][0] - 0.8).abs() < 0.015);
@@ -2657,7 +2608,7 @@ mod webp_glb_tests {
     }
 
     #[test]
-    fn glb_openpbr_clearcoat_sheen_and_opacity_roundtrip() {
+    fn glb_openpbr_clearcoat_sheen_subsurface_and_opacity_roundtrip() {
         let mesh = crate::primitives::make_cube(1.0);
         let mut set = PbrTextureSet::new(8, 8);
         for p in &mut set.base_color.data {
@@ -2666,9 +2617,10 @@ mod webp_glb_tests {
         set.custom.insert("Coat".into(), Tex2D::new(8, 8, [0.85, 0.85, 0.85, 1.0]));
         set.custom.insert("Coat Roughness".into(), Tex2D::new(8, 8, [0.15, 0.15, 0.15, 1.0]));
         set.custom.insert("Sheen".into(), Tex2D::new(8, 8, [0.7, 0.7, 0.7, 1.0]));
+        set.custom.insert("Subsurface".into(), Tex2D::new(8, 8, [0.4, 0.4, 0.4, 1.0]));
         set.custom.insert("Opacity".into(), Tex2D::new(8, 8, [0.5, 0.5, 0.5, 1.0]));
 
-        let glb = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), false);
+        let glb = export_glb_scene_with_pbr(&mesh, None, &[], Some(&set), TextureFormat::Png);
         let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
         assert!(json_str.contains("KHR_materials_clearcoat"));
@@ -2680,6 +2632,7 @@ mod webp_glb_tests {
         assert!((tex.custom["coat"].data[0][0] - 0.85).abs() < 0.02);
         assert!((tex.custom["coat_roughness"].data[0][0] - 0.15).abs() < 0.02);
         assert!((tex.custom["sheen"].data[0][0] - 0.7).abs() < 0.02);
+        assert!((tex.custom["subsurface"].data[0][0] - 0.4).abs() < 0.02);
         assert!((tex.custom["opacity"].data[0][0] - 0.5).abs() < 0.02);
     }
 
@@ -2707,6 +2660,7 @@ mod webp_glb_tests {
         assert!((parsed.base_color[0] - 0.72).abs() < 1e-4);
         assert!((parsed.base_metalness - 0.25).abs() < 1e-4);
         assert!((parsed.specular_roughness - 0.42).abs() < 1e-4);
+        assert!(parsed.base_diffuse_roughness.abs() < 1e-4);
         assert!((parsed.coat_weight - 0.9).abs() < 1e-4);
         assert!((parsed.fuzz_weight - 0.4).abs() < 1e-4);
         assert!((parsed.subsurface_weight - 0.65).abs() < 1e-4);
@@ -3027,8 +2981,9 @@ Objects: {
     #[test]
     #[ignore]
     fn diagnose_real_anglerfish_fbx() {
-        let path = "F:/zWitchy/3D_1/anglerfish/anglerfish.fbx";
-        let bytes = std::fs::read(path).expect("read anglerfish.fbx");
+        let dir = std::env::var("ANGLERFISH_DIR").expect("set ANGLERFISH_DIR");
+        let path = format!("{dir}/anglerfish.fbx");
+        let bytes = std::fs::read(&path).expect("read anglerfish.fbx");
         println!("anglerfish.fbx size = {} bytes, binary_magic = {}", bytes.len(), bytes.starts_with(FBX_BIN_MAGIC));
         let version = u32::from_le_bytes(bytes[23..27].try_into().unwrap());
         let is_64 = version >= 7500;
@@ -3193,8 +3148,8 @@ Objects: {
         println!("  Bounds: min={:?}, max={:?}, extent={:?}", b.min, b.max, b.extent());
 
         // Verify UV alignment against the real companion texture anglerfish_MI_anglerfish_BaseColor.png!
-        let tex_path = "F:/zWitchy/3D_1/anglerfish/anglerfish_MI_anglerfish_BaseColor.png";
-        if let Ok(png_bytes) = std::fs::read(tex_path) {
+        let tex_path = format!("{dir}/anglerfish_MI_anglerfish_BaseColor.png");
+        if let Ok(png_bytes) = std::fs::read(&tex_path) {
             let tex = crate::image_io::decode_png(&png_bytes, false).expect("decode BaseColor.png");
             println!("  BaseColor.png decoded: {}x{}", tex.width, tex.height);
             // Sample corner UVs with raw V vs flipped (1-V) and compare brightness/saturation/non-bg coverage!
@@ -3224,7 +3179,6 @@ Objects: {
         // End-to-end Paint-mode check on anglerfish.fbx with all 4 real 2K companion maps!
         let mut mesh = asset.mesh;
         mesh.ensure_ray_bvh();
-        let dir = "F:/zWitchy/3D_1/anglerfish";
         let load_png = |fname: &str, srgb: bool| {
             let p = format!("{dir}/{fname}");
             let raw = std::fs::read(&p).expect(&p);

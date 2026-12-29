@@ -1,7 +1,8 @@
 //! 16-core `parallel_for` procedural `.dittomat` layer-stack evaluator with bounded DAG caching
 //! (full-result cache, per-layer prefix snapshots, and per-layer procedural pattern×mask cache).
 
-use std::collections::HashMap;
+use crate::det_hash::DetHashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pool::parallel_for;
@@ -136,7 +137,7 @@ impl ChannelSnapshot {
 }
 
 struct CachedPattern {
-    data: Vec<f32>,
+    data: Arc<Vec<f32>>,
     last_used: u64,
 }
 
@@ -163,9 +164,9 @@ impl CachedPackedResult {
 }
 
 pub struct DittoMatEvaluatorEngine {
-    patterns: HashMap<u64, CachedPattern>,
-    prefixes: HashMap<u64, CachedPrefix>,
-    results: HashMap<u64, CachedPackedResult>,
+    patterns: DetHashMap<u64, CachedPattern>,
+    prefixes: DetHashMap<u64, CachedPrefix>,
+    results: DetHashMap<u64, CachedPackedResult>,
     cache_bytes: usize,
     max_cache_bytes: usize,
     tick: u64,
@@ -181,9 +182,9 @@ impl Default for DittoMatEvaluatorEngine {
 impl DittoMatEvaluatorEngine {
     pub fn with_budget_bytes(max_cache_bytes: usize) -> Self {
         Self {
-            patterns: HashMap::new(),
-            prefixes: HashMap::new(),
-            results: HashMap::new(),
+            patterns: DetHashMap::default(),
+            prefixes: DetHashMap::default(),
+            results: DetHashMap::default(),
             cache_bytes: 0,
             max_cache_bytes: max_cache_bytes.max(1024 * 1024),
             tick: 0,
@@ -302,6 +303,7 @@ impl DittoMatEvaluatorEngine {
             prefix_hashes.push(h);
         }
         let result_key = hash_result_key(h, role_indices, solo_custom_idx);
+        let _background = (size > crate::pool::BACKGROUND_EDGE).then(crate::pool::background);
 
         // 1. O(1) Full-result cache hit.
         let now = self.next_tick();
@@ -324,6 +326,22 @@ impl DittoMatEvaluatorEngine {
                 }
             }
             return Ok(hit.flags);
+        }
+
+        let texel_bytes = (8 + custom_defaults.len()) * std::mem::size_of::<f32>();
+        if solo_custom_idx < 0 && sz > BAND_ROWS && count.saturating_mul(texel_bytes) > self.max_cache_bytes / 2 {
+            // Nothing in between fits in the cache, so nothing in between has to exist for the whole texture at once.
+            if [out_aorm.len(), out_emissive.len(), out_normal.len(), out_openpbr.len()].iter().any(|&len| len < count) {
+                return Err(format!("Output channel buffer too small for {size}x{size}"));
+            }
+            let flags = evaluate_in_bands(
+                sz, layers, custom_defaults, custom_slots, role_indices, out_base, out_aorm, out_emissive, out_normal, out_openpbr,
+            );
+            self.stats.layers_blended += layers.len() as u64;
+            self.stats.patterns_computed += layers.iter().filter(|l| l.opacity > 0.0 && layer_needs_pattern_buffer(l)).count() as u64;
+            self.stats.packs_computed += 1;
+            self.keep_result(result_key, count, flags, false, out_base, out_aorm, out_emissive, out_normal, out_openpbr);
+            return Ok(flags);
         }
 
         // 2. Find deepest cached prefix snapshot 0..=layers.len() to skip unchanged lower layers!
@@ -350,12 +368,12 @@ impl DittoMatEvaluatorEngine {
                 if needs_pattern {
                     let pat_key = hash_pattern_key(size, layer);
                     let pat_tick = self.next_tick();
-                    let pat_data: Vec<f32> = if let Some(entry) = self.patterns.get_mut(&pat_key) {
+                    let pat_data: Arc<Vec<f32>> = if let Some(entry) = self.patterns.get_mut(&pat_key) {
                         entry.last_used = pat_tick;
                         self.stats.patterns_reused += 1;
-                        entry.data.clone()
+                        Arc::clone(&entry.data)
                     } else {
-                        let computed = compute_layer_pattern_parallel(sz, layer);
+                        let computed = Arc::new(compute_layer_pattern_parallel(sz, 0..sz, layer));
                         self.stats.patterns_computed += 1;
                         let bytes = computed.len() * std::mem::size_of::<f32>();
                         if bytes <= self.max_cache_bytes / 2 {
@@ -364,7 +382,7 @@ impl DittoMatEvaluatorEngine {
                             self.patterns.insert(
                                 pat_key,
                                 CachedPattern {
-                                    data: computed.clone(),
+                                    data: Arc::clone(&computed),
                                     last_used: pat_tick,
                                 },
                             );
@@ -422,9 +440,10 @@ impl DittoMatEvaluatorEngine {
             {
                 return Err(format!("Output channel buffer too small for {size}x{size}"));
             }
-            flags = pack_pbr_textures_parallel(
+            let packed = pack_pbr_textures_parallel(
                 &ch,
                 sz,
+                0,
                 role_indices,
                 out_base,
                 out_aorm,
@@ -432,23 +451,50 @@ impl DittoMatEvaluatorEngine {
                 out_normal,
                 out_openpbr,
             );
+            flags = packed.flags();
         }
 
         // 5. Store final packed result in bounded cache for instant unchanged hits.
+        self.keep_result(
+            result_key, count, flags, solo_custom_idx >= 0, out_base, out_aorm, out_emissive, out_normal, out_openpbr,
+        );
+        Ok(flags)
+    }
+
+    /// Caches a result, unless it is too large for that. A solo result has only its base.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_result(
+        &mut self,
+        key: u64,
+        count: usize,
+        flags: u32,
+        is_solo: bool,
+        out_base: &[u32],
+        out_aorm: &[u32],
+        out_emissive: &[u32],
+        out_normal: &[u32],
+        out_openpbr: &[u32],
+    ) {
+        let optional = [DITTOMAT_FLAG_HAS_EMISSIVE, DITTOMAT_FLAG_HAS_NORMAL, DITTOMAT_FLAG_HAS_OPENPBR];
+        let planes = if is_solo { 1 } else { 2 + optional.iter().filter(|&&flag| flags & flag != 0).count() };
+        let res_bytes = count * planes * std::mem::size_of::<u32>();
+        if res_bytes > self.max_cache_bytes / 2 {
+            return;
+        }
         let mut cached = CachedPackedResult {
             base: out_base[..count].to_vec(),
-            aorm: if solo_custom_idx < 0 { out_aorm[..count].to_vec() } else { Vec::new() },
-            emissive: if solo_custom_idx < 0 && (flags & DITTOMAT_FLAG_HAS_EMISSIVE) != 0 {
+            aorm: if !is_solo { out_aorm[..count].to_vec() } else { Vec::new() },
+            emissive: if !is_solo && (flags & DITTOMAT_FLAG_HAS_EMISSIVE) != 0 {
                 out_emissive[..count].to_vec()
             } else {
                 Vec::new()
             },
-            normal: if solo_custom_idx < 0 && (flags & DITTOMAT_FLAG_HAS_NORMAL) != 0 {
+            normal: if !is_solo && (flags & DITTOMAT_FLAG_HAS_NORMAL) != 0 {
                 out_normal[..count].to_vec()
             } else {
                 Vec::new()
             },
-            openpbr: if solo_custom_idx < 0 && (flags & DITTOMAT_FLAG_HAS_OPENPBR) != 0 {
+            openpbr: if !is_solo && (flags & DITTOMAT_FLAG_HAS_OPENPBR) != 0 {
                 out_openpbr[..count].to_vec()
             } else {
                 Vec::new()
@@ -456,15 +502,96 @@ impl DittoMatEvaluatorEngine {
             flags,
             last_used: self.next_tick(),
         };
-        let res_bytes = cached.approx_bytes();
-        if res_bytes <= self.max_cache_bytes / 2 {
-            self.evict_if_needed(res_bytes);
-            cached.last_used = self.next_tick();
-            self.cache_bytes += res_bytes;
-            self.results.insert(result_key, cached);
-        }
+        self.evict_if_needed(res_bytes);
+        cached.last_used = self.next_tick();
+        self.cache_bytes += res_bytes;
+        self.results.insert(key, cached);
+    }
+}
 
-        Ok(flags)
+/// Rows evaluated at once where the whole texture would take too much memory.
+const BAND_ROWS: usize = 128;
+
+/// The same as evaluating everything at once, but the channels only exist for a few rows at a time. Each band has one more
+/// row above and below, for the slopes at its edges.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_in_bands(
+    size: usize,
+    layers: &[DittoMatEvalLayer],
+    custom_defaults: &[f32],
+    custom_slots: &[DittoMatCustomSlot],
+    role_indices: [i32; 5],
+    out_base: &mut [u32],
+    out_aorm: &mut [u32],
+    out_emissive: &mut [u32],
+    out_normal: &mut [u32],
+    out_openpbr: &mut [u32],
+) -> u32 {
+    let mut all: Option<PackedRows> = None;
+    for first in (0..size).step_by(BAND_ROWS) {
+        let rows = BAND_ROWS.min(size - first);
+        let mut ch = ChannelSnapshot::new((rows + 2) * size, custom_defaults);
+        for layer in layers {
+            let opacity = layer.opacity.clamp(0.0, 1.0);
+            if opacity <= 0.0 {
+                continue;
+            }
+            if layer_needs_pattern_buffer(layer) {
+                let pattern = compute_layer_pattern_parallel(size, first + size - 1..first + size + rows + 1, layer);
+                blend_layer_with_pattern_parallel(&mut ch, layer, custom_slots, &pattern, opacity);
+            } else {
+                blend_layer_uniform_parallel(&mut ch, layer, custom_slots, opacity);
+            }
+        }
+        let texels = first * size..(first + rows) * size;
+        let packed = pack_pbr_textures_parallel(
+            &ch,
+            size,
+            1,
+            role_indices,
+            &mut out_base[texels.clone()],
+            &mut out_aorm[texels.clone()],
+            &mut out_emissive[texels.clone()],
+            &mut out_normal[texels.clone()],
+            &mut out_openpbr[texels],
+        );
+        all = Some(all.map_or(packed, |before| before.with(packed)));
+    }
+    all.map_or(0, |packed| packed.flags())
+}
+
+/// What is known about rows after packing them.
+#[derive(Clone, Copy)]
+struct PackedRows {
+    has_emissive: bool,
+    has_openpbr: bool,
+    lowest: f32,
+    highest: f32,
+}
+
+impl PackedRows {
+    fn with(self, more: Self) -> Self {
+        Self {
+            has_emissive: self.has_emissive || more.has_emissive,
+            has_openpbr: self.has_openpbr || more.has_openpbr,
+            lowest: self.lowest.min(more.lowest),
+            highest: self.highest.max(more.highest),
+        }
+    }
+
+    fn has_normal(self) -> bool {
+        self.highest - self.lowest >= NORMAL_EPS
+    }
+
+    fn flags(self) -> u32 {
+        [
+            (self.has_emissive, DITTOMAT_FLAG_HAS_EMISSIVE),
+            (self.has_normal(), DITTOMAT_FLAG_HAS_NORMAL),
+            (self.has_openpbr, DITTOMAT_FLAG_HAS_OPENPBR),
+        ]
+        .iter()
+        .filter(|(has, _)| *has)
+        .fold(0, |flags, (_, flag)| flags | flag)
     }
 }
 
@@ -476,23 +603,24 @@ fn layer_needs_pattern_buffer(layer: &DittoMatEvalLayer) -> bool {
     has_gen || has_mask
 }
 
-fn compute_layer_pattern_parallel(size: usize, layer: &DittoMatEvalLayer) -> Vec<f32> {
-    let count = size * size;
+/// The pattern of `rows`, which start again at the top after the last one.
+fn compute_layer_pattern_parallel(size: usize, rows: std::ops::Range<usize>, layer: &DittoMatEvalLayer) -> Vec<f32> {
+    let count = rows.len() * size;
     let mut out = vec![0.0f32; count];
     let inv = 1.0f32 / (size as f32);
     let out_ptr = out.as_mut_ptr() as usize;
-    let l = *layer;
-    parallel_for(size, 16, |y_start, y_end| {
+    let eval = LayerPatternLut::new(*layer);
+    let eval_ref = &eval;
+    parallel_for(rows.len(), 16, |y_start, y_end| {
         let dst = out_ptr as *mut f32;
         for y in y_start..y_end {
-            let v = (y as f32 + MASK_BIAS) * inv;
+            let v = (((rows.start + y) % size) as f32 + MASK_BIAS) * inv;
             let row = y * size;
+            let row_eval = eval_ref.prepare_row(v);
             for x in 0..size {
                 let u = (x as f32 + MASK_BIAS) * inv;
-                let pat = sample_pattern(&l, u, v);
-                let lmask = sample_layer_mask(&l, u, v);
                 unsafe {
-                    *dst.add(row + x) = pat * lmask;
+                    *dst.add(row + x) = row_eval.sample_x(u);
                 }
             }
         }
@@ -540,38 +668,53 @@ fn blend_layer_with_pattern_parallel(
         let metal_p = metal_ptr as *mut f32;
         let height_p = height_ptr as *mut f32;
         let em_p = em_ptr as *mut f32;
-        for i in s..e {
-            let mask = (pattern[i] * opacity).clamp(0.0, 1.0);
-            if mask <= 0.0 {
-                continue;
-            }
-            unsafe {
-                if en_base {
-                    *r_p.add(i) = blend_scalar(*r_p.add(i), l.base_r, mode, mask);
-                    *g_p.add(i) = blend_scalar(*g_p.add(i), l.base_g, mode, mask);
-                    *b_p.add(i) = blend_scalar(*b_p.add(i), l.base_b, mode, mask);
-                }
-                if en_rough {
-                    *rough_p.add(i) = blend_scalar(*rough_p.add(i), l.roughness, mode, mask);
-                }
-                if en_metal {
-                    *metal_p.add(i) = blend_scalar(*metal_p.add(i), l.metallic, mode, mask);
-                }
-                if en_em {
-                    *em_p.add(i) = blend_scalar(*em_p.add(i), l.emissive, mode, mask);
-                }
-                if en_height {
-                    *height_p.add(i) = blend_scalar(*height_p.add(i), l.height, mode, mask);
-                    *ao_p.add(i) = (*ao_p.add(i) - ao_sub * mask).clamp(MIN_AO, 1.0);
-                }
-                for slot in c_slice {
-                    let ci = slot.channel_index as usize;
-                    if ci < custom_ptrs.len() {
-                        let cp = custom_ptrs[ci] as *mut f32;
-                        *cp.add(i) = blend_scalar(*cp.add(i), slot.value, mode, mask);
+        macro_rules! run_pattern_mode {
+            ($mode_const:expr) => {{
+                for i in s..e {
+                    let mask = (pattern[i] * opacity).clamp(0.0, 1.0);
+                    if mask <= 0.0 {
+                        continue;
+                    }
+                    unsafe {
+                        if en_base {
+                            *r_p.add(i) = blend_scalar_mode::<$mode_const>(*r_p.add(i), l.base_r, mask);
+                            *g_p.add(i) = blend_scalar_mode::<$mode_const>(*g_p.add(i), l.base_g, mask);
+                            *b_p.add(i) = blend_scalar_mode::<$mode_const>(*b_p.add(i), l.base_b, mask);
+                        }
+                        if en_rough {
+                            *rough_p.add(i) = blend_scalar_mode::<$mode_const>(*rough_p.add(i), l.roughness, mask);
+                        }
+                        if en_metal {
+                            *metal_p.add(i) = blend_scalar_mode::<$mode_const>(*metal_p.add(i), l.metallic, mask);
+                        }
+                        if en_em {
+                            *em_p.add(i) = blend_scalar_mode::<$mode_const>(*em_p.add(i), l.emissive, mask);
+                        }
+                        if en_height {
+                            *height_p.add(i) = blend_scalar_mode::<$mode_const>(*height_p.add(i), l.height, mask);
+                            *ao_p.add(i) = (*ao_p.add(i) - ao_sub * mask).clamp(MIN_AO, 1.0);
+                        }
+                        for slot in c_slice {
+                            let ci = slot.channel_index as usize;
+                            if ci < custom_ptrs.len() {
+                                let cp = custom_ptrs[ci] as *mut f32;
+                                *cp.add(i) = blend_scalar_mode::<$mode_const>(*cp.add(i), slot.value, mask);
+                            }
+                        }
                     }
                 }
-            }
+            }};
+        }
+        match mode {
+            0 => run_pattern_mode!(0),
+            1 => run_pattern_mode!(1),
+            2 => run_pattern_mode!(2),
+            3 => run_pattern_mode!(3),
+            4 => run_pattern_mode!(4),
+            5 => run_pattern_mode!(5),
+            6 => run_pattern_mode!(6),
+            7 => run_pattern_mode!(7),
+            _ => run_pattern_mode!(0),
         }
     });
 }
@@ -588,6 +731,45 @@ fn blend_layer_uniform_parallel(
     let c_end = c_start.saturating_add(l.custom_count as usize).min(custom_slots.len());
     let c_slice = &custom_slots[c_start..c_end];
 
+    let en_base = (l.enable_flags & DITTOMAT_ENABLE_BASE_COLOR) != 0;
+    let en_rough = (l.enable_flags & DITTOMAT_ENABLE_ROUGHNESS) != 0;
+    let en_metal = (l.enable_flags & DITTOMAT_ENABLE_METALLIC) != 0;
+    let en_height = (l.enable_flags & DITTOMAT_ENABLE_HEIGHT) != 0;
+    let en_em = (l.enable_flags & DITTOMAT_ENABLE_EMISSIVE) != 0;
+    let mode = l.blend_mode;
+    let ao_sub = l.height.abs() * mask * AO_HEIGHT_STRENGTH;
+    if mode == 0 && mask >= 1.0 {
+        if en_base {
+            ch.r.fill(l.base_r.clamp(0.0, 2.0));
+            ch.g.fill(l.base_g.clamp(0.0, 2.0));
+            ch.b.fill(l.base_b.clamp(0.0, 2.0));
+        }
+        if en_rough {
+            ch.rough.fill(l.roughness.clamp(0.0, 2.0));
+        }
+        if en_metal {
+            ch.metal.fill(l.metallic.clamp(0.0, 2.0));
+        }
+        if en_em {
+            ch.em.fill(l.emissive.clamp(0.0, 2.0));
+        }
+        if en_height {
+            ch.height.fill(l.height.clamp(0.0, 2.0));
+            if ao_sub > 0.0 {
+                for v in &mut ch.ao {
+                    *v = (*v - ao_sub).clamp(MIN_AO, 1.0);
+                }
+            }
+        }
+        for slot in c_slice {
+            let ci = slot.channel_index as usize;
+            if ci < ch.custom.len() {
+                ch.custom[ci].fill(slot.value.clamp(0.0, 2.0));
+            }
+        }
+        return;
+    }
+
     let r_ptr = ch.r.as_mut_ptr() as usize;
     let g_ptr = ch.g.as_mut_ptr() as usize;
     let b_ptr = ch.b.as_mut_ptr() as usize;
@@ -598,14 +780,6 @@ fn blend_layer_uniform_parallel(
     let em_ptr = ch.em.as_mut_ptr() as usize;
     let custom_ptrs: Vec<usize> = ch.custom.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
 
-    let en_base = (l.enable_flags & DITTOMAT_ENABLE_BASE_COLOR) != 0;
-    let en_rough = (l.enable_flags & DITTOMAT_ENABLE_ROUGHNESS) != 0;
-    let en_metal = (l.enable_flags & DITTOMAT_ENABLE_METALLIC) != 0;
-    let en_height = (l.enable_flags & DITTOMAT_ENABLE_HEIGHT) != 0;
-    let en_em = (l.enable_flags & DITTOMAT_ENABLE_EMISSIVE) != 0;
-    let mode = l.blend_mode;
-    let ao_sub = l.height.abs() * mask * AO_HEIGHT_STRENGTH;
-
     parallel_for(count, 4096, |s, e| {
         let r_p = r_ptr as *mut f32;
         let g_p = g_ptr as *mut f32;
@@ -615,50 +789,69 @@ fn blend_layer_uniform_parallel(
         let metal_p = metal_ptr as *mut f32;
         let height_p = height_ptr as *mut f32;
         let em_p = em_ptr as *mut f32;
-        for i in s..e {
-            unsafe {
-                if en_base {
-                    *r_p.add(i) = blend_scalar(*r_p.add(i), l.base_r, mode, mask);
-                    *g_p.add(i) = blend_scalar(*g_p.add(i), l.base_g, mode, mask);
-                    *b_p.add(i) = blend_scalar(*b_p.add(i), l.base_b, mode, mask);
-                }
-                if en_rough {
-                    *rough_p.add(i) = blend_scalar(*rough_p.add(i), l.roughness, mode, mask);
-                }
-                if en_metal {
-                    *metal_p.add(i) = blend_scalar(*metal_p.add(i), l.metallic, mode, mask);
-                }
-                if en_em {
-                    *em_p.add(i) = blend_scalar(*em_p.add(i), l.emissive, mode, mask);
-                }
-                if en_height {
-                    *height_p.add(i) = blend_scalar(*height_p.add(i), l.height, mode, mask);
-                    *ao_p.add(i) = (*ao_p.add(i) - ao_sub).clamp(MIN_AO, 1.0);
-                }
-                for slot in c_slice {
-                    let ci = slot.channel_index as usize;
-                    if ci < custom_ptrs.len() {
-                        let cp = custom_ptrs[ci] as *mut f32;
-                        *cp.add(i) = blend_scalar(*cp.add(i), slot.value, mode, mask);
+        macro_rules! run_uniform_mode {
+            ($mode_const:expr) => {{
+                for i in s..e {
+                    unsafe {
+                        if en_base {
+                            *r_p.add(i) = blend_scalar_mode::<$mode_const>(*r_p.add(i), l.base_r, mask);
+                            *g_p.add(i) = blend_scalar_mode::<$mode_const>(*g_p.add(i), l.base_g, mask);
+                            *b_p.add(i) = blend_scalar_mode::<$mode_const>(*b_p.add(i), l.base_b, mask);
+                        }
+                        if en_rough {
+                            *rough_p.add(i) = blend_scalar_mode::<$mode_const>(*rough_p.add(i), l.roughness, mask);
+                        }
+                        if en_metal {
+                            *metal_p.add(i) = blend_scalar_mode::<$mode_const>(*metal_p.add(i), l.metallic, mask);
+                        }
+                        if en_em {
+                            *em_p.add(i) = blend_scalar_mode::<$mode_const>(*em_p.add(i), l.emissive, mask);
+                        }
+                        if en_height {
+                            *height_p.add(i) = blend_scalar_mode::<$mode_const>(*height_p.add(i), l.height, mask);
+                            *ao_p.add(i) = (*ao_p.add(i) - ao_sub).clamp(MIN_AO, 1.0);
+                        }
+                        for slot in c_slice {
+                            let ci = slot.channel_index as usize;
+                            if ci < custom_ptrs.len() {
+                                let cp = custom_ptrs[ci] as *mut f32;
+                                *cp.add(i) = blend_scalar_mode::<$mode_const>(*cp.add(i), slot.value, mask);
+                            }
+                        }
                     }
                 }
-            }
+            }};
+        }
+        match mode {
+            0 => run_uniform_mode!(0),
+            1 => run_uniform_mode!(1),
+            2 => run_uniform_mode!(2),
+            3 => run_uniform_mode!(3),
+            4 => run_uniform_mode!(4),
+            5 => run_uniform_mode!(5),
+            6 => run_uniform_mode!(6),
+            7 => run_uniform_mode!(7),
+            _ => run_uniform_mode!(0),
         }
     });
 }
 
+/// Packs the rows of `ch` except the first and last `halo` ones. Without a halo, the rows are the whole texture, which repeats.
 #[allow(clippy::too_many_arguments)]
 fn pack_pbr_textures_parallel(
     ch: &ChannelSnapshot,
     size: usize,
+    halo: usize,
     role_indices: [i32; 5],
     out_base: &mut [u32],
     out_aorm: &mut [u32],
     out_emissive: &mut [u32],
     out_normal: &mut [u32],
     out_openpbr: &mut [u32],
-) -> u32 {
-    let count = size * size;
+) -> PackedRows {
+    let skipped = halo * size;
+    let count = ch.r.len() - 2 * skipped;
+    let rows = count / size;
     let custom_buf = |idx: i32| -> Option<&[f32]> {
         if idx >= 0 && (idx as usize) < ch.custom.len() {
             Some(ch.custom[idx as usize].as_slice())
@@ -674,6 +867,7 @@ fn pack_pbr_textures_parallel(
 
     let has_emissive = AtomicBool::new(false);
     let has_openpbr = AtomicBool::new(false);
+    let height_bounds = std::sync::Mutex::new((f32::INFINITY, f32::NEG_INFINITY));
 
     let base_ptr = out_base.as_mut_ptr() as usize;
     let aorm_ptr = out_aorm.as_mut_ptr() as usize;
@@ -688,30 +882,41 @@ fn pack_pbr_textures_parallel(
         let op = openpbr_ptr as *mut u32;
         let mut local_em = false;
         let mut local_op = false;
-        for i in s..e {
+        let mut local_min_h = f32::INFINITY;
+        let mut local_max_h = f32::NEG_INFINITY;
+        for texel in s..e {
+            let i = skipped + texel;
             let alpha = opacity_buf.map_or(1.0, |b| b[i]);
             let cr = ch.r[i];
             let cg = ch.g[i];
             let cb = ch.b[i];
             let em_v = ch.em[i];
+            let hv = ch.height[i];
+            local_min_h = local_min_h.min(hv);
+            local_max_h = local_max_h.max(hv);
             unsafe {
-                *bp.add(i) = pack_rgba(cr, cg, cb, alpha);
-                *ap.add(i) = pack_rgba(ch.ao[i], ch.rough[i], ch.metal[i], ch.height[i]);
+                *bp.add(texel) = pack_rgba(cr, cg, cb, alpha);
+                *ap.add(texel) = pack_rgba(ch.ao[i], ch.rough[i], ch.metal[i], hv);
                 if em_v > EMISSIVE_EPSILON {
                     local_em = true;
-                    *ep.add(i) = pack_rgb(cr * em_v, cg * em_v, cb * em_v);
+                    *ep.add(texel) = pack_rgb(cr * em_v, cg * em_v, cb * em_v);
                 } else {
-                    *ep.add(i) = ALPHA_OPAQUE;
+                    *ep.add(texel) = ALPHA_OPAQUE;
                 }
-                if check_openpbr {
-                    let coat = coat_buf.map_or(0.0, |b| b[i]);
-                    let fuzz = fuzz_buf.map_or(0.0, |b| b[i]);
-                    let sss = sss_buf.map_or(0.0, |b| b[i]);
-                    if coat > LOBE_EPSILON || fuzz > LOBE_EPSILON || sss > LOBE_EPSILON {
-                        local_op = true;
-                    }
-                    let coat_r = coat_r_buf.map_or(DEFAULT_COAT_ROUGH, |b| b[i]);
-                    *op.add(i) = pack_rgba(coat, coat_r, fuzz, sss);
+            }
+        }
+        if check_openpbr {
+            for texel in s..e {
+                let i = skipped + texel;
+                let coat = coat_buf.map_or(0.0, |b| b[i]);
+                let fuzz = fuzz_buf.map_or(0.0, |b| b[i]);
+                let sss = sss_buf.map_or(0.0, |b| b[i]);
+                if coat > LOBE_EPSILON || fuzz > LOBE_EPSILON || sss > LOBE_EPSILON {
+                    local_op = true;
+                }
+                let coat_r = coat_r_buf.map_or(DEFAULT_COAT_ROUGH, |b| b[i]);
+                unsafe {
+                    *op.add(texel) = pack_rgba(coat, coat_r, fuzz, sss);
                 }
             }
         }
@@ -721,74 +926,77 @@ fn pack_pbr_textures_parallel(
         if local_op {
             has_openpbr.store(true, Ordering::Relaxed);
         }
+        if local_min_h <= local_max_h {
+            let mut bounds = height_bounds.lock().unwrap();
+            if local_min_h < bounds.0 {
+                bounds.0 = local_min_h;
+            }
+            if local_max_h > bounds.1 {
+                bounds.1 = local_max_h;
+            }
+        }
     });
 
-    // Check height range for Sobel normal map.
-    let mut min_h = ch.height[0];
-    let mut max_h = ch.height[0];
-    for &hv in &ch.height {
-        if hv < min_h {
-            min_h = hv;
-        }
-        if hv > max_h {
-            max_h = hv;
-        }
-    }
-    let has_normal = (max_h - min_h) >= NORMAL_EPS;
-    if has_normal {
-        let mask = size - 1;
-        let power_of_two = (size & mask) == 0;
+    let (min_h, max_h) = {
+        let (lo, hi) = height_bounds.into_inner().unwrap();
+        if lo <= hi { (lo, hi) } else { (0.0, 0.0) }
+    };
+    let packed = PackedRows {
+        has_emissive: has_emissive.load(Ordering::Relaxed),
+        has_openpbr: has_openpbr.load(Ordering::Relaxed),
+        lowest: min_h,
+        highest: max_h,
+    };
+    // With a halo, another band may have the heights that make the texture need normals.
+    if packed.has_normal() || halo > 0 {
         let norm_ptr = out_normal.as_mut_ptr() as usize;
         let height = &ch.height;
-        parallel_for(size, 16, |y_start, y_end| {
+        let last_x = size.saturating_sub(1);
+        let flat_normal = pack_rgb(MASK_BIAS, MASK_BIAS, 1.0);
+        parallel_for(rows, 16, |y_start, y_end| {
             let np = norm_ptr as *mut u32;
             for y in y_start..y_end {
-                let y_up = if power_of_two {
-                    y.wrapping_sub(1) & mask
+                // Without a halo, there are as many rows as texels in one.
+                let (y_up, y_dn) = if halo > 0 {
+                    (y + halo - 1, y + halo + 1)
                 } else {
-                    (y + size - 1) % size
+                    (if y == 0 { rows - 1 } else { y - 1 }, if y + 1 >= rows { 0 } else { y + 1 })
                 };
-                let y_dn = if power_of_two { (y + 1) & mask } else { (y + 1) % size };
-                let row = y * size;
-                let row_up = y_up * size;
-                let row_dn = y_dn * size;
-                for x in 0..size {
-                    let x_l = if power_of_two {
-                        x.wrapping_sub(1) & mask
+                let row_out = y * size;
+                let row = row_out + skipped;
+                let r_md = &height[row..row + size];
+                let r_up = &height[y_up * size..y_up * size + size];
+                let r_dn = &height[y_dn * size..y_dn * size + size];
+                let shade = |x: usize, xl: usize, xr: usize| -> u32 {
+                    let dx = (r_md[xr] - r_md[xl]) * NORMAL_STRENGTH;
+                    let dy = (r_dn[x] - r_up[x]) * NORMAL_STRENGTH;
+                    if dx == 0.0 && dy == 0.0 {
+                        return flat_normal;
+                    }
+                    let half = MASK_BIAS / (dx * dx + dy * dy + 1.0).sqrt();
+                    pack_rgb(-dx * half + MASK_BIAS, -dy * half + MASK_BIAS, half + MASK_BIAS)
+                };
+                unsafe {
+                    if size == 1 {
+                        *np.add(row_out) = shade(0, 0, 0);
                     } else {
-                        (x + size - 1) % size
-                    };
-                    let x_r = if power_of_two { (x + 1) & mask } else { (x + 1) % size };
-                    let dx = (height[row + x_r] - height[row + x_l]) * NORMAL_STRENGTH;
-                    let dy = (height[row_dn + x] - height[row_up + x]) * NORMAL_STRENGTH;
-                    let inv_len = 1.0 / (dx * dx + dy * dy + 1.0).sqrt();
-                    let nx = -dx * inv_len * MASK_BIAS + MASK_BIAS;
-                    let ny = -dy * inv_len * MASK_BIAS + MASK_BIAS;
-                    let nz = inv_len * MASK_BIAS + MASK_BIAS;
-                    unsafe {
-                        *np.add(row + x) = pack_rgb(nx, ny, nz);
+                        *np.add(row_out) = shade(0, last_x, 1);
+                        for x in 1..last_x {
+                            *np.add(row_out + x) = shade(x, x - 1, x + 1);
+                        }
+                        *np.add(row_out + last_x) = shade(last_x, last_x - 1, 0);
                     }
                 }
             }
         });
     }
 
-    let mut flags = 0u32;
-    if has_emissive.load(Ordering::Relaxed) {
-        flags |= DITTOMAT_FLAG_HAS_EMISSIVE;
-    }
-    if has_normal {
-        flags |= DITTOMAT_FLAG_HAS_NORMAL;
-    }
-    if has_openpbr.load(Ordering::Relaxed) {
-        flags |= DITTOMAT_FLAG_HAS_OPENPBR;
-    }
-    flags
+    packed
 }
 
 #[inline(always)]
-fn blend_scalar(dst: f32, src: f32, mode: u32, alpha: f32) -> f32 {
-    let blended = match mode {
+fn blend_scalar_mode<const MODE: u32>(dst: f32, src: f32, alpha: f32) -> f32 {
+    let blended = match MODE {
         0 => src,
         1 => dst * src,
         2 => 1.0 - (1.0 - dst) * (1.0 - src),
@@ -808,82 +1016,386 @@ fn blend_scalar(dst: f32, src: f32, mode: u32, alpha: f32) -> f32 {
     (dst * (1.0 - alpha) + blended * alpha).clamp(0.0, 2.0)
 }
 
-#[inline(always)]
-fn sample_layer_mask(layer: &DittoMatEvalLayer, u: f32, v: f32) -> f32 {
-    if layer.mask_kind == 0 {
-        return 1.0;
-    }
-    let sc = layer.scale.max(1.0).round_ties_even();
-    let p = (sc as i32).max(1);
-    let raw = match layer.mask_kind {
-        1 => fbm(u * sc, v * sc, p) * WEAR_COARSE_W + value_noise(u * sc * 2.0, v * sc * 2.0, p * 2) * WEAR_FINE_W,
-        2 => 1.0 - fbm(u * sc, v * sc, p),
-        3 => value_noise(u * sc, v * sc, p),
-        4 => v,
-        _ => 1.0,
-    };
-    let centered = (raw - (1.0 - layer.mask_balance)) * (1.0 + layer.mask_contrast * MASK_CONTRAST_GAIN) + MASK_BIAS;
-    let clamped = centered.clamp(0.0, 1.0);
-    if layer.mask_invert != 0 {
-        1.0 - clamped
-    } else {
-        clamped
+const MAX_LUT_PERIOD: i32 = 256;
+const INV_WEAR_SPAN: f32 = 1.0 / (WEAR_HIGH - WEAR_LOW);
+
+struct LatticeHash {
+    p: usize,
+    p_pow2: bool,
+    p_mask: i32,
+    vals: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+struct LatticeRow<'a> {
+    r0: &'a [f32],
+    r1: &'a [f32],
+    sy: f32,
+    inv_sy: f32,
+    p: usize,
+    p_pow2: bool,
+    p_mask: i32,
+}
+
+impl<'a> LatticeRow<'a> {
+    #[inline(always)]
+    fn eval_x(&self, x: f32) -> f32 {
+        let ix = x.floor() as i32;
+        let fx = x - ix as f32;
+        let sx = fx * fx * (SMOOTH_A - SMOOTH_B * fx);
+        let inv_sx = 1.0 - sx;
+        let (x0, x1) = if self.p_pow2 {
+            let x0 = (ix & self.p_mask) as usize;
+            let x1 = ((ix + 1) & self.p_mask) as usize;
+            (x0, x1)
+        } else {
+            let x0 = wrap_mod(ix, self.p as i32) as usize;
+            let x1 = if x0 + 1 == self.p { 0 } else { x0 + 1 };
+            (x0, x1)
+        };
+        let a = self.r0[x0];
+        let b = self.r0[x1];
+        let c = self.r1[x0];
+        let d = self.r1[x1];
+        (a * inv_sx + b * sx) * self.inv_sy + (c * inv_sx + d * sx) * self.sy
     }
 }
 
-#[inline(always)]
-fn sample_pattern(layer: &DittoMatEvalLayer, u: f32, v: f32) -> f32 {
-    if matches!(layer.kind, 0 | 1 | 2) {
-        return 1.0;
+impl LatticeHash {
+    fn try_new(period: i32) -> Option<Self> {
+        if !(1..=MAX_LUT_PERIOD).contains(&period) {
+            return None;
+        }
+        let pu = period as usize;
+        let mut vals = Vec::with_capacity(pu * pu);
+        for wy in 0..period {
+            let yf = wy as f32;
+            for wx in 0..period {
+                vals.push(hash2(wx as f32, yf));
+            }
+        }
+        Some(Self {
+            p: pu,
+            p_pow2: pu.is_power_of_two(),
+            p_mask: period - 1,
+            vals,
+        })
     }
-    let sc = layer.scale.max(1.0).round_ties_even();
-    let p = (sc as i32).max(1);
-    match layer.generator {
-        0 => 1.0,
-        1 => value_noise(u * sc, v * sc, p),
-        2 => fbm(u * sc, v * sc, p),
-        3 => voronoi(u * sc, v * sc, p),
-        4 => {
-            let n = value_noise(u * sc, v * sc, p) * WEAR_COARSE_W
-                + value_noise(u * sc * 2.0, v * sc * 2.0, p * 2) * WEAR_FINE_W;
-            ((n - WEAR_LOW) / (WEAR_HIGH - WEAR_LOW)).clamp(0.0, 1.0)
+
+    #[inline(always)]
+    fn prepare_row(&self, y: f32) -> LatticeRow<'_> {
+        let p = self.p as i32;
+        let iy = y.floor() as i32;
+        let fy = y - iy as f32;
+        let sy = fy * fy * (SMOOTH_A - SMOOTH_B * fy);
+        let (y0, y1) = if self.p_pow2 {
+            ((iy & self.p_mask) as usize, ((iy + 1) & self.p_mask) as usize)
+        } else {
+            let y0 = wrap_mod(iy, p) as usize;
+            let y1 = if y0 + 1 == self.p { 0 } else { y0 + 1 };
+            (y0, y1)
+        };
+        let r0 = y0 * self.p;
+        let r1 = y1 * self.p;
+        LatticeRow {
+            r0: &self.vals[r0..r0 + self.p],
+            r1: &self.vals[r1..r1 + self.p],
+            sy,
+            inv_sy: 1.0 - sy,
+            p: self.p,
+            p_pow2: self.p_pow2,
+            p_mask: self.p_mask,
         }
-        5 => (1.0 - fbm(u * sc, v * sc, p) * DIRT_GAIN).clamp(0.0, 1.0),
-        6 => {
-            let wp = (p / 2).max(1);
-            let warp = value_noise(u * (wp as f32), v * (wp as f32), wp) * STRIPE_WARP_AMP;
-            MASK_BIAS + MASK_BIAS * ((u * sc + warp) * TWO_PI).sin()
-        }
-        7 => bricks(u * sc, v * sc),
-        8 => {
-            let cx = (u * sc).floor() as i32;
-            let cy = (v * sc).floor() as i32;
-            if ((cx + cy) & 1) == 0 { 1.0 } else { 0.0 }
-        }
-        _ => 1.0,
     }
 }
 
-#[inline(always)]
-fn fbm(x: f32, y: f32, period: i32) -> f32 {
-    let mut sum = 0.0f32;
-    let mut amp = 0.5f32;
-    let mut freq = 1.0f32;
-    let mut p = period;
-    for _ in 0..FBM_OCTAVES {
-        sum += value_noise(x * freq, y * freq, p) * amp;
-        freq *= 2.0;
-        p *= 2;
-        amp *= MASK_BIAS;
+struct LatticeVoronoi {
+    p: usize,
+    p_pow2: bool,
+    p_mask: i32,
+    sites: Vec<[f32; 2]>,
+}
+
+#[derive(Clone, Copy)]
+struct VoronoiRow<'a> {
+    rows: [&'a [[f32; 2]]; 3],
+    cys: [f32; 3],
+    y: f32,
+    p: usize,
+    p_pow2: bool,
+    p_mask: i32,
+}
+
+impl<'a> VoronoiRow<'a> {
+    #[inline(always)]
+    fn eval_x(&self, x: f32) -> f32 {
+        let ix = x.floor() as i32;
+        let p = self.p as i32;
+        let (wx0, wx1, wx2) = if self.p_pow2 {
+            (
+                ((ix - 1) & self.p_mask) as usize,
+                (ix & self.p_mask) as usize,
+                ((ix + 1) & self.p_mask) as usize,
+            )
+        } else {
+            (
+                wrap_mod(ix - 1, p) as usize,
+                wrap_mod(ix, p) as usize,
+                wrap_mod(ix + 1, p) as usize,
+            )
+        };
+        let wxs = [wx0, wx1, wx2];
+        let cxs = [(ix - 1) as f32, ix as f32, (ix + 1) as f32];
+        let mut min_dist_sq = 4.0f32;
+        for row_i in 0..3 {
+            let row = self.rows[row_i];
+            let cy = self.cys[row_i];
+            for col_i in 0..3 {
+                let [hx, hy] = row[wxs[col_i]];
+                let rx = x - (cxs[col_i] + hx);
+                let ry = self.y - (cy + hy);
+                let d_sq = rx * rx + ry * ry;
+                if d_sq < min_dist_sq {
+                    min_dist_sq = d_sq;
+                }
+            }
+        }
+        (1.0 - min_dist_sq.sqrt()).clamp(0.0, 1.0)
     }
-    sum.clamp(0.0, 1.0)
+}
+
+impl LatticeVoronoi {
+    fn try_new(period: i32) -> Option<Self> {
+        if !(1..=MAX_LUT_PERIOD).contains(&period) {
+            return None;
+        }
+        let pu = period as usize;
+        let mut sites = Vec::with_capacity(pu * pu);
+        for wy in 0..period {
+            let yf = wy as f32;
+            for wx in 0..period {
+                let xf = wx as f32;
+                sites.push([hash2(xf, yf), hash2(xf + VORONOI_OFF_X, yf + VORONOI_OFF_Y)]);
+            }
+        }
+        Some(Self {
+            p: pu,
+            p_pow2: pu.is_power_of_two(),
+            p_mask: period - 1,
+            sites,
+        })
+    }
+
+    #[inline(always)]
+    fn prepare_row(&self, y: f32) -> VoronoiRow<'_> {
+        let p = self.p as i32;
+        let iy = y.floor() as i32;
+        let wrap = |c: i32| {
+            if self.p_pow2 {
+                (c & self.p_mask) as usize
+            } else {
+                wrap_mod(c, p) as usize
+            }
+        };
+        let r0 = wrap(iy - 1) * self.p;
+        let r1 = wrap(iy) * self.p;
+        let r2 = wrap(iy + 1) * self.p;
+        VoronoiRow {
+            rows: [
+                &self.sites[r0..r0 + self.p],
+                &self.sites[r1..r1 + self.p],
+                &self.sites[r2..r2 + self.p],
+            ],
+            cys: [(iy - 1) as f32, iy as f32, (iy + 1) as f32],
+            y,
+            p: self.p,
+            p_pow2: self.p_pow2,
+            p_mask: self.p_mask,
+        }
+    }
+}
+
+struct LayerPatternLut {
+    layer: DittoMatEvalLayer,
+    has_pattern: bool,
+    has_mask: bool,
+    sc: f32,
+    p: i32,
+    mask_bias: f32,
+    mask_contrast_scale: f32,
+    octaves: [Option<LatticeHash>; FBM_OCTAVES],
+    voronoi_grid: Option<LatticeVoronoi>,
+    warp_p: i32,
+    warp_grid: Option<LatticeHash>,
+}
+
+struct LayerPatternRow<'a> {
+    lut: &'a LayerPatternLut,
+    v: f32,
+    vy: f32,
+    octaves: [Option<LatticeRow<'a>>; FBM_OCTAVES],
+    voronoi_row: Option<VoronoiRow<'a>>,
+    warp_row: Option<LatticeRow<'a>>,
+}
+
+impl LayerPatternLut {
+    fn new(layer: DittoMatEvalLayer) -> Self {
+        let has_pattern = !matches!(layer.kind, 0 | 1 | 2) && layer.generator != 0;
+        let has_mask = layer.mask_kind != 0;
+        let sc = layer.scale.max(1.0).round_ties_even();
+        let p = (sc as i32).max(1);
+        let need_fbm = (has_pattern && matches!(layer.generator, 2 | 5)) || (has_mask && matches!(layer.mask_kind, 1 | 2));
+        let need_two = has_pattern && layer.generator == 4;
+        let need_one = (has_pattern && layer.generator == 1) || (has_mask && layer.mask_kind == 3);
+        let oct_count = if need_fbm { FBM_OCTAVES } else if need_two { 2 } else if need_one { 1 } else { 0 };
+        let octaves = std::array::from_fn(|oct| {
+            if oct < oct_count {
+                p.checked_shl(oct as u32).and_then(LatticeHash::try_new)
+            } else {
+                None
+            }
+        });
+        let voronoi_grid = if has_pattern && layer.generator == 3 { LatticeVoronoi::try_new(p) } else { None };
+        let warp_p = (p / 2).max(1);
+        let warp_grid = if has_pattern && layer.generator == 6 { LatticeHash::try_new(warp_p) } else { None };
+        Self {
+            layer,
+            has_pattern,
+            has_mask,
+            sc,
+            p,
+            mask_bias: 1.0 - layer.mask_balance,
+            mask_contrast_scale: 1.0 + layer.mask_contrast * MASK_CONTRAST_GAIN,
+            octaves,
+            voronoi_grid,
+            warp_p,
+            warp_grid,
+        }
+    }
+
+    #[inline(always)]
+    fn prepare_row(&self, v: f32) -> LayerPatternRow<'_> {
+        let vy = v * self.sc;
+        let octaves = std::array::from_fn(|oct| {
+            let freq = (1u32 << oct) as f32;
+            self.octaves[oct].as_ref().map(|g| g.prepare_row(vy * freq))
+        });
+        let voronoi_row = self.voronoi_grid.as_ref().map(|g| g.prepare_row(vy));
+        let warp_row = self.warp_grid.as_ref().map(|g| g.prepare_row(v * self.warp_p as f32));
+        LayerPatternRow {
+            lut: self,
+            v,
+            vy,
+            octaves,
+            voronoi_row,
+            warp_row,
+        }
+    }
+}
+
+impl<'a> LayerPatternRow<'a> {
+    #[inline(always)]
+    fn value_noise_oct(&self, x: f32, y: f32, period: i32, oct: usize) -> f32 {
+        match &self.octaves[oct] {
+            Some(row) => row.eval_x(x),
+            None => value_noise(x, y, period),
+        }
+    }
+
+    #[inline(always)]
+    fn fbm_fast(&self, ux: f32) -> f32 {
+        let mut sum = 0.0f32;
+        let mut amp = 0.5f32;
+        let mut freq = 1.0f32;
+        let mut p = self.lut.p;
+        for oct in 0..FBM_OCTAVES {
+            sum += self.value_noise_oct(ux * freq, self.vy * freq, p, oct) * amp;
+            freq *= 2.0;
+            p *= 2;
+            amp *= MASK_BIAS;
+        }
+        sum.clamp(0.0, 1.0)
+    }
+
+    #[inline(always)]
+    fn sample_x(&self, u: f32) -> f32 {
+        let lut = self.lut;
+        let ux = u * lut.sc;
+        let vy = self.vy;
+        let mut fbm_cached: Option<f32> = None;
+        let mut oct0_cached: Option<f32> = None;
+        let pat = if lut.has_pattern {
+            match lut.layer.generator {
+                1 => {
+                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
+                    oct0_cached = Some(v0);
+                    v0
+                }
+                2 => {
+                    let f = self.fbm_fast(ux);
+                    fbm_cached = Some(f);
+                    f
+                }
+                3 => match &self.voronoi_row {
+                    Some(g) => g.eval_x(ux),
+                    None => voronoi(ux, vy, lut.p),
+                },
+                4 => {
+                    let v0 = self.value_noise_oct(ux, vy, lut.p, 0);
+                    oct0_cached = Some(v0);
+                    let n = v0 * WEAR_COARSE_W
+                        + self.value_noise_oct(ux * 2.0, vy * 2.0, lut.p * 2, 1) * WEAR_FINE_W;
+                    ((n - WEAR_LOW) * INV_WEAR_SPAN).clamp(0.0, 1.0)
+                }
+                5 => {
+                    let f = self.fbm_fast(ux);
+                    fbm_cached = Some(f);
+                    (1.0 - f * DIRT_GAIN).clamp(0.0, 1.0)
+                }
+                6 => {
+                    let wpf = lut.warp_p as f32;
+                    let warp = match &self.warp_row {
+                        Some(g) => g.eval_x(u * wpf),
+                        None => value_noise(u * wpf, self.v * wpf, lut.warp_p),
+                    } * STRIPE_WARP_AMP;
+                    MASK_BIAS + MASK_BIAS * ((ux + warp) * TWO_PI).sin()
+                }
+                7 => bricks(ux, vy),
+                8 => {
+                    let cx = ux.floor() as i32;
+                    let cy = vy.floor() as i32;
+                    if ((cx + cy) & 1) == 0 { 1.0 } else { 0.0 }
+                }
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+        let mask = if lut.has_mask {
+            let raw = match lut.layer.mask_kind {
+                1 => {
+                    let f = fbm_cached.unwrap_or_else(|| self.fbm_fast(ux));
+                    f * WEAR_COARSE_W + self.value_noise_oct(ux * 2.0, vy * 2.0, lut.p * 2, 1) * WEAR_FINE_W
+                }
+                2 => 1.0 - fbm_cached.unwrap_or_else(|| self.fbm_fast(ux)),
+                3 => oct0_cached.unwrap_or_else(|| self.value_noise_oct(ux, vy, lut.p, 0)),
+                4 => self.v,
+                _ => 1.0,
+            };
+            let clamped = ((raw - lut.mask_bias) * lut.mask_contrast_scale + MASK_BIAS).clamp(0.0, 1.0);
+            if lut.layer.mask_invert != 0 { 1.0 - clamped } else { clamped }
+        } else {
+            1.0
+        };
+        pat * mask
+    }
 }
 
 #[inline(always)]
 fn voronoi(x: f32, y: f32, period: i32) -> f32 {
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
-    let mut min_dist = 2.0f32;
+    let mut min_dist_sq = 4.0f32;
     for dy in -1..=1 {
         for dx in -1..=1 {
             let cx = ix + dx;
@@ -892,13 +1404,15 @@ fn voronoi(x: f32, y: f32, period: i32) -> f32 {
             let wy = wrap_mod(cy, period) as f32;
             let px = (cx as f32) + hash2(wx, wy);
             let py = (cy as f32) + hash2(wx + VORONOI_OFF_X, wy + VORONOI_OFF_Y);
-            let d = ((x - px) as f64).hypot((y - py) as f64) as f32;
-            if d < min_dist {
-                min_dist = d;
+            let rx = x - px;
+            let ry = y - py;
+            let d_sq = rx * rx + ry * ry;
+            if d_sq < min_dist_sq {
+                min_dist_sq = d_sq;
             }
         }
     }
-    (1.0 - min_dist).clamp(0.0, 1.0)
+    (1.0 - min_dist_sq.sqrt()).clamp(0.0, 1.0)
 }
 
 #[inline(always)]
@@ -935,6 +1449,9 @@ fn value_noise(x: f32, y: f32, period: i32) -> f32 {
 
 #[inline(always)]
 fn wrap_mod(v: i32, period: i32) -> i32 {
+    if (v as u32) < (period as u32) {
+        return v;
+    }
     let r = v % period;
     if r < 0 { r + period } else { r }
 }
@@ -1182,6 +1699,32 @@ mod tests {
         assert_eq!(s_gen.prefix_layers_reused, 2);
         assert_eq!(s_gen.layers_blended, 1);
         assert_eq!(s_gen.patterns_computed, 1);
+    }
+
+    #[test]
+    fn large_materials_are_the_same_in_bands() {
+        let defaults = [1.0f32, 0.0, 0.2, 0.0, 0.0];
+        let slots = [DittoMatCustomSlot { channel_index: 1, value: 0.8 }, DittoMatCustomSlot { channel_index: 0, value: 0.5 }];
+        let mut glowing = copper_layers();
+        glowing[2].emissive = 0.7;
+        glowing[2].custom_count = slots.len() as u32;
+        let flat = copper_layers()[..1].to_vec();
+        for (size, layers) in [(512u32, &glowing), (300, &glowing), (512, &flat)] {
+            let evaluate = |budget: usize| {
+                let mut out = vec![vec![0u32; (size * size) as usize]; 5];
+                let [base, aorm, emissive, normal, lobes] = &mut out[..] else { unreachable!() };
+                let mut engine = DittoMatEvaluatorEngine::with_budget_bytes(budget);
+                let flags = engine
+                    .evaluate(size, layers, &defaults, &slots, [0, 1, 2, 3, 4], -1, base, aorm, emissive, normal, lobes)
+                    .unwrap();
+                if flags & DITTOMAT_FLAG_HAS_NORMAL == 0 {
+                    out.remove(3);
+                }
+                (flags, engine.stats(), out)
+            };
+            let (whole, bands) = (evaluate(1 << 30), evaluate(0));
+            assert!(whole == bands, "{size} px, {} layers", layers.len());
+        }
     }
 
     #[test]

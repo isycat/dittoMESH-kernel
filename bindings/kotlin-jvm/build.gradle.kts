@@ -56,7 +56,7 @@ publishing {
                 licenses {
                     license {
                         name.set("AGPL-3.0-only")
-                        url.set("https://opensource.org/licenses/MIT")
+                        url.set("https://www.gnu.org/licenses/agpl-3.0.en.html")
                     }
                 }
                 developers {

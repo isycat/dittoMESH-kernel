@@ -10,9 +10,8 @@
 //!   - `weight_smooth` (iterative Laplacian weight smoothing), `weight_limit_total`
 //!   - `weight_transfer` (cross-topology nearest-surface barycentric weight transfer via spatial grid).
 
-use std::collections::{HashMap, HashSet};
-
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
+use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
 use crate::geometry::GeometryStore;
 use crate::paint::GradientKind;
 use crate::pbvh::Pbvh;
@@ -127,7 +126,7 @@ pub fn set_vertex_group_weight_auto_norm(
     group: u16,
     new_weight: f32,
     auto_normalize: bool,
-    locked: &HashSet<u16>,
+    locked: &DetHashSet<u16>,
 ) {
     let has_locked = !locked.is_empty();
     if has_locked && locked.contains(&group) {
@@ -197,6 +196,282 @@ pub fn set_vertex_group_weight_auto_norm(
     }
 }
 
+#[inline]
+pub fn weight_heatmap_color(weight: f32) -> [f32; 4] {
+    let w = weight.clamp(0.0, 1.0);
+    if w < 0.25 {
+        let t = w * 4.0;
+        [0.04, 0.14 + 0.66 * t, 0.72 + 0.20 * t, 1.0]
+    } else if w < 0.5 {
+        let t = (w - 0.25) * 4.0;
+        [0.04 + 0.08 * t, 0.80 + 0.10 * t, 0.92 - 0.68 * t, 1.0]
+    } else if w < 0.75 {
+        let t = (w - 0.5) * 4.0;
+        [0.12 + 0.86 * t, 0.90 - 0.04 * t, 0.24 - 0.16 * t, 1.0]
+    } else {
+        let t = (w - 0.75) * 4.0;
+        [0.98, 0.86 - 0.74 * t, 0.08, 1.0]
+    }
+}
+
+/// Flat balanced 3D KD-tree for exact O(log N) nearest-vertex queries at arbitrary distances.
+pub(crate) struct VertexKdTree {
+    nodes: Vec<KdNode>,
+}
+
+#[derive(Clone, Copy)]
+struct KdNode {
+    point: [f32; 3],
+    vert: u32,
+    left: u32,
+    right: u32,
+    axis: u8,
+}
+
+impl VertexKdTree {
+    const NONE: u32 = u32::MAX;
+
+    pub(crate) fn build(geom: &GeometryStore) -> Self {
+        let vc = geom.vertex_count();
+        let items: Vec<([f32; 3], u32)> = (0..vc)
+            .map(|v| ([geom.px[v], geom.py[v], geom.pz[v]], v as u32))
+            .collect();
+        Self::from_points(items)
+    }
+
+    pub(crate) fn from_points(mut items: Vec<([f32; 3], u32)>) -> Self {
+        let mut nodes = Vec::with_capacity(items.len());
+        if !items.is_empty() {
+            Self::build_node(&mut items, &mut nodes);
+        }
+        Self { nodes }
+    }
+
+    /// Collects all vertex IDs whose points lie inside AABB `[min, max]` in O(log N + k).
+    pub(crate) fn query_aabb(&self, min: [f32; 3], max: [f32; 3], out: &mut Vec<u32>) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 1usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let idx = if let Some(v) = overflow.pop() {
+                v as usize
+            } else {
+                sp -= 1;
+                stack[sp] as usize
+            };
+            let node = self.nodes[idx];
+            let p = node.point;
+            if p[0] >= min[0] && p[0] <= max[0]
+                && p[1] >= min[1] && p[1] <= max[1]
+                && p[2] >= min[2] && p[2] <= max[2]
+            {
+                out.push(node.vert);
+            }
+            let ax = node.axis as usize;
+            if node.left != Self::NONE && min[ax] <= p[ax] {
+                if sp < stack.len() {
+                    stack[sp] = node.left;
+                    sp += 1;
+                } else {
+                    overflow.push(node.left);
+                }
+            }
+            if node.right != Self::NONE && max[ax] >= p[ax] {
+                if sp < stack.len() {
+                    stack[sp] = node.right;
+                    sp += 1;
+                } else {
+                    overflow.push(node.right);
+                }
+            }
+        }
+    }
+
+    fn build_node(slice: &mut [([f32; 3], u32)], nodes: &mut Vec<KdNode>) -> u32 {
+        if slice.is_empty() {
+            return Self::NONE;
+        }
+        let (mut min, mut max) = (slice[0].0, slice[0].0);
+        for &(p, _) in slice.iter().skip(1) {
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        let ext = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+        let axis = if ext[1] > ext[0] && ext[1] >= ext[2] {
+            1usize
+        } else if ext[2] > ext[0] {
+            2usize
+        } else {
+            0usize
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+        let (point, vert) = slice[mid];
+        let idx = nodes.len() as u32;
+        nodes.push(KdNode { point, vert, left: Self::NONE, right: Self::NONE, axis: axis as u8 });
+        let left = Self::build_node(&mut slice[..mid], nodes);
+        let right = Self::build_node(&mut slice[mid + 1..], nodes);
+        nodes[idx as usize].left = left;
+        nodes[idx as usize].right = right;
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn nearest(&self, target: [f32; 3]) -> usize {
+        if self.nodes.is_empty() {
+            return 0;
+        }
+        let mut best_vert = self.nodes[0].vert;
+        let mut best_d2 = f32::INFINITY;
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let (idx, lb_d2) = stack[sp];
+            if lb_d2 >= best_d2 {
+                continue;
+            }
+            let node = self.nodes[idx as usize];
+            let dx = node.point[0] - target[0];
+            let dy = node.point[1] - target[1];
+            let dz = node.point[2] - target[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_vert = node.vert;
+            }
+            let diff = target[node.axis as usize] - node.point[node.axis as usize];
+            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+            let diff2 = diff * diff;
+            if far != Self::NONE && diff2 < best_d2 && sp < stack.len() {
+                stack[sp] = (far, diff2);
+                sp += 1;
+            }
+            if near != Self::NONE && sp < stack.len() {
+                stack[sp] = (near, 0.0);
+                sp += 1;
+            }
+        }
+        best_vert as usize
+    }
+
+    /// Exact O(log N) branch-and-bound nearest vertex matching `accept(vert)` strictly within `max_d2`.
+    #[inline]
+    pub(crate) fn nearest_filtered(
+        &self,
+        target: [f32; 3],
+        max_d2: f32,
+        mut accept: impl FnMut(u32) -> bool,
+    ) -> Option<(u32, f32)> {
+        if self.nodes.is_empty() || max_d2 <= 0.0 {
+            return None;
+        }
+        let mut best_vert = u32::MAX;
+        let mut best_d2 = max_d2;
+        let mut stack = [(0u32, 0.0f32); 128];
+        let mut sp = 1usize;
+        let mut overflow: Vec<(u32, f32)> = Vec::new();
+        while sp > 0 || !overflow.is_empty() {
+            let (idx, lb_d2) = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if lb_d2 >= best_d2 {
+                continue;
+            }
+            let node = self.nodes[idx as usize];
+            let dx = node.point[0] - target[0];
+            let dy = node.point[1] - target[1];
+            let dz = node.point[2] - target[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 && accept(node.vert) {
+                best_d2 = d2;
+                best_vert = node.vert;
+            }
+            let diff = target[node.axis as usize] - node.point[node.axis as usize];
+            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+            let diff2 = diff * diff;
+            if far != Self::NONE && diff2 < best_d2 {
+                if sp < stack.len() {
+                    stack[sp] = (far, diff2);
+                    sp += 1;
+                } else {
+                    overflow.push((far, diff2));
+                }
+            }
+            if near != Self::NONE {
+                if sp < stack.len() {
+                    stack[sp] = (near, 0.0);
+                    sp += 1;
+                } else {
+                    overflow.push((near, 0.0));
+                }
+            }
+        }
+        if best_vert == u32::MAX { None } else { Some((best_vert, best_d2)) }
+    }
+
+    /// Exact O(log N) 4-nearest-vertices query returning `(verts, dist_sq, count)`.
+    #[inline]
+    pub(crate) fn nearest_k4(&self, target: [f32; 3]) -> ([u32; 4], [f32; 4], usize) {
+        let mut best_id = [0u32; 4];
+        let mut best_d2 = [f32::INFINITY; 4];
+        let mut found = 0usize;
+        if self.nodes.is_empty() {
+            return (best_id, best_d2, 0);
+        }
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let (idx, lb_d2) = stack[sp];
+            let cutoff = if found == 4 { best_d2[3] } else { f32::INFINITY };
+            if lb_d2 >= cutoff {
+                continue;
+            }
+            let node = self.nodes[idx as usize];
+            let dx = node.point[0] - target[0];
+            let dy = node.point[1] - target[1];
+            let dz = node.point[2] - target[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if found < 4 || d2 < best_d2[3] {
+                let mut pos = found.min(3);
+                if found < 4 {
+                    found += 1;
+                }
+                while pos > 0 && d2 < best_d2[pos - 1] {
+                    best_d2[pos] = best_d2[pos - 1];
+                    best_id[pos] = best_id[pos - 1];
+                    pos -= 1;
+                }
+                best_d2[pos] = d2;
+                best_id[pos] = node.vert;
+            }
+            let next_cutoff = if found == 4 { best_d2[3] } else { f32::INFINITY };
+            let diff = target[node.axis as usize] - node.point[node.axis as usize];
+            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+            let diff2 = diff * diff;
+            if far != Self::NONE && diff2 < next_cutoff && sp < stack.len() {
+                stack[sp] = (far, diff2);
+                sp += 1;
+            }
+            if near != Self::NONE && sp < stack.len() {
+                stack[sp] = (near, 0.0);
+                sp += 1;
+            }
+        }
+        (best_id, best_d2, found)
+    }
+}
+
 /// Applies a PBVH-accelerated Weight Paint dab (`Draw`, `Blur`, `Average`, `Smear`) with live Auto-Normalize & X-Mirror!
 /// Mutates `SKIN_INDICES4` / `SKIN_WEIGHTS4` in-place with zero full-mesh cloning (`O(k)` in brush-local vertices).
 #[allow(clippy::too_many_arguments)]
@@ -209,6 +484,20 @@ pub fn weight_paint_dab(
     stroke_delta: [f32; 3],
     params: &WeightBrushParams,
 ) -> u32 {
+    weight_paint_dab_collecting(geom, pbvh, attrs, center, normal, stroke_delta, params, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weight_paint_dab_collecting(
+    geom: &mut GeometryStore,
+    pbvh: &Pbvh,
+    attrs: &mut AttributeStore,
+    center: [f32; 3],
+    normal: [f32; 3],
+    stroke_delta: [f32; 3],
+    params: &WeightBrushParams,
+    mut out_touched: Option<&mut Vec<u32>>,
+) -> u32 {
     let vc = geom.vertex_count();
     if vc == 0 {
         return 0;
@@ -216,8 +505,11 @@ pub fn weight_paint_dab(
     if matches!(params.kind, WeightBrushKind::Blur | WeightBrushKind::Smear) {
         geom.ensure_adjacency();
     }
+    if params.front_faces_only {
+        geom.ensure_vert_tris();
+    }
     ensure_skin_cols(attrs, vc);
-    let locked: HashSet<u16> = params.locked_groups.iter().copied().collect();
+    let locked: DetHashSet<u16> = params.locked_groups.iter().copied().collect();
 
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
@@ -252,7 +544,7 @@ pub fn weight_paint_dab(
     let inv_r = 1.0 / r;
     let mut hits = Vec::new();
     let mut total_mod = 0u32;
-    let mut visited_pass0: HashSet<usize> = HashSet::new();
+    let mut visited_pass0: DetHashSet<usize> = DetHashSet::default();
 
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
         for (pass_idx, &(sc, sn, sd, grp)) in passes[..pass_count].iter().enumerate() {
@@ -275,7 +567,7 @@ pub fn weight_paint_dab(
                 }
                 if params.front_faces_only {
                     let dot = geom.nx[v] * sn[0] + geom.ny[v] * sn[1] + geom.nz[v] * sn[2];
-                    if dot < 0.0 {
+                    if dot < 0.0 && !has_front_facing_triangle(geom, vid, sn) {
                         return;
                     }
                 }
@@ -362,27 +654,36 @@ pub fn weight_paint_dab(
                     let mut updates = Vec::with_capacity(cand.len());
                     for &(v, f) in &cand {
                         let nbrs = geom.adjacency.neighbors_of(v as u32);
-                        let mut best_w = get_vertex_group_weight(bones, weights, v, grp);
-                        let mut best_dot = 0.0f32;
+                        let vx = geom.px[v];
+                        let vy = geom.py[v];
+                        let vz = geom.pz[v];
+                        let cur = get_vertex_group_weight(bones, weights, v, grp);
+                        let mut best_w = cur;
+                        let mut best_dot_sq = 0.0f32;
                         for &nb in nbrs {
                             let nu = nb as usize;
-                            let ex = geom.px[v] - geom.px[nu];
-                            let ey = geom.py[v] - geom.py[nu];
-                            let ez = geom.pz[v] - geom.pz[nu];
-                            let l = (ex * ex + ey * ey + ez * ez).sqrt().max(1e-12);
-                            let dot = (ex * sd[0] + ey * sd[1] + ez * sd[2]) / l;
-                            if dot > best_dot {
-                                best_dot = dot;
-                                best_w = get_vertex_group_weight(bones, weights, nu, grp);
+                            let ex = vx - geom.px[nu];
+                            let ey = vy - geom.py[nu];
+                            let ez = vz - geom.pz[nu];
+                            let raw_dot = ex * sd[0] + ey * sd[1] + ez * sd[2];
+                            if raw_dot > 0.0 {
+                                let len2 = (ex * ex + ey * ey + ez * ez).max(1e-24);
+                                let dot_sq = raw_dot * raw_dot;
+                                if dot_sq > best_dot_sq * len2 {
+                                    best_dot_sq = dot_sq / len2;
+                                    best_w = get_vertex_group_weight(bones, weights, nu, grp);
+                                }
                             }
                         }
-                        let cur = get_vertex_group_weight(bones, weights, v, grp);
                         updates.push((v, cur + (best_w - cur) * f));
                     }
                     for (v, nw) in updates {
                         set_vertex_group_weight_auto_norm(bones, weights, v, grp, nw, params.auto_normalize, &locked);
                     }
                 }
+            }
+            if let Some(touched) = out_touched.as_deref_mut() {
+                touched.extend(cand.iter().map(|&(v, _)| v as u32));
             }
             total_mod += cand.len() as u32;
         }
@@ -391,6 +692,24 @@ pub fn weight_paint_dab(
     attrs.columns.insert(b_key, b_col);
     attrs.columns.insert(w_key, w_col);
     total_mod
+}
+
+#[inline]
+fn has_front_facing_triangle(geom: &GeometryStore, vid: u32, view_normal: [f32; 3]) -> bool {
+    for &ti in geom.adjacency.tris_of(vid) {
+        let tb = ti as usize * 3;
+        if tb + 2 >= geom.tri_indices.len() {
+            continue;
+        }
+        let a = geom.tri_indices[tb] as usize;
+        let b = geom.tri_indices[tb + 1] as usize;
+        let c = geom.tri_indices[tb + 2] as usize;
+        let n = crate::paint_tile_engine::triangle_normal(geom, a, b, c);
+        if n[0] * view_normal[0] + n[1] * view_normal[1] + n[2] * view_normal[2] > 1e-6 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Blender 5 Weight Paint **Gradient Tool** (Linear or Radial ramp from `w0` at `p0` to `w1` at `p1`).
@@ -415,7 +734,7 @@ pub fn weight_paint_gradient(
     let dz = p1[2] - p0[2];
     let len2 = (dx * dx + dy * dy + dz * dz).max(1e-12);
     let len = len2.sqrt();
-    let locked = HashSet::new();
+    let locked = DetHashSet::default();
 
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
@@ -426,19 +745,30 @@ pub fn weight_paint_gradient(
     };
 
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
-        for v in 0..vc {
-            let rx = geom.px[v] - p0[0];
-            let ry = geom.py[v] - p0[1];
-            let rz = geom.pz[v] - p0[2];
-            let t = match kind {
-                GradientKind::Linear => ((rx * dx + ry * dy + rz * dz) / len2).clamp(0.0, 1.0),
-                GradientKind::Radial => ((rx * rx + ry * ry + rz * rz).sqrt() / len).clamp(0.0, 1.0),
-            };
-            let target = w0 + (w1 - w0) * t;
-            let cur = get_vertex_group_weight(bones, weights, v, group);
-            let nw = blend_weight(cur, target, strength, blend);
-            set_vertex_group_weight_auto_norm(bones, weights, v, group, nw, auto_normalize, &locked);
-        }
+        let n = vc.min(bones.len()).min(weights.len());
+        let bp = bones.as_mut_ptr() as usize;
+        let wp = weights.as_mut_ptr() as usize;
+        let inv_len2 = 1.0 / len2;
+        let inv_len = 1.0 / len;
+        let locked_ref = &locked;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let b_slice = std::slice::from_raw_parts_mut((bp as *mut [u16; 4]).add(beg), end - beg);
+            let w_slice = std::slice::from_raw_parts_mut((wp as *mut [f32; 4]).add(beg), end - beg);
+            for local in 0..(end - beg) {
+                let v = beg + local;
+                let rx = geom.px[v] - p0[0];
+                let ry = geom.py[v] - p0[1];
+                let rz = geom.pz[v] - p0[2];
+                let t = match kind {
+                    GradientKind::Linear => ((rx * dx + ry * dy + rz * dz) * inv_len2).clamp(0.0, 1.0),
+                    GradientKind::Radial => ((rx * rx + ry * ry + rz * rz).sqrt() * inv_len).clamp(0.0, 1.0),
+                };
+                let target = w0 + (w1 - w0) * t;
+                let cur = get_vertex_group_weight(b_slice, w_slice, local, group);
+                let nw = blend_weight(cur, target, strength, blend);
+                set_vertex_group_weight_auto_norm(b_slice, w_slice, local, group, nw, auto_normalize, locked_ref);
+            }
+        });
     }
 
     attrs.columns.insert(b_key, b_col);
@@ -450,35 +780,64 @@ pub fn weight_paint_gradient(
 // Full Blender 5 Weights Menu Operators
 // ============================================================================
 
-/// Blender **Weights -> Normalize** (scales active group so its maximum weight across the mesh equals `1.0`, zero-clone!).
+/// Blender **Weights -> Normalize** (scales active group so its maximum weight across the mesh equals `1.0`, zero-clone & parallel!).
 pub fn weight_normalize_active(attrs: &mut AttributeStore, group: u16) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
     let Some(mut w_col) = attrs.columns.remove(&w_key) else { return 0; };
-    let mut cnt = 0u32;
+    let cnt = AtomicU32::new(0);
     if let (Some(AttrColumn::U16x4(bones)), AttrColumn::Vec4(weights)) = (attrs.columns.get(&b_key), &mut w_col) {
-        let mut max_w = 0.0f32;
-        for v in 0..weights.len() {
-            for s in 0..4 {
-                if bones[v][s] == group && weights[v][s] > max_w {
-                    max_w = weights[v][s];
-                }
-            }
-        }
-        if max_w > 1e-6 {
-            let inv = 1.0 / max_w;
-            for v in 0..weights.len() {
+        let n = weights.len().min(bones.len());
+        let max_bits = AtomicU32::new(0);
+        let weights_ref: &[[f32; 4]] = weights;
+        parallel_for(n, 4096, |beg, end| {
+            let mut local_max = 0.0f32;
+            for v in beg..end {
+                let b = bones[v];
+                let w = weights_ref[v];
                 for s in 0..4 {
-                    if bones[v][s] == group && weights[v][s] > 0.0 {
-                        weights[v][s] = (weights[v][s] * inv).clamp(0.0, 1.0);
-                        cnt += 1;
+                    if b[s] == group && w[s] > local_max {
+                        local_max = w[s];
                     }
                 }
             }
+            if local_max > 0.0 {
+                let bits = local_max.to_bits();
+                let mut cur = max_bits.load(Ordering::Relaxed);
+                while bits > cur {
+                    match max_bits.compare_exchange_weak(cur, bits, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(next) => cur = next,
+                    }
+                }
+            }
+        });
+        let max_w = f32::from_bits(max_bits.load(Ordering::Relaxed));
+        if max_w > 1e-6 {
+            let inv = 1.0 / max_w;
+            let wp = weights.as_mut_ptr() as usize;
+            parallel_for(n, 4096, |beg, end| unsafe {
+                let w_ptr = wp as *mut [f32; 4];
+                let mut local_cnt = 0u32;
+                for v in beg..end {
+                    let b = bones[v];
+                    let w = &mut *w_ptr.add(v);
+                    for s in 0..4 {
+                        if b[s] == group && w[s] > 0.0 {
+                            w[s] = (w[s] * inv).clamp(0.0, 1.0);
+                            local_cnt += 1;
+                        }
+                    }
+                }
+                if local_cnt > 0 {
+                    cnt.fetch_add(local_cnt, Ordering::Relaxed);
+                }
+            });
         }
     }
     attrs.columns.insert(w_key, w_col);
-    cnt
+    cnt.into_inner()
 }
 
 /// Blender **Weights -> Normalize All** (optionally locking `lock_active_group`, zero-clone & parallel!).
@@ -521,7 +880,7 @@ pub fn weight_normalize_all(attrs: &mut AttributeStore, lock_active_group: Optio
     count
 }
 
-/// Blender **Weights -> Mirror** (copies `src_group` weights mirrored across `X = 0` into `dst_group` via fast spatial hash).
+/// Blender **Weights -> Mirror** (copies `src_group` weights mirrored across `X = 0` into `dst_group` via exact O(V log V) KD-tree).
 pub fn weight_mirror_group(
     geom: &GeometryStore,
     attrs: &mut AttributeStore,
@@ -534,65 +893,62 @@ pub fn weight_mirror_group(
         return 0;
     }
     ensure_skin_cols(attrs, vc);
-    let mut bones = match attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) {
-        Some(AttrColumn::U16x4(v)) => v.clone(),
-        _ => return 0,
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let Some(mut b_col) = attrs.columns.remove(&b_key) else { return 0; };
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else {
+        attrs.columns.insert(b_key, b_col);
+        return 0;
     };
-    let mut weights = match attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) {
-        Some(AttrColumn::Vec4(v)) => v.clone(),
-        _ => return 0,
-    };
 
-    let ext = geom.aabb.extent();
-    let cell = ((ext[0].max(ext[1]).max(ext[2])) / (vc as f32).cbrt().max(4.0)).max(1e-3);
-    let inv = 1.0 / cell;
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(vc);
-    for v in 0..vc {
-        let key = ((geom.px[v] * inv).floor() as i32, (geom.py[v] * inv).floor() as i32, (geom.pz[v] * inv).floor() as i32);
-        grid.entry(key).or_default().push(v);
-    }
-
-    let snap_bones = bones.clone();
-    let snap_weights = weights.clone();
-    let locked = HashSet::new();
-    let mut mirrored = 0u32;
-
-    for v in 0..vc {
-        let mx = -geom.px[v];
-        let my = geom.py[v];
-        let mz = geom.pz[v];
-        let cx = (mx * inv).floor() as i32;
-        let cy = (my * inv).floor() as i32;
-        let cz = (mz * inv).floor() as i32;
-        let mut best_v = v;
-        let mut best_d2 = f32::INFINITY;
-        for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
-                        for &u in bucket {
-                            let d2 = (geom.px[u] - mx).powi(2) + (geom.py[u] - my).powi(2) + (geom.pz[u] - mz).powi(2);
-                            if d2 < best_d2 {
-                                best_d2 = d2;
-                                best_v = u;
-                            }
-                        }
-                    }
-                }
+    let mut written = 0u32;
+    if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
+        let n = vc.min(bones.len()).min(weights.len());
+        let tree = VertexKdTree::build(geom);
+        let mut src_weights = vec![0.0f32; n];
+        let sw_p = src_weights.as_mut_ptr() as usize;
+        let tree_ref = &tree;
+        let bones_ref: &[[u16; 4]] = bones;
+        let weights_ref: &[[f32; 4]] = weights;
+        parallel_for(n, 1024, |beg, end| unsafe {
+            let sw = sw_p as *mut f32;
+            for v in beg..end {
+                let best_v = tree_ref.nearest([-geom.px[v], geom.py[v], geom.pz[v]]);
+                *sw.add(v) = get_vertex_group_weight(bones_ref, weights_ref, best_v, src_group);
             }
-        }
-        let w = get_vertex_group_weight(&snap_bones, &snap_weights, best_v, src_group);
-        set_vertex_group_weight_auto_norm(&mut bones, &mut weights, v, dst_group, w, auto_normalize, &locked);
-        mirrored += 1;
+        });
+
+        let locked = DetHashSet::default();
+        let locked_ref = &locked;
+        let bp = bones.as_mut_ptr() as usize;
+        let wp = weights.as_mut_ptr() as usize;
+        let sw_ref = &src_weights;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let b_slice = std::slice::from_raw_parts_mut((bp as *mut [u16; 4]).add(beg), end - beg);
+            let w_slice = std::slice::from_raw_parts_mut((wp as *mut [f32; 4]).add(beg), end - beg);
+            for local in 0..(end - beg) {
+                set_vertex_group_weight_auto_norm(
+                    b_slice,
+                    w_slice,
+                    local,
+                    dst_group,
+                    sw_ref[beg + local],
+                    auto_normalize,
+                    locked_ref,
+                );
+            }
+        });
+        written = n as u32;
     }
 
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(bones));
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
-    mirrored
+    attrs.columns.insert(b_key, b_col);
+    attrs.columns.insert(w_key, w_col);
+    written
 }
 
-/// Blender **Weights -> Invert** (`w -> 1.0 - w` for `group`, zero-clone!).
+/// Blender **Weights -> Invert** (`w -> 1.0 - w` for `group`, zero-clone & parallel!).
 pub fn weight_invert(attrs: &mut AttributeStore, vc: usize, group: u16, add_missing: bool) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
     ensure_skin_cols(attrs, vc);
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
@@ -601,66 +957,98 @@ pub fn weight_invert(attrs: &mut AttributeStore, vc: usize, group: u16, add_miss
         attrs.columns.insert(b_key, b_col);
         return 0;
     };
-    let locked = HashSet::new();
-    let mut cnt = 0u32;
+    let locked = DetHashSet::default();
+    let cnt = AtomicU32::new(0);
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
-        for v in 0..vc.min(bones.len()).min(weights.len()) {
-            let cur = get_vertex_group_weight(bones, weights, v, group);
-            if cur > 0.0 || add_missing {
-                set_vertex_group_weight_auto_norm(bones, weights, v, group, 1.0 - cur, false, &locked);
-                cnt += 1;
+        let n = vc.min(bones.len()).min(weights.len());
+        let bp = bones.as_mut_ptr() as usize;
+        let wp = weights.as_mut_ptr() as usize;
+        let locked_ref = &locked;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let b_slice = std::slice::from_raw_parts_mut((bp as *mut [u16; 4]).add(beg), end - beg);
+            let w_slice = std::slice::from_raw_parts_mut((wp as *mut [f32; 4]).add(beg), end - beg);
+            let mut local_cnt = 0u32;
+            for local in 0..(end - beg) {
+                let cur = get_vertex_group_weight(b_slice, w_slice, local, group);
+                if cur > 0.0 || add_missing {
+                    set_vertex_group_weight_auto_norm(b_slice, w_slice, local, group, 1.0 - cur, false, locked_ref);
+                    local_cnt += 1;
+                }
             }
-        }
+            if local_cnt > 0 {
+                cnt.fetch_add(local_cnt, Ordering::Relaxed);
+            }
+        });
     }
     attrs.columns.insert(b_key, b_col);
     attrs.columns.insert(w_key, w_col);
-    cnt
+    cnt.into_inner()
 }
 
-/// Blender **Weights -> Quantize** (snaps `group` weights to `steps` discrete intervals, zero-clone!).
+/// Blender **Weights -> Quantize** (snaps `group` weights to `steps` discrete intervals, zero-clone & parallel!).
 pub fn weight_quantize(attrs: &mut AttributeStore, group: u16, steps: u32) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
     let s_f = steps.max(1) as f32;
     let inv_s = 1.0 / s_f;
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let Some(mut w_col) = attrs.columns.remove(&w_key) else { return 0; };
-    let mut cnt = 0u32;
+    let cnt = AtomicU32::new(0);
     if let (Some(AttrColumn::U16x4(bones)), AttrColumn::Vec4(weights)) = (attrs.columns.get(&b_key), &mut w_col) {
-        for v in 0..weights.len() {
-            let b = bones[v];
-            let w = &mut weights[v];
-            for s in 0..4 {
-                if b[s] == group && w[s] > 0.0 {
-                    w[s] = ((w[s] * s_f).round() * inv_s).clamp(0.0, 1.0);
-                    cnt += 1;
+        let n = weights.len().min(bones.len());
+        let wp = weights.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let w_ptr = wp as *mut [f32; 4];
+            let mut local_cnt = 0u32;
+            for v in beg..end {
+                let b = bones[v];
+                let w = &mut *w_ptr.add(v);
+                for s in 0..4 {
+                    if b[s] == group && w[s] > 0.0 {
+                        w[s] = ((w[s] * s_f).round() * inv_s).clamp(0.0, 1.0);
+                        local_cnt += 1;
+                    }
                 }
             }
-        }
+            if local_cnt > 0 {
+                cnt.fetch_add(local_cnt, Ordering::Relaxed);
+            }
+        });
     }
     attrs.columns.insert(w_key, w_col);
-    cnt
+    cnt.into_inner()
 }
 
-/// Blender **Weights -> Levels** (`w -> clamp((w + offset) * gain, 0, 1)`, zero-clone!).
+/// Blender **Weights -> Levels** (`w -> clamp((w + offset) * gain, 0, 1)`, zero-clone & parallel!).
 pub fn weight_levels(attrs: &mut AttributeStore, group: u16, offset: f32, gain: f32) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let Some(mut w_col) = attrs.columns.remove(&w_key) else { return 0; };
-    let mut cnt = 0u32;
+    let cnt = AtomicU32::new(0);
     if let (Some(AttrColumn::U16x4(bones)), AttrColumn::Vec4(weights)) = (attrs.columns.get(&b_key), &mut w_col) {
-        for v in 0..weights.len() {
-            let b = bones[v];
-            let w = &mut weights[v];
-            for s in 0..4 {
-                if b[s] == group && w[s] > 0.0 {
-                    w[s] = ((w[s] + offset) * gain).clamp(0.0, 1.0);
-                    cnt += 1;
+        let n = weights.len().min(bones.len());
+        let wp = weights.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let w_ptr = wp as *mut [f32; 4];
+            let mut local_cnt = 0u32;
+            for v in beg..end {
+                let b = bones[v];
+                let w = &mut *w_ptr.add(v);
+                for s in 0..4 {
+                    if b[s] == group && w[s] > 0.0 {
+                        w[s] = ((w[s] + offset) * gain).clamp(0.0, 1.0);
+                        local_cnt += 1;
+                    }
                 }
             }
-        }
+            if local_cnt > 0 {
+                cnt.fetch_add(local_cnt, Ordering::Relaxed);
+            }
+        });
     }
     attrs.columns.insert(w_key, w_col);
-    cnt
+    cnt.into_inner()
 }
 
 /// Blender **Weights -> Smooth** (parallel iterative Laplacian neighbor weight smoothing with `expand` bias).
@@ -858,55 +1246,74 @@ pub fn weight_smooth_region(
     let k_len = local_verts.len();
     let mut modified = 0u32;
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
-        // Seed O(k) local weight map for sphere vertices + their 1-ring exterior boundary.
-        let mut local_map: HashMap<u32, f32> = HashMap::with_capacity(k_len * 2);
+        // Build dense O(k) local arrays + CSR neighbor indices so iterations do zero HashMap lookups!
+        let mut vert_to_local: DetHashMap<u32, u32> = det_map_with_capacity(k_len * 2);
+        let mut cur_vals: Vec<f32> = Vec::with_capacity(k_len * 2);
         let adj = &geom.adjacency;
         for &vid in &local_verts {
-            local_map.entry(vid).or_insert_with(|| get_vertex_group_weight(bones, weights, vid as usize, group));
-            for &nb in adj.neighbors_of(vid) {
-                local_map.entry(nb).or_insert_with(|| get_vertex_group_weight(bones, weights, nb as usize, group));
+            let idx = cur_vals.len() as u32;
+            if vert_to_local.insert(vid, idx).is_none() {
+                cur_vals.push(get_vertex_group_weight(bones, weights, vid as usize, group));
             }
         }
+        let mut nbr_offsets: Vec<u32> = Vec::with_capacity(k_len + 1);
+        let mut nbr_local: Vec<u32> = Vec::with_capacity(k_len * 6);
+        nbr_offsets.push(0);
+        for &vid in &local_verts {
+            for &nb in adj.neighbors_of(vid) {
+                let li = *vert_to_local.entry(nb).or_insert_with(|| {
+                    let id = cur_vals.len() as u32;
+                    cur_vals.push(get_vertex_group_weight(bones, weights, nb as usize, group));
+                    id
+                });
+                nbr_local.push(li);
+            }
+            nbr_offsets.push(nbr_local.len() as u32);
+        }
+        let local_self: Vec<u32> = local_verts.iter().map(|vid| vert_to_local[vid]).collect();
         let mut next_vals = vec![0.0f32; k_len];
+        let exp_pos = expand.clamp(0.0, 1.0);
+        let exp_neg = (-expand).clamp(0.0, 1.0);
         for _ in 0..iterations.max(1) {
-            for (idx, &vid) in local_verts.iter().enumerate() {
-                let cur_v = local_map[&vid];
-                let nbrs = adj.neighbors_of(vid);
-                let n = nbrs.len();
+            for idx in 0..k_len {
+                let cur_v = cur_vals[local_self[idx] as usize];
+                let s0 = nbr_offsets[idx] as usize;
+                let s1 = nbr_offsets[idx + 1] as usize;
+                let n = s1 - s0;
                 if n == 0 {
                     next_vals[idx] = cur_v;
                     continue;
                 }
                 let mut avg = 0.0f32;
                 if expand == 0.0 {
-                    for &nb in nbrs {
-                        avg += local_map[&nb];
+                    for &nb_l in &nbr_local[s0..s1] {
+                        avg += cur_vals[nb_l as usize];
                     }
                     avg /= n as f32;
                     next_vals[idx] = (cur_v + (avg - cur_v) * f).clamp(0.0, 1.0);
                 } else {
                     let mut max_nb = 0.0f32;
                     let mut min_nb = 1.0f32;
-                    for &nb in nbrs {
-                        let w = local_map[&nb];
+                    for &nb_l in &nbr_local[s0..s1] {
+                        let w = cur_vals[nb_l as usize];
                         avg += w;
                         max_nb = max_nb.max(w);
                         min_nb = min_nb.min(w);
                     }
                     avg /= n as f32;
                     let target = if expand > 0.0 {
-                        avg + (max_nb - avg) * expand.clamp(0.0, 1.0)
+                        avg + (max_nb - avg) * exp_pos
                     } else {
-                        avg + (min_nb - avg) * (-expand).clamp(0.0, 1.0)
+                        avg + (min_nb - avg) * exp_neg
                     };
                     next_vals[idx] = (cur_v + (target - cur_v) * f).clamp(0.0, 1.0);
                 }
             }
-            for (idx, &vid) in local_verts.iter().enumerate() {
-                local_map.insert(vid, next_vals[idx]);
+            for idx in 0..k_len {
+                cur_vals[local_self[idx] as usize] = next_vals[idx];
             }
         }
-        let locked = HashSet::new();
+        let locked = DetHashSet::default();
         for (idx, &vid) in local_verts.iter().enumerate() {
             set_vertex_group_weight_auto_norm(bones, weights, vid as usize, group, next_vals[idx], auto_normalize, &locked);
         }
@@ -928,24 +1335,32 @@ pub fn weight_limit_total(attrs: &mut AttributeStore, max_influences: usize) -> 
         let w_ptr = wp as *mut [f32; 4];
         for v in s..e {
             let w = &mut *w_ptr.add(v);
-            let mut order = [0usize, 1, 2, 3];
-            order.sort_by(|&a, &b| w[b].total_cmp(&w[a]));
-            for &slot in &order[lim..] {
-                w[slot] = 0.0;
+            if lim < 4 {
+                // 4-element descending sorting network on slot indices (5 comparisons, zero sort overhead).
+                let mut order = [0usize, 1, 2, 3];
+                if w[order[1]] > w[order[0]] { order.swap(0, 1); }
+                if w[order[3]] > w[order[2]] { order.swap(2, 3); }
+                if w[order[2]] > w[order[0]] { order.swap(0, 2); }
+                if w[order[3]] > w[order[1]] { order.swap(1, 3); }
+                if w[order[2]] > w[order[1]] { order.swap(1, 2); }
+                for &slot in &order[lim..] {
+                    w[slot] = 0.0;
+                }
             }
             let sum = w[0] + w[1] + w[2] + w[3];
             if sum > 1e-6 {
                 let inv = 1.0 / sum;
-                for x in w.iter_mut() {
-                    *x *= inv;
-                }
+                w[0] *= inv;
+                w[1] *= inv;
+                w[2] *= inv;
+                w[3] *= inv;
             }
         }
     });
     n as u32
 }
 
-/// Blender **Weights -> Transfer Weights** (parallel spatial-grid nearest-vertex transfer across arbitrary topologies!).
+/// Blender **Weights -> Transfer Weights** (parallel O((N + M) log N) KD-tree exact nearest-vertex transfer across arbitrary topologies!).
 pub fn weight_transfer(
     src_geom: &GeometryStore,
     src_attrs: &AttributeStore,
@@ -960,57 +1375,18 @@ pub fn weight_transfer(
     let Some(AttrColumn::U16x4(src_bones)) = src_attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())) else { return 0; };
     let Some(AttrColumn::Vec4(src_weights)) = src_attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())) else { return 0; };
 
-    let ext = src_geom.aabb.extent();
-    let cell = ((ext[0].max(ext[1]).max(ext[2])) / (svc as f32).cbrt().max(4.0)).max(1e-3);
-    let inv = 1.0 / cell;
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(svc);
-    for v in 0..svc {
-        let key = ((src_geom.px[v] * inv).floor() as i32, (src_geom.py[v] * inv).floor() as i32, (src_geom.pz[v] * inv).floor() as i32);
-        grid.entry(key).or_default().push(v);
-    }
-
+    let tree = VertexKdTree::build(src_geom);
     let mut out_bones = vec![[0u16; 4]; dvc];
     let mut out_weights = vec![[0.0f32; 4]; dvc];
     let ob_p = out_bones.as_mut_ptr() as usize;
     let ow_p = out_weights.as_mut_ptr() as usize;
-    let grid_ref = &grid;
+    let tree_ref = &tree;
 
     parallel_for(dvc, 1024, |beg, end| unsafe {
         let ob = ob_p as *mut [u16; 4];
         let ow = ow_p as *mut [f32; 4];
         for v in beg..end {
-            let x = dst_geom.px[v];
-            let y = dst_geom.py[v];
-            let z = dst_geom.pz[v];
-            let cx = (x * inv).floor() as i32;
-            let cy = (y * inv).floor() as i32;
-            let cz = (z * inv).floor() as i32;
-            let mut best = 0usize;
-            let mut best_d2 = f32::INFINITY;
-            for dz in -1..=1 {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        if let Some(bucket) = grid_ref.get(&(cx + dx, cy + dy, cz + dz)) {
-                            for &sv in bucket {
-                                let d2 = (src_geom.px[sv] - x).powi(2) + (src_geom.py[sv] - y).powi(2) + (src_geom.pz[sv] - z).powi(2);
-                                if d2 < best_d2 {
-                                    best_d2 = d2;
-                                    best = sv;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !best_d2.is_finite() {
-                for sv in 0..svc {
-                    let d2 = (src_geom.px[sv] - x).powi(2) + (src_geom.py[sv] - y).powi(2) + (src_geom.pz[sv] - z).powi(2);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best = sv;
-                    }
-                }
-            }
+            let best = tree_ref.nearest([dst_geom.px[v], dst_geom.py[v], dst_geom.pz[v]]);
             *ob.add(v) = src_bones[best];
             *ow.add(v) = src_weights[best];
         }
@@ -1036,6 +1412,23 @@ pub fn weight_paint_multi_dab(
     falloff: FalloffCurve,
     auto_normalize: bool,
 ) -> u32 {
+    weight_paint_multi_dab_collecting(geom, pbvh, attrs, center, groups, target_total, radius, strength, falloff, auto_normalize, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn weight_paint_multi_dab_collecting(
+    geom: &GeometryStore,
+    pbvh: &Pbvh,
+    attrs: &mut AttributeStore,
+    center: [f32; 3],
+    groups: &[u16],
+    target_total: f32,
+    radius: f32,
+    strength: f32,
+    falloff: FalloffCurve,
+    auto_normalize: bool,
+    mut out_touched: Option<&mut Vec<u32>>,
+) -> u32 {
     let vc = geom.vertex_count();
     if vc == 0 || groups.is_empty() {
         return 0;
@@ -1044,7 +1437,7 @@ pub fn weight_paint_multi_dab(
     let r = radius.max(1e-5);
     let r2 = r * r;
     let inv_r = 1.0 / r;
-    let locked = HashSet::new();
+    let locked = DetHashSet::default();
 
     let mut touched_leaves = Vec::new();
     if pbvh.valid {
@@ -1058,21 +1451,33 @@ pub fn weight_paint_multi_dab(
         return 0;
     };
     let mut modified = 0u32;
+    let inv_groups = 1.0 / groups.len() as f32;
+    let clamped_target = target_total.clamp(0.0, 1.0);
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
         let mut apply_vert = |v: usize| {
-            let d2 = (geom.px[v] - center[0]).powi(2) + (geom.py[v] - center[1]).powi(2) + (geom.pz[v] - center[2]).powi(2);
+            let dx = geom.px[v] - center[0];
+            let dy = geom.py[v] - center[1];
+            let dz = geom.pz[v] - center[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
             if d2 >= r2 { return; }
             let alpha = (eval_falloff(falloff, d2.sqrt() * inv_r) * strength).clamp(0.0, 1.0);
             if alpha <= 1e-6 { return; }
             let cur_sum: f32 = groups.iter().map(|&g| get_vertex_group_weight(bones, weights, v, g)).sum();
-            let desired_sum = (cur_sum + (target_total.clamp(0.0, 1.0) - cur_sum) * alpha).clamp(0.0, 1.0);
-            for &g in groups {
-                let ratio = if cur_sum > 1e-6 {
-                    get_vertex_group_weight(bones, weights, v, g) / cur_sum
-                } else {
-                    1.0 / groups.len() as f32
-                };
-                set_vertex_group_weight_auto_norm(bones, weights, v, g, desired_sum * ratio, auto_normalize, &locked);
+            let desired_sum = (cur_sum + (clamped_target - cur_sum) * alpha).clamp(0.0, 1.0);
+            if cur_sum > 1e-6 {
+                let scale = desired_sum / cur_sum;
+                for &g in groups {
+                    let nw = get_vertex_group_weight(bones, weights, v, g) * scale;
+                    set_vertex_group_weight_auto_norm(bones, weights, v, g, nw, auto_normalize, &locked);
+                }
+            } else {
+                let equal = desired_sum * inv_groups;
+                for &g in groups {
+                    set_vertex_group_weight_auto_norm(bones, weights, v, g, equal, auto_normalize, &locked);
+                }
+            }
+            if let Some(touched) = out_touched.as_deref_mut() {
+                touched.push(v as u32);
             }
             modified += 1;
         };
@@ -1150,26 +1555,59 @@ pub fn weight_mirror_topology(
             }
         }
     }
-    // Fallback for any disconnected components via spatial X-mirror
+    // Fallback for any disconnected components via spatial X-mirror (zero full-column clone, parallel writeback).
+    let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
+    let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
+    let Some(mut b_col) = attrs.columns.remove(&b_key) else { return 0; };
+    let Some(mut w_col) = attrs.columns.remove(&w_key) else {
+        attrs.columns.insert(b_key, b_col);
+        return 0;
+    };
     let mut mirrored = 0u32;
-    let locked = HashSet::new();
-    let Some(AttrColumn::U16x4(mut bones)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string())).cloned() else { return 0; };
-    let Some(AttrColumn::Vec4(mut weights)) = attrs.columns.get(&(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string())).cloned() else { return 0; };
-    let snap_b = bones.clone();
-    let snap_w = weights.clone();
-    for v in 0..vc {
-        let mv = if mirror_of[v] != u32::MAX { mirror_of[v] as usize } else { v };
-        let w = get_vertex_group_weight(&snap_b, &snap_w, mv, src_group);
-        set_vertex_group_weight_auto_norm(&mut bones, &mut weights, v, dst_group, w, auto_normalize, &locked);
-        mirrored += 1;
+    if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
+        let n = vc.min(bones.len()).min(weights.len());
+        let mut src_weights = vec![0.0f32; n];
+        let sw_p = src_weights.as_mut_ptr() as usize;
+        let bones_ref: &[[u16; 4]] = bones;
+        let weights_ref: &[[f32; 4]] = weights;
+        let mirror_ref = &mirror_of;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let sw = sw_p as *mut f32;
+            for v in beg..end {
+                let mv = if mirror_ref[v] != u32::MAX { mirror_ref[v] as usize } else { v };
+                *sw.add(v) = get_vertex_group_weight(bones_ref, weights_ref, mv, src_group);
+            }
+        });
+        let locked = DetHashSet::default();
+        let locked_ref = &locked;
+        let bp = bones.as_mut_ptr() as usize;
+        let wp = weights.as_mut_ptr() as usize;
+        let sw_ref = &src_weights;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let b_slice = std::slice::from_raw_parts_mut((bp as *mut [u16; 4]).add(beg), end - beg);
+            let w_slice = std::slice::from_raw_parts_mut((wp as *mut [f32; 4]).add(beg), end - beg);
+            for local in 0..(end - beg) {
+                set_vertex_group_weight_auto_norm(
+                    b_slice,
+                    w_slice,
+                    local,
+                    dst_group,
+                    sw_ref[beg + local],
+                    auto_normalize,
+                    locked_ref,
+                );
+            }
+        });
+        mirrored = n as u32;
     }
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string()), AttrColumn::U16x4(bones));
-    attrs.columns.insert((AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string()), AttrColumn::Vec4(weights));
+    attrs.columns.insert(b_key, b_col);
+    attrs.columns.insert(w_key, w_col);
     mirrored
 }
 
-/// Clears all vertex weights for `group` (optionally re-normalizing remaining influences per vertex).
+/// Clears all vertex weights for `group` (optionally re-normalizing remaining influences per vertex, parallel).
 pub fn weight_clear_group(attrs: &mut AttributeStore, group: u16, auto_normalize: bool) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
     let b_key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
     let w_key = (AttrDomain::Vertex, semantic::SKIN_WEIGHTS4.to_string());
     let Some(mut b_col) = attrs.columns.remove(&b_key) else {
@@ -1179,33 +1617,45 @@ pub fn weight_clear_group(attrs: &mut AttributeStore, group: u16, auto_normalize
         attrs.columns.insert(b_key, b_col);
         return 0;
     };
-    let mut cleared = 0u32;
+    let cleared = AtomicU32::new(0);
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
-        for v in 0..bones.len().min(weights.len()) {
-            let mut hit = false;
-            for k in 0..4 {
-                if bones[v][k] == group && weights[v][k] > 0.0 {
-                    weights[v][k] = 0.0;
-                    hit = true;
+        let n = bones.len().min(weights.len());
+        let bones_ref: &[[u16; 4]] = bones;
+        let wp = weights.as_mut_ptr() as usize;
+        parallel_for(n, 4096, |beg, end| unsafe {
+            let w_ptr = wp as *mut [f32; 4];
+            let mut local_cleared = 0u32;
+            for v in beg..end {
+                let b = bones_ref[v];
+                let w = &mut *w_ptr.add(v);
+                let mut hit = false;
+                for k in 0..4 {
+                    if b[k] == group && w[k] > 0.0 {
+                        w[k] = 0.0;
+                        hit = true;
+                    }
                 }
-            }
-            if hit {
-                cleared += 1;
-                if auto_normalize {
-                    let sum: f32 = weights[v].iter().sum();
-                    if sum > 1e-8 {
-                        let inv = 1.0 / sum;
-                        for w in &mut weights[v] {
-                            *w *= inv;
+                if hit {
+                    local_cleared += 1;
+                    if auto_normalize {
+                        let sum: f32 = w[0] + w[1] + w[2] + w[3];
+                        if sum > 1e-8 {
+                            let inv = 1.0 / sum;
+                            for val in w.iter_mut() {
+                                *val *= inv;
+                            }
                         }
                     }
                 }
             }
-        }
+            if local_cleared > 0 {
+                cleared.fetch_add(local_cleared, Ordering::Relaxed);
+            }
+        });
     }
     attrs.columns.insert(b_key, b_col);
     attrs.columns.insert(w_key, w_col);
-    cleared
+    cleared.into_inner()
 }
 
 #[cfg(test)]
@@ -1408,5 +1858,172 @@ mod tests {
             assert_eq!(get_vertex_group_weight(b, w, v, 1), 0.0);
             assert!((get_vertex_group_weight(b, w, v, 0) - 1.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn weight_paint_dab_updates_preview_locally_without_full_vbo_repack() {
+        let mut mesh = crate::primitives::make_icosphere(1.0, 4);
+        let vc = mesh.geom.vertex_count();
+        assert!(vc > 2000);
+        // Intentionally do NOT pre-build PBVH; weight_paint_dab must build it automatically.
+        assert!(!mesh.pbvh.valid);
+        mesh.show_weight_preview(Some(0));
+        mesh.sync_moonshine_render_buffer();
+        mesh.clear_gpu_dirty_ranges();
+
+        let params = WeightBrushParams {
+            kind: WeightBrushKind::Draw,
+            blend: WeightBlendMode::Mix,
+            group: 0,
+            target_weight: 1.0,
+            radius: 0.25,
+            strength: 1.0,
+            auto_normalize: true,
+            ..Default::default()
+        };
+        let touched = mesh.weight_paint_dab([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0; 3], &params);
+        assert!(touched > 0 && (touched as usize) < vc / 10);
+        assert!(mesh.pbvh.valid, "weight_paint_dab must ensure PBVH for O(k) queries");
+
+        // Editor immediately calls show_weight_preview for the active bone; must be O(1) with no full repack.
+        mesh.show_weight_preview(Some(0));
+        let dirty_verts: usize = mesh.sync_moonshine_render_buffer().iter().map(|r| r.count as usize).sum();
+        assert!(
+            dirty_verts > 0 && dirty_verts < vc / 2,
+            "Weight dab + preview refresh must only repack local dirty vertices (got {dirty_verts} of {vc})"
+        );
+
+        // Verify incremental weight_colors match a full recomputation bit-for-bit on every vertex.
+        let incremental = mesh.weight_colors.clone().expect("weight preview active");
+        mesh.invalidate_weight_preview();
+        mesh.show_weight_preview(Some(0));
+        let full = mesh.weight_colors.clone().expect("weight preview refreshed");
+        assert_eq!(incremental, full, "Incremental weight preview must match full recomputation exactly");
+    }
+
+    #[test]
+    fn weight_transfer_and_mirror_kdtree_match_bruteforce_at_arbitrary_distance() {
+        let mut src = crate::primitives::make_icosphere(1.0, 2);
+        let svc = src.geom.vertex_count();
+        ensure_skin_cols(&mut src.attrs, svc);
+        if let Some(AttrColumn::U16x4(b)) = src.attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+            for v in 0..svc {
+                let bone = if src.geom.px[v] >= 0.0 { 1u16 } else { 2u16 };
+                b[v] = [bone, 0, 0, 0];
+            }
+        }
+        if let Some(AttrColumn::Vec4(w)) = src.attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
+            for v in 0..svc {
+                let wt = ((src.geom.py[v] + 1.0) * 0.5).clamp(0.05, 1.0);
+                w[v] = [wt, 1.0 - wt, 0.0, 0.0];
+            }
+        }
+
+        // Far-offset target mesh (20 units away — 100% outside any 3x3x3 uniform grid cell).
+        let mut dst = crate::primitives::make_icosphere(0.5, 2);
+        let dvc = dst.geom.vertex_count();
+        for v in 0..dvc {
+            dst.geom.px[v] += 20.0;
+            dst.geom.py[v] += 10.0;
+            dst.geom.pz[v] -= 15.0;
+        }
+        assert_eq!(weight_transfer(&src.geom, &src.attrs, &dst.geom, &mut dst.attrs), dvc as u32);
+
+        let Some(AttrColumn::U16x4(sb)) = src.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(sw)) = src.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        let Some(AttrColumn::U16x4(db)) = dst.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(dw)) = dst.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        for v in 0..dvc {
+            let (x, y, z) = (dst.geom.px[v], dst.geom.py[v], dst.geom.pz[v]);
+            let best = (0..svc)
+                .min_by(|&a, &b| {
+                    let da = (src.geom.px[a] - x).powi(2) + (src.geom.py[a] - y).powi(2) + (src.geom.pz[a] - z).powi(2);
+                    let db = (src.geom.px[b] - x).powi(2) + (src.geom.py[b] - y).powi(2) + (src.geom.pz[b] - z).powi(2);
+                    da.total_cmp(&db)
+                })
+                .unwrap();
+            assert_eq!(db[v], sb[best]);
+            assert_eq!(dw[v], sw[best]);
+        }
+
+        // Off-origin mirror across X=0 must still match exact nearest mirrored vertex instead of self.
+        let mut shifted = crate::primitives::make_icosphere(1.0, 2);
+        let mvc = shifted.geom.vertex_count();
+        for v in 0..mvc {
+            shifted.geom.px[v] += 3.0;
+        }
+        ensure_skin_cols(&mut shifted.attrs, mvc);
+        if let Some(AttrColumn::U16x4(b)) = shifted.attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_INDICES4) {
+            for v in 0..mvc {
+                b[v] = [1, 0, 0, 0];
+            }
+        }
+        if let Some(AttrColumn::Vec4(w)) = shifted.attrs.get_mut(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) {
+            for v in 0..mvc {
+                let wt = ((shifted.geom.px[v] - 2.0) * 0.5).clamp(0.0, 1.0);
+                w[v] = [wt, 1.0 - wt, 0.0, 0.0];
+            }
+        }
+        assert_eq!(weight_mirror_group(&shifted.geom, &mut shifted.attrs, 1, 2, false), mvc as u32);
+        let Some(AttrColumn::U16x4(mb)) = shifted.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(mw)) = shifted.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        // Every vertex has -x <= -2.0, so nearest vertex in [2..4] is always on the left side (x ~= 2.0, wt ~= 0.0).
+        for v in 0..mvc {
+            let w2 = get_vertex_group_weight(mb, mw, v, 2);
+            assert!(w2 < 0.15, "Expected nearest mirrored vertex near x=2 (low weight), got {w2} at v={v}");
+        }
+    }
+
+    #[test]
+    fn weight_paint_front_faces_only_paints_flat_face_corners_on_sharp_cube() {
+        let mut cube = crate::primitives::make_cube(2.0);
+        cube.geom.recompute_normals_full();
+        cube.ensure_pbvh(false);
+
+        // View direction tilts away from (+X, +Y) while still clearly facing the +Z face:
+        // the corner at (+1, +1, +1) has smoothed normal (+1, +1, +1)/sqrt(3), whose dot with
+        // view_dir is negative, yet its incident +Z face points toward view_dir.
+        let view_dir = [-0.6f32, -0.6, 0.529_150_25];
+        let corner_pos = [1.0f32, 1.0, 1.0];
+        let corner_v = (0..cube.geom.vertex_count())
+            .find(|&v| {
+                (cube.geom.px[v] - corner_pos[0]).abs() < 1e-4
+                    && (cube.geom.py[v] - corner_pos[1]).abs() < 1e-4
+                    && (cube.geom.pz[v] - corner_pos[2]).abs() < 1e-4
+            })
+            .expect("cube corner (+1,+1,+1)");
+        let smoothed_dot = cube.geom.nx[corner_v] * view_dir[0]
+            + cube.geom.ny[corner_v] * view_dir[1]
+            + cube.geom.nz[corner_v] * view_dir[2];
+        assert!(smoothed_dot < 0.0, "test setup requires negative smoothed normal dot, got {smoothed_dot}");
+
+        let params = WeightBrushParams {
+            kind: WeightBrushKind::Draw,
+            blend: WeightBlendMode::Mix,
+            group: 1,
+            target_weight: 1.0,
+            radius: 4.0,
+            strength: 1.0,
+            auto_normalize: false,
+            front_faces_only: true,
+            ..Default::default()
+        };
+        let touched = cube.weight_paint_dab([0.0, 0.0, 1.0], view_dir, [0.0; 3], &params);
+        assert!(touched > 0);
+
+        let Some(AttrColumn::U16x4(b)) = cube.attrs.get(AttrDomain::Vertex, semantic::SKIN_INDICES4) else { panic!() };
+        let Some(AttrColumn::Vec4(w)) = cube.attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { panic!() };
+        // Every corner of the +Z front face (including (+1, +1, +1)) must receive paint.
+        for v in 0..cube.geom.vertex_count() {
+            if cube.geom.pz[v] > 0.5 {
+                let wt = get_vertex_group_weight(b, w, v, 1);
+                assert!(wt > 0.0, "front +Z face vertex {v} at ({}, {}, {}) missed weight paint", cube.geom.px[v], cube.geom.py[v], cube.geom.pz[v]);
+            }
+        }
+        // The fully back-facing corner (+1, +1, -1) touches only +X, +Y, -Z (all dot < 0) and must stay un-painted.
+        let back_v = (0..cube.geom.vertex_count())
+            .find(|&v| cube.geom.px[v] > 0.5 && cube.geom.py[v] > 0.5 && cube.geom.pz[v] < -0.5)
+            .expect("cube back corner (+1,+1,-1)");
+        assert_eq!(get_vertex_group_weight(b, w, back_v, 1), 0.0, "fully back-facing corner must not be painted");
     }
 }

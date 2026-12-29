@@ -91,6 +91,21 @@ impl AttrColumn {
         }
     }
 
+    /// The bytes this column holds.
+    pub fn held_bytes(&self) -> usize {
+        match self {
+            Self::F32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec2(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec3(v) => std::mem::size_of_val(v.as_slice()),
+            Self::Vec4(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::I32(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U8(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U16x4(v) => std::mem::size_of_val(v.as_slice()),
+            Self::U64(v) => std::mem::size_of_val(v.as_slice()),
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::F32(v) => v.len(),
@@ -107,6 +122,21 @@ impl AttrColumn {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether the value at `idx` is anything but zero.
+    pub fn is_set(&self, idx: usize) -> bool {
+        match self {
+            Self::F32(v) => v.get(idx).is_some_and(|x| *x != 0.0),
+            Self::Vec2(v) => v.get(idx).is_some_and(|x| *x != [0.0; 2]),
+            Self::Vec3(v) => v.get(idx).is_some_and(|x| *x != [0.0; 3]),
+            Self::Vec4(v) => v.get(idx).is_some_and(|x| *x != [0.0; 4]),
+            Self::U32(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::I32(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::U8(v) => v.get(idx).is_some_and(|x| *x != 0),
+            Self::U16x4(v) => v.get(idx).is_some_and(|x| *x != [0; 4]),
+            Self::U64(v) => v.get(idx).is_some_and(|x| *x != 0),
+        }
     }
 
     pub fn resize(&mut self, new_len: usize) {
@@ -164,6 +194,57 @@ impl AttrColumn {
         }
     }
 
+    /// Moves values between a few places: afterwards place `to[k]` holds what place `from[k]` held.
+    /// `from` is the places of `to` in another order. Every other place keeps its value.
+    pub fn permute_places(&mut self, to: &[u32], from: &[u32]) {
+        macro_rules! perm {
+            ($vec:expr) => {{
+                let held: Vec<_> = from.iter().map(|&place| $vec.get(place as usize).copied().unwrap_or_default()).collect();
+                for (&place, value) in to.iter().zip(held) {
+                    if let Some(slot) = $vec.get_mut(place as usize) {
+                        *slot = value;
+                    }
+                }
+            }};
+        }
+        match self {
+            Self::F32(v) => perm!(v),
+            Self::Vec2(v) => perm!(v),
+            Self::Vec3(v) => perm!(v),
+            Self::Vec4(v) => perm!(v),
+            Self::U32(v) => perm!(v),
+            Self::I32(v) => perm!(v),
+            Self::U8(v) => perm!(v),
+            Self::U16x4(v) => perm!(v),
+            Self::U64(v) => perm!(v),
+        }
+    }
+
+    /// Writes the values of `values` to the given places, in order. A column of another kind is ignored.
+    pub fn set_places(&mut self, places: &[u32], values: &Self) {
+        macro_rules! put {
+            ($into:expr, $from:expr) => {
+                for (&place, value) in places.iter().zip($from) {
+                    if let Some(slot) = $into.get_mut(place as usize) {
+                        *slot = *value;
+                    }
+                }
+            };
+        }
+        match (self, values) {
+            (Self::F32(a), Self::F32(b)) => put!(a, b),
+            (Self::Vec2(a), Self::Vec2(b)) => put!(a, b),
+            (Self::Vec3(a), Self::Vec3(b)) => put!(a, b),
+            (Self::Vec4(a), Self::Vec4(b)) => put!(a, b),
+            (Self::U32(a), Self::U32(b)) => put!(a, b),
+            (Self::I32(a), Self::I32(b)) => put!(a, b),
+            (Self::U8(a), Self::U8(b)) => put!(a, b),
+            (Self::U16x4(a), Self::U16x4(b)) => put!(a, b),
+            (Self::U64(a), Self::U64(b)) => put!(a, b),
+            _ => debug_assert!(false, "columns of two kinds"),
+        }
+    }
+
     /// Zero-copy raw byte pointer and byte length for C ABI / Java FFM `MemorySegment`.
     pub fn as_raw_bytes(&self) -> (*const u8, usize) {
         match self {
@@ -216,6 +297,8 @@ pub mod semantic {
     pub const CAD_FACE_ID: &str = "cad_face_id";
     pub const CAD_EDGE_ID: &str = "cad_edge_id";
     pub const CUSTOM_NORMAL: &str = "custom_normal";
+    /// The normals a model came with, one number per triangle corner, see [`crate::own_normals`].
+    pub const OWN_NORMAL: &str = "own_normal";
 }
 
 /// Complete attribute & bitset container attached to a mesh.
@@ -256,6 +339,56 @@ impl AttributeStore {
         }
     }
 
+    /// A copy to restore the attributes from, with its large columns copied on all cores.
+    pub fn clone_for_undo(&self) -> Self {
+        use crate::geometry::copy_on_all_cores as copy;
+        let columns = self
+            .columns
+            .iter()
+            .map(|(key, column)| {
+                let column = match column {
+                    AttrColumn::F32(v) => AttrColumn::F32(copy(v)),
+                    AttrColumn::Vec2(v) => AttrColumn::Vec2(copy(v)),
+                    AttrColumn::Vec3(v) => AttrColumn::Vec3(copy(v)),
+                    AttrColumn::Vec4(v) => AttrColumn::Vec4(copy(v)),
+                    AttrColumn::U32(v) => AttrColumn::U32(copy(v)),
+                    AttrColumn::I32(v) => AttrColumn::I32(copy(v)),
+                    AttrColumn::U8(v) => AttrColumn::U8(copy(v)),
+                    AttrColumn::U16x4(v) => AttrColumn::U16x4(copy(v)),
+                    AttrColumn::U64(v) => AttrColumn::U64(copy(v)),
+                };
+                (key.clone(), column)
+            })
+            .collect();
+        Self {
+            columns,
+            vert_select: self.vert_select.clone(),
+            edge_select: self.edge_select.clone(),
+            face_select: self.face_select.clone(),
+            vert_hide: self.vert_hide.clone(),
+            face_hide: self.face_hide.clone(),
+            edge_seam: self.edge_seam.clone(),
+            edge_sharp: self.edge_sharp.clone(),
+            uv_pinned: self.uv_pinned.clone(),
+            mask_disabled: self.mask_disabled,
+        }
+    }
+
+    /// The bytes the columns and flag sets hold.
+    pub fn held_bytes(&self) -> usize {
+        let flags = [
+            &self.vert_select,
+            &self.edge_select,
+            &self.face_select,
+            &self.vert_hide,
+            &self.face_hide,
+            &self.edge_seam,
+            &self.edge_sharp,
+            &self.uv_pinned,
+        ];
+        self.columns.values().map(AttrColumn::held_bytes).sum::<usize>() + flags.iter().map(|set| set.len() / 8).sum::<usize>()
+    }
+
     pub fn resize_domains(
         &mut self,
         vert_count: usize,
@@ -277,6 +410,8 @@ impl AttributeStore {
                 AttrDomain::Vertex => col.resize(vert_count),
                 AttrDomain::Edge => col.resize(edge_count),
                 AttrDomain::Face => col.resize(face_count),
+                // One per triangle corner whatever the number of half-edges. A list that no longer fits counts as none.
+                AttrDomain::Corner if name == semantic::OWN_NORMAL => {}
                 AttrDomain::Corner => {
                     // Triangle-corner UV0 (`len == tri_count * 3`) must never be truncated to half-edge count on quad meshes.
                     if !(name == semantic::UV0 && col.len() > corner_count) {
@@ -382,6 +517,43 @@ impl AttributeStore {
         }
         self.vert_select = new_sel;
         self.vert_hide = new_hide;
+    }
+
+    /// Permutes all `Face`-domain columns & face bitsets according to `new_to_old`.
+    pub fn permute_faces(&mut self, new_to_old: &[u32]) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Face {
+                col.permute(new_to_old);
+            }
+        }
+        for bits in [&mut self.face_select, &mut self.face_hide] {
+            let mut moved = BitSet::new(new_to_old.len());
+            for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                if bits.get(old_i as usize) {
+                    moved.set(new_i, true);
+                }
+            }
+            *bits = moved;
+        }
+    }
+
+    /// Moves what belongs to a few vertices between their places: afterwards vertex `to[k]` has the
+    /// values, selection and hiding that vertex `from[k]` had. `from` is the vertices of `to` in
+    /// another order, as when part of a mesh is sorted by position. Every other vertex is left alone.
+    pub fn permute_vertex_places(&mut self, to: &[u32], from: &[u32]) {
+        for (&(domain, _), col) in &mut self.columns {
+            if domain == AttrDomain::Vertex {
+                col.permute_places(to, from);
+            }
+        }
+        for bits in [&mut self.vert_select, &mut self.vert_hide] {
+            let held: Vec<bool> = from.iter().map(|&v| bits.get(v as usize)).collect();
+            for (&v, value) in to.iter().zip(held) {
+                if (v as usize) < bits.len() {
+                    bits.set(v as usize, value);
+                }
+            }
+        }
     }
 
     /// Fast typed helper: ensures vertex sculpt mask exists and returns mutable slice.

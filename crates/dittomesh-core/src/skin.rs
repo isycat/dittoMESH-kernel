@@ -7,6 +7,7 @@ use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyRange, DirtyTracker};
 use crate::geometry::GeometryStore;
 use crate::pool::parallel_for;
+use crate::skin_rest::{Palette, PosedShape};
 use crate::zig_ffi::{BoneMat3x4, DualQuat, dm_zig_dqs_deform, dm_zig_lbs_deform};
 
 #[repr(u32)]
@@ -17,7 +18,7 @@ pub enum SkinMode {
 }
 
 /// Named bone / vertex group metadata + rest-pose SoA cache for real-time posed deformation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkinData {
     pub bone_names: Vec<String>,
     pub bone_parents: Vec<i32>,
@@ -28,6 +29,8 @@ pub struct SkinData {
     pub rest_nx: Vec<f32>,
     pub rest_ny: Vec<f32>,
     pub rest_nz: Vec<f32>,
+    /// Where the last pose left the mesh. None if that is not known, as in files from before it was saved.
+    pub(crate) posed: Option<std::sync::Arc<PosedShape>>,
 }
 
 impl SkinData {
@@ -45,6 +48,7 @@ impl SkinData {
         self.rest_nx = geom.nx.clone();
         self.rest_ny = geom.ny.clone();
         self.rest_nz = geom.nz.clone();
+        self.note_posed(geom, Palette::Rest);
     }
 
     /// Ensures the 4-influence skin attribute columns exist on `attrs` and returns mutable slices.
@@ -336,11 +340,19 @@ impl SkinData {
 
         // 2. Nearest-first visibility raycast + Top-K candidate bone recording in parallel.
         let k_eff = nb.min(TOP_K);
-        let mut h_diag = vec![0.0f32; vc];
-        let mut target_bone = vec![u32::MAX; vc];
-        let mut fallback_bone = vec![0u16; vc];
-        let mut fallback_d2 = vec![f32::INFINITY; vc];
-        let mut top_k_bones = vec![[u16::MAX; TOP_K]; vc];
+        let mut h_diag: Vec<f32> = Vec::with_capacity(vc);
+        let mut target_bone: Vec<u32> = Vec::with_capacity(vc);
+        let mut fallback_bone: Vec<u16> = Vec::with_capacity(vc);
+        let mut fallback_d2: Vec<f32> = Vec::with_capacity(vc);
+        let mut top_k_bones: Vec<[u16; TOP_K]> = Vec::with_capacity(vc);
+        // SAFETY: Copy POD types; `parallel_for(vc, ...)` below writes every index `0..vc` unconditionally.
+        unsafe {
+            h_diag.set_len(vc);
+            target_bone.set_len(vc);
+            fallback_bone.set_len(vc);
+            fallback_d2.set_len(vc);
+            top_k_bones.set_len(vc);
+        }
 
         let hd_p = h_diag.as_mut_ptr() as usize;
         let tb_p = target_bone.as_mut_ptr() as usize;
@@ -368,11 +380,11 @@ impl SkinData {
                 let mut worst_d2 = f32::INFINITY;
 
                 for (b, seg) in segs_ref.iter().enumerate() {
-                    let (d2, closest) = seg.closest_point(p);
+                    let (d2, dx, dy, dz) = seg.dist_sq_delta(p);
                     if d2 < worst_d2 {
                         cand_d2[worst_slot] = d2;
                         cand_b[worst_slot] = b as u16;
-                        cand_pt[worst_slot] = closest;
+                        cand_pt[worst_slot] = [p[0] - dx, p[1] - dy, p[2] - dz];
                         let mut new_w = 0usize;
                         let mut new_wd2 = cand_d2[0];
                         for k in 1..k_eff {
@@ -426,10 +438,11 @@ impl SkinData {
                 // Rare fallback: if all Top-K nearest bones were occluded and more bones exist, scan remaining.
                 if best_vis_b == u32::MAX && use_vis && nb > k_eff {
                     for (b, seg) in segs_ref.iter().enumerate() {
-                        let (d2, closest) = seg.closest_point(p);
+                        let (d2, dx, dy, dz) = seg.dist_sq_delta(p);
                         if d2 >= best_vis_d2 {
                             continue;
                         }
+                        let closest = [p[0] - dx, p[1] - dy, p[2] - dz];
                         if d2 < 1e-10 || is_bone_point_visible(bvh_ref, p, closest, d2, diag) {
                             best_vis_d2 = d2;
                             best_vis_b = b as u32;
@@ -439,6 +452,9 @@ impl SkinData {
                 if best_vis_b != u32::MAX {
                     *tb.add(v) = best_vis_b;
                     *hd.add(v) = 1.0 / best_vis_d2.max(min_d2);
+                } else {
+                    *tb.add(v) = u32::MAX;
+                    *hd.add(v) = 0.0;
                 }
             }
         });
@@ -487,61 +503,53 @@ impl SkinData {
         let mut a_val = vec![0.0f32; nnz];
         let mut v_area = vec![0.0f32; vc];
         let diff_scale = ((smooth_iterations.max(1) as f32) / 6.0).clamp(0.15, 6.0);
+        let half_diff = 0.5 * diff_scale;
         for t in 0..tc {
             let b = t * 3;
-            let tri = [
-                geom.tri_indices[b] as usize,
-                geom.tri_indices[b + 1] as usize,
-                geom.tri_indices[b + 2] as usize,
-            ];
-            let p0 = [geom.px[tri[0]], geom.py[tri[0]], geom.pz[tri[0]]];
-            let p1 = [geom.px[tri[1]], geom.py[tri[1]], geom.pz[tri[1]]];
-            let p2 = [geom.px[tri[2]], geom.py[tri[2]], geom.pz[tri[2]]];
+            let t0 = geom.tri_indices[b] as usize;
+            let t1 = geom.tri_indices[b + 1] as usize;
+            let t2 = geom.tri_indices[b + 2] as usize;
+            let p0 = [geom.px[t0], geom.py[t0], geom.pz[t0]];
+            let p1 = [geom.px[t1], geom.py[t1], geom.pz[t1]];
+            let p2 = [geom.px[t2], geom.py[t2], geom.pz[t2]];
             let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let e02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
             let cx = e01[1] * e02[2] - e01[2] * e02[1];
             let cy = e01[2] * e02[0] - e01[0] * e02[2];
             let cz = e01[0] * e02[1] - e01[1] * e02[0];
-            let area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-            if area < 1e-12 {
+            let double_area = (cx * cx + cy * cy + cz * cz).sqrt();
+            if double_area < 2e-12 {
                 continue;
             }
-            let a_third = area * (1.0 / 3.0);
-            v_area[tri[0]] += a_third;
-            v_area[tri[1]] += a_third;
-            v_area[tri[2]] += a_third;
+            let a_third = double_area * (1.0 / 6.0);
+            v_area[t0] += a_third;
+            v_area[t1] += a_third;
+            v_area[t2] += a_third;
 
-            let pts = [p0, p1, p2];
+            // All three corners share `|(u x v)| == double_area`; compute cotangents with zero extra cross/sqrt/div.
+            let e12 = [p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]];
+            let inv_2area = 1.0 / double_area;
+            let dots = [
+                e02[0] * e12[0] + e02[1] * e12[1] + e02[2] * e12[2],
+                e01[0] * e02[0] + e01[1] * e02[1] + e01[2] * e02[2],
+                -(e01[0] * e12[0] + e01[1] * e12[1] + e01[2] * e12[2]),
+            ];
+            let edges = [(t0, t1), (t1, t2), (t2, t0)];
             for k in 0..3 {
-                let i = tri[k];
-                let j = tri[(k + 1) % 3];
-                let opp = pts[(k + 2) % 3];
-                let u = [pts[k][0] - opp[0], pts[k][1] - opp[1], pts[k][2] - opp[2]];
-                let v = [pts[(k + 1) % 3][0] - opp[0], pts[(k + 1) % 3][1] - opp[1], pts[(k + 1) % 3][2] - opp[2]];
-                let dot = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-                let crx = u[1] * v[2] - u[2] * v[1];
-                let cry = u[2] * v[0] - u[0] * v[2];
-                let crz = u[0] * v[1] - u[1] * v[0];
-                let cr = (crx * crx + cry * cry + crz * crz).sqrt().max(1e-12);
-                let w = (0.5 * (dot / cr).clamp(0.02, 50.0)) * diff_scale;
+                let (i, j) = edges[k];
+                let w = (dots[k] * inv_2area).clamp(0.02, 50.0) * half_diff;
 
                 let si = row_ptr[i] as usize;
                 let ei = row_ptr[i + 1] as usize;
-                for pos in si..ei {
-                    if col_idx[pos] == j as u32 {
-                        a_val[pos] -= w;
-                        break;
-                    }
+                if let Ok(rel) = col_idx[si..ei].binary_search(&(j as u32)) {
+                    a_val[si + rel] -= w;
                 }
                 a_val[diag_pos[i] as usize] += w;
 
                 let sj = row_ptr[j] as usize;
                 let ej = row_ptr[j + 1] as usize;
-                for pos in sj..ej {
-                    if col_idx[pos] == i as u32 {
-                        a_val[pos] -= w;
-                        break;
-                    }
+                if let Ok(rel) = col_idx[sj..ej].binary_search(&(i as u32)) {
+                    a_val[sj + rel] -= w;
                 }
                 a_val[diag_pos[j] as usize] += w;
             }
@@ -571,9 +579,16 @@ impl SkinData {
             }
         }
         let (seed_ptr, mut seed_write) = exclusive_prefix_u32(&seed_counts);
-        let mut seed_verts = vec![0u32; *seed_ptr.last().unwrap_or(&0) as usize];
+        let seed_total = *seed_ptr.last().unwrap_or(&0) as usize;
+        let mut seed_verts: Vec<u32> = Vec::with_capacity(seed_total);
         let (cand_ptr, mut cand_write) = exclusive_prefix_u32(&cand_counts);
-        let mut cand_verts = vec![0u32; *cand_ptr.last().unwrap_or(&0) as usize];
+        let cand_total = *cand_ptr.last().unwrap_or(&0) as usize;
+        let mut cand_verts: Vec<u32> = Vec::with_capacity(cand_total);
+        // SAFETY: `u32` is Copy POD and the scatter loop below fills every bucket slot `0..total` exactly once.
+        unsafe {
+            seed_verts.set_len(seed_total);
+            cand_verts.set_len(cand_total);
+        }
         for v in 0..vc {
             let vu = v as u32;
             let tb = target_bone[v] as usize;
@@ -605,7 +620,17 @@ impl SkinData {
         let cv_ref = &cand_verts;
         let full_comp = nb <= TOP_K;
 
-        parallel_for(nb, 1, |b0, b1| {
+        let n_workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 32)
+            .min(nb);
+        let next_bone = std::sync::atomic::AtomicUsize::new(0);
+        parallel_for(n_workers, 1, |_, _| {
+            // Claim a bone before allocating per-worker scratch so late-waking workers allocate nothing.
+            let mut b = next_bone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if b >= nb {
+                return;
+            }
             let mut global_to_local = vec![u32::MAX; vc];
             let mut cand_stamp = vec![0u32; vc];
             let mut cur_stamp = 0u32;
@@ -621,10 +646,14 @@ impl SkinData {
             let mut p = Vec::<f32>::new();
             let mut ap = Vec::<f32>::new();
 
-            for b in b0..b1 {
+            loop {
                 let s0 = sp_ref[b] as usize;
                 let s1 = sp_ref[b + 1] as usize;
                 if s0 == s1 {
+                    b = next_bone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if b >= nb {
+                        break;
+                    }
                     continue;
                 }
                 active.clear();
@@ -800,6 +829,10 @@ impl SkinData {
                 unsafe {
                     *(bs_p as *mut Vec<(u32, f32)>).add(b) = out_b;
                 }
+                b = next_bone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if b >= nb {
+                    break;
+                }
             }
         });
 
@@ -840,17 +873,15 @@ impl SkinData {
                 let sum = row_w[0] + row_w[1] + row_w[2] + row_w[3];
                 if sum > 1e-6 {
                     let inv = 1.0 / sum;
-                    for k in 0..4 {
-                        row_w[k] *= inv;
-                    }
-                    for a in 0..3 {
-                        for b_idx in (a + 1)..4 {
-                            if row_w[b_idx] > row_w[a] {
-                                row_w.swap(a, b_idx);
-                                row_b.swap(a, b_idx);
-                            }
-                        }
-                    }
+                    row_w[0] *= inv;
+                    row_w[1] *= inv;
+                    row_w[2] *= inv;
+                    row_w[3] *= inv;
+                    if row_w[1] > row_w[0] { row_w.swap(0, 1); row_b.swap(0, 1); }
+                    if row_w[3] > row_w[2] { row_w.swap(2, 3); row_b.swap(2, 3); }
+                    if row_w[2] > row_w[0] { row_w.swap(0, 2); row_b.swap(0, 2); }
+                    if row_w[3] > row_w[1] { row_w.swap(1, 3); row_b.swap(1, 3); }
+                    if row_w[2] > row_w[1] { row_w.swap(1, 2); row_b.swap(1, 2); }
                 } else {
                     *row_b = [fb_ref[v], 0, 0, 0];
                     *row_w = [1.0, 0.0, 0.0, 0.0];
@@ -897,8 +928,9 @@ impl SkinData {
             }
             let s = w[0] + w[1] + w[2] + w[3];
             if s > 1e-8 {
+                let inv = 1.0 / s;
                 for c in w.iter_mut() {
-                    *c /= s;
+                    *c *= inv;
                 }
             }
         }
@@ -975,18 +1007,15 @@ struct PrecompBoneSeg {
 
 impl PrecompBoneSeg {
     #[inline]
-    fn closest_point(self, p: [f32; 3]) -> (f32, [f32; 3]) {
+    fn dist_sq_delta(self, p: [f32; 3]) -> (f32, f32, f32, f32) {
         let apx = p[0] - self.head[0];
         let apy = p[1] - self.head[1];
         let apz = p[2] - self.head[2];
         let t = ((apx * self.ab[0] + apy * self.ab[1] + apz * self.ab[2]) * self.inv_ab2).clamp(0.0, 1.0);
-        let cx = self.head[0] + self.ab[0] * t;
-        let cy = self.head[1] + self.ab[1] * t;
-        let cz = self.head[2] + self.ab[2] * t;
-        let dx = p[0] - cx;
-        let dy = p[1] - cy;
-        let dz = p[2] - cz;
-        (dx * dx + dy * dy + dz * dz, [cx, cy, cz])
+        let dx = apx - self.ab[0] * t;
+        let dy = apy - self.ab[1] * t;
+        let dz = apz - self.ab[2] * t;
+        (dx * dx + dy * dy + dz * dz, dx, dy, dz)
     }
 }
 
@@ -1002,7 +1031,7 @@ fn is_bone_point_visible(bvh: &crate::ray_bvh::RayBvh, p: [f32; 3], closest: [f3
 }
 
 #[inline]
-fn max_bone_index(idx: &[[u16; 4]]) -> usize {
+pub(crate) fn max_bone_index(idx: &[[u16; 4]]) -> usize {
     let mut m0 = 0u16;
     let mut m1 = 0u16;
     let mut m2 = 0u16;
@@ -1040,7 +1069,10 @@ fn build_flat_csr(vc: usize, tri_indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u3
         deg[tri_indices[b + 2] as usize] += 2;
     }
     let (raw_ptr, mut write) = exclusive_prefix_u32(&deg);
-    let mut raw_cols = vec![0u32; *raw_ptr.last().unwrap_or(&0) as usize];
+    let raw_total = *raw_ptr.last().unwrap_or(&0) as usize;
+    let mut raw_cols: Vec<u32> = Vec::with_capacity(raw_total);
+    // SAFETY: `u32` is Copy POD and the self + edge scatter loops write every slot `0..raw_total` once.
+    unsafe { raw_cols.set_len(raw_total); }
     for v in 0..vc {
         raw_cols[write[v] as usize] = v as u32;
         write[v] += 1;
@@ -1059,7 +1091,9 @@ fn build_flat_csr(vc: usize, tri_indices: &[u32]) -> (Vec<u32>, Vec<u32>, Vec<u3
     }
     let mut row_ptr = Vec::with_capacity(vc + 1);
     let mut col_idx = Vec::with_capacity(raw_cols.len() / 2 + vc);
-    let mut diag_pos = vec![0u32; vc];
+    let mut diag_pos: Vec<u32> = Vec::with_capacity(vc);
+    // SAFETY: `u32` is Copy POD and every row `i` contains diagonal entry `i`, writing `diag_pos[i]`.
+    unsafe { diag_pos.set_len(vc); }
     row_ptr.push(0u32);
     for i in 0..vc {
         let s = raw_ptr[i] as usize;
@@ -1096,8 +1130,8 @@ fn ssor_precond_f32(
         let s = rp[i] as usize;
         let dpos = dp[i] as usize;
         let mut sum = r_in[i];
-        for idx in s..dpos {
-            sum -= av[idx] * z_out[ci[idx] as usize];
+        for (&col, &val) in ci[s..dpos].iter().zip(&av[s..dpos]) {
+            sum -= val * z_out[col as usize];
         }
         z_out[i] = sum * id[i];
     }
@@ -1105,8 +1139,8 @@ fn ssor_precond_f32(
         let dpos = dp[i] as usize;
         let e = rp[i + 1] as usize;
         let mut sum = av[dpos] * z_out[i];
-        for idx in (dpos + 1)..e {
-            sum -= av[idx] * z_out[ci[idx] as usize];
+        for (&col, &val) in ci[(dpos + 1)..e].iter().zip(&av[(dpos + 1)..e]) {
+            sum -= val * z_out[col as usize];
         }
         z_out[i] = sum * id[i];
     }

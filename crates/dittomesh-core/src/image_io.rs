@@ -11,31 +11,52 @@
 
 use std::collections::BTreeMap;
 
-use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb, srgb_to_linear};
-pub use crate::webp_io::{decode_webp, encode_webp_lossless, is_webp};
+use crate::deflate::{adler32, filter_rows, paeth, zlib_encode};
+use crate::material_graph::{ColorDepth, PbrTextureSet, Tex2D, f16_to_f32, f32_to_f16, linear_to_srgb_lut, srgb_to_linear};
+pub use crate::webp_encode::encode_webp_lossless;
+pub use crate::webp_io::{decode_webp, is_webp};
 
 // ============================================================================
 // CRC32 + Adler32 + Full RFC 1951 INFLATE / Zlib Encode-Decode
 // ============================================================================
 
+/// Table `k` tells what a byte does to the sum `k` bytes later.
+static CRC_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let (mut crc, mut bit) = (i as u32, 0);
+        while bit < 8 {
+            crc = if crc & 1 != 0 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let crc = tables[k - 1][i];
+            tables[k][i] = crc >> 8 ^ tables[0][(crc & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    tables
+};
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+    let mut words = data.chunks_exact(8);
+    for word in &mut words {
+        let bytes = (u64::from_le_bytes(word.try_into().unwrap()) ^ u64::from(crc)).to_le_bytes();
+        crc = (0..8).fold(0, |sum, i| sum ^ CRC_TABLES[7 - i][bytes[i] as usize]);
+    }
+    for &b in words.remainder() {
+        crc = crc >> 8 ^ CRC_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut s1, mut s2) = (1u32, 0u32);
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
 }
 
 /// Fast zlib wrapper using stored DEFLATE blocks (100% RFC 1950/1951 compliant, instant encode, readable by every PNG viewer!).
@@ -74,20 +95,34 @@ impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, byte_pos: 0, bit_buf: 0, bit_cnt: 0 }
     }
-    #[inline]
+    #[inline(always)]
     fn fill(&mut self) {
-        while self.bit_cnt <= 56 && self.byte_pos < self.data.len() {
-            self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_cnt;
-            self.byte_pos += 1;
-            self.bit_cnt += 8;
+        if self.bit_cnt >= 56 {
+            return;
+        }
+        if self.byte_pos + 8 <= self.data.len() {
+            let word = u64::from_le_bytes(self.data[self.byte_pos..self.byte_pos + 8].try_into().unwrap());
+            self.bit_buf |= word << self.bit_cnt;
+            let consumed = (63 - self.bit_cnt) >> 3;
+            self.byte_pos += consumed as usize;
+            self.bit_cnt += consumed << 3;
+            self.bit_buf &= (1u64 << self.bit_cnt) - 1;
+        } else {
+            while self.bit_cnt < 56 && self.byte_pos < self.data.len() {
+                self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_cnt;
+                self.byte_pos += 1;
+                self.bit_cnt += 8;
+            }
         }
     }
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> Result<u32, String> {
         if n == 0 { return Ok(0); }
-        self.fill();
         if self.bit_cnt < n {
-            return Err("unexpected EOF in deflate stream".into());
+            self.fill();
+            if self.bit_cnt < n {
+                return Err("unexpected EOF in deflate stream".into());
+            }
         }
         let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
         self.bit_buf >>= n;
@@ -104,6 +139,25 @@ impl<'a> BitReader<'a> {
         let lo = self.read_bits(8)? as u16;
         let hi = self.read_bits(8)? as u16;
         Ok(lo | (hi << 8))
+    }
+    fn read_aligned_bytes(&mut self, mut len: usize, out: &mut Vec<u8>) -> Result<(), String> {
+        self.align_byte();
+        out.reserve(len);
+        while len > 0 && self.bit_cnt >= 8 {
+            out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+            len -= 1;
+        }
+        if len > 0 {
+            let end = self.byte_pos.checked_add(len).ok_or("deflate stored overflow")?;
+            if end > self.data.len() {
+                return Err("unexpected EOF in deflate stored block".into());
+            }
+            out.extend_from_slice(&self.data[self.byte_pos..end]);
+            self.byte_pos = end;
+        }
+        Ok(())
     }
 }
 
@@ -165,7 +219,9 @@ impl HuffTree {
 
     #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
-        br.fill();
+        if br.bit_cnt < 15 {
+            br.fill();
+        }
         let entry = self.fast[(br.bit_buf & 1023) as usize];
         if entry != 0 {
             let len = entry & 31;
@@ -194,6 +250,10 @@ impl HuffTree {
 
 /// Complete RFC 1950 + RFC 1951 zlib INFLATE decoder (handles Stored, Fixed Huffman, AND Dynamic Huffman blocks!).
 pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
+    zlib_decode_with_capacity(data, data.len().saturating_mul(3).min(64 * 1024 * 1024))
+}
+
+fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 { return Err("zlib stream too short".into()); }
     let cmf = data[0];
     let flg = data[1];
@@ -203,7 +263,7 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
     if start > data.len() - 4 { return Err("truncated zlib payload".into()); }
     let mut br = BitReader::new(&data[start..data.len() - 4]);
-    let mut out = Vec::with_capacity(data.len().saturating_mul(3).min(64 * 1024 * 1024));
+    let mut out = Vec::with_capacity(expected_len.min(128 * 1024 * 1024));
 
     const LEN_BASE: [u16; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -231,10 +291,7 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
                 let len = br.read_u16_le()?;
                 let nlen = br.read_u16_le()?;
                 if len != !nlen { return Err("deflate stored length mismatch".into()); }
-                out.reserve(len as usize);
-                for _ in 0..len {
-                    out.push(br.read_bits(8)? as u8);
-                }
+                br.read_aligned_bytes(len as usize, &mut out)?;
             }
             1 | 2 => {
                 let (lit_tree, dist_tree) = if btype == 1 {
@@ -297,11 +354,19 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
                         if dist >= length {
                             let start_copy = out.len() - dist;
                             out.extend_from_within(start_copy..start_copy + length);
+                        } else if dist == 1 {
+                            let b = out[out.len() - 1];
+                            out.resize(out.len() + length, b);
                         } else {
                             out.reserve(length);
-                            for _ in 0..length {
-                                let b = out[out.len() - dist];
-                                out.push(b);
+                            let base = out.len() - dist;
+                            let mut avail = dist;
+                            let mut rem = length;
+                            while rem > 0 {
+                                let chunk = avail.min(rem);
+                                out.extend_from_within(base..base + chunk);
+                                avail += chunk;
+                                rem -= chunk;
                             }
                         }
                     }
@@ -327,54 +392,61 @@ fn png_push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
+/// The numbers that a PNG holds for each pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PngPixels {
+    /// The first number of each texel.
+    Gray,
+    Rgb,
+    Rgba,
+}
+
 /// Encodes `Tex2D` as a standard **PNG** in either **8-bit RGBA** or **16-bit UNORM RGBA** (`bit_depth_16 = true`)!
 pub fn encode_png(tex: &Tex2D, bit_depth_16: bool, srgb: bool) -> Vec<u8> {
+    encode_png_as(tex, PngPixels::Rgba, bit_depth_16, srgb, true)
+}
+
+/// Encodes a **PNG** with only the numbers that are needed. `dither` hides the steps of 8 bits and is for colours: plain
+/// numbers would come back changed.
+pub fn encode_png_as(tex: &Tex2D, pixels: PngPixels, bit_depth_16: bool, srgb: bool, dither: bool) -> Vec<u8> {
     let w = tex.width.max(1);
     let h = tex.height.max(1);
-    let bpc = if bit_depth_16 { 2usize } else { 1usize };
-    let stride = w as usize * 4 * bpc;
-    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
-
-    if bit_depth_16 {
-        let u16s = tex.pack_rgba16_unorm(srgb);
-        for y in 0..h as usize {
-            raw.push(0); // Filter None
-            let row = y * w as usize * 4;
-            for i in 0..(w as usize * 4) {
-                raw.extend_from_slice(&u16s[row + i].to_be_bytes());
-            }
+    let (kept, color_type) = match pixels {
+        PngPixels::Gray => (1, 0),
+        PngPixels::Rgb => (3, 2),
+        PngPixels::Rgba => (4, 6),
+    };
+    let row_numbers = w as usize * 4;
+    let bpp = kept * if bit_depth_16 { 2 } else { 1 };
+    let stride = w as usize * bpp;
+    let raw = if bit_depth_16 {
+        let mut raw = Vec::with_capacity(stride * h as usize);
+        for row in tex.pack_rgba16_unorm(srgb).chunks_exact(row_numbers) {
+            raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]).flat_map(|v| v.to_be_bytes()));
         }
+        raw
+    } else if kept == 4 {
+        tex.pack_rgba8_dithered(srgb, dither)
     } else {
-        let u8s = tex.pack_rgba8_dithered(srgb, true);
-        for y in 0..h as usize {
-            raw.push(0);
-            let row = y * w as usize * 4;
-            raw.extend_from_slice(&u8s[row..row + w as usize * 4]);
+        let mut raw = Vec::with_capacity(stride * h as usize);
+        for row in tex.pack_rgba8_dithered(srgb, dither).chunks_exact(row_numbers) {
+            raw.extend(row.chunks_exact(4).flat_map(|px| &px[..kept]));
         }
-    }
+        raw
+    };
 
-    let mut out = Vec::with_capacity(raw.len() + 128);
+    let z = zlib_encode(&filter_rows(&raw, stride, bpp));
+    let mut out = Vec::with_capacity(z.len() + 128);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
     ihdr[8] = if bit_depth_16 { 16 } else { 8 };
-    ihdr[9] = 6; // RGBA
+    ihdr[9] = color_type;
     png_push_chunk(&mut out, b"IHDR", &ihdr);
-    let z = zlib_encode_stored(&raw);
     png_push_chunk(&mut out, b"IDAT", &z);
     png_push_chunk(&mut out, b"IEND", &[]);
     out
-}
-
-#[inline]
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let (ai, bi, ci) = (a as i32, b as i32, c as i32);
-    let p = ai + bi - ci;
-    let pa = (p - ai).abs();
-    let pb = (p - bi).abs();
-    let pc = (p - ci).abs();
-    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
 /// Decodes an 8-bit or 16-bit PNG (Gray, Gray+Alpha, RGB, RGBA, all 5 scanline filters) into linear/sRGB `Tex2D`!
@@ -416,7 +488,7 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     };
     let bpp = ch * (bit_depth as usize / 8);
     let stride = w as usize * bpp;
-    let raw = zlib_decode(&idat)?;
+    let raw = zlib_decode_with_capacity(&idat, h as usize * (stride + 1))?;
     if raw.len() < h as usize * (stride + 1) {
         return Err("truncated PNG scanlines".into());
     }
@@ -426,19 +498,59 @@ pub fn decode_png(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
         let filt = raw[y * (stride + 1)];
         let src = &raw[y * (stride + 1) + 1..y * (stride + 1) + 1 + stride];
         let row_off = y * stride;
-        for x in 0..stride {
-            let a = if x >= bpp { recon[row_off + x - bpp] } else { 0 };
-            let b = if y > 0 { recon[row_off - stride + x] } else { 0 };
-            let c = if x >= bpp && y > 0 { recon[row_off - stride + x - bpp] } else { 0 };
-            let v = match filt {
-                0 => src[x],
-                1 => src[x].wrapping_add(a),
-                2 => src[x].wrapping_add(b),
-                3 => src[x].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
-                4 => src[x].wrapping_add(paeth(a, b, c)),
-                _ => return Err(format!("invalid PNG filter {filt}")),
-            };
-            recon[row_off + x] = v;
+        let (above_all, cur_all) = recon.split_at_mut(row_off);
+        let cur = &mut cur_all[..stride];
+        match filt {
+            0 => cur.copy_from_slice(src),
+            1 => {
+                cur[..bpp].copy_from_slice(&src[..bpp]);
+                for x in bpp..stride {
+                    cur[x] = src[x].wrapping_add(cur[x - bpp]);
+                }
+            }
+            2 => {
+                if y == 0 {
+                    cur.copy_from_slice(src);
+                } else {
+                    let prev = &above_all[row_off - stride..row_off];
+                    for x in 0..stride {
+                        cur[x] = src[x].wrapping_add(prev[x]);
+                    }
+                }
+            }
+            3 => {
+                if y == 0 {
+                    cur[..bpp].copy_from_slice(&src[..bpp]);
+                    for x in bpp..stride {
+                        cur[x] = src[x].wrapping_add(cur[x - bpp] >> 1);
+                    }
+                } else {
+                    let prev = &above_all[row_off - stride..row_off];
+                    for x in 0..bpp {
+                        cur[x] = src[x].wrapping_add(prev[x] >> 1);
+                    }
+                    for x in bpp..stride {
+                        cur[x] = src[x].wrapping_add(((cur[x - bpp] as u16 + prev[x] as u16) >> 1) as u8);
+                    }
+                }
+            }
+            4 => {
+                if y == 0 {
+                    cur[..bpp].copy_from_slice(&src[..bpp]);
+                    for x in bpp..stride {
+                        cur[x] = src[x].wrapping_add(cur[x - bpp]);
+                    }
+                } else {
+                    let prev = &above_all[row_off - stride..row_off];
+                    for x in 0..bpp {
+                        cur[x] = src[x].wrapping_add(prev[x]);
+                    }
+                    for x in bpp..stride {
+                        cur[x] = src[x].wrapping_add(paeth(cur[x - bpp], prev[x], prev[x - bpp]));
+                    }
+                }
+            }
+            _ => return Err(format!("invalid PNG filter {filt}")),
         }
     }
 
@@ -620,15 +732,19 @@ pub fn encode_exr_tex2d(tex: &Tex2D, use_half_float: bool) -> Vec<u8> {
 }
 
 /// Encodes an entire `PbrTextureSet` — **including ALL arbitrary Custom Channels** — into a single Multi-Channel OpenEXR!
+/// The set keeps V = 0 in its first row; the file keeps the top of the image (V = 1) there.
 pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
     let use_half = matches!(depth, ColorDepth::F16Half);
     let w = set.base_color.width;
     let h = set.base_color.height;
     let mut ch = BTreeMap::new();
+    fn top_down(tex: &Tex2D) -> impl Iterator<Item = &[f32; 4]> {
+        tex.data.chunks_exact(tex.width.max(1) as usize).rev().flatten()
+    }
     fn push_rgba(ch: &mut BTreeMap<String, Vec<f32>>, prefix: &str, tex: &Tex2D) {
         let n = tex.data.len();
         let (mut r, mut g, mut b, mut a) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-        for px in &tex.data { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
+        for px in top_down(tex) { r.push(px[0]); g.push(px[1]); b.push(px[2]); a.push(px[3]); }
         if prefix.is_empty() {
             ch.insert("R".into(), r); ch.insert("G".into(), g); ch.insert("B".into(), b); ch.insert("A".into(), a);
         } else {
@@ -639,10 +755,10 @@ pub fn encode_exr_pbr_set(set: &PbrTextureSet, depth: ColorDepth) -> Vec<u8> {
     push_rgba(&mut ch, "", &set.base_color);
     push_rgba(&mut ch, "normal", &set.normal);
     push_rgba(&mut ch, "emissive", &set.emissive);
-    ch.insert("metallic.Y".into(), set.metallic.data.iter().map(|p| p[0]).collect());
-    ch.insert("roughness.Y".into(), set.roughness.data.iter().map(|p| p[0]).collect());
-    ch.insert("height.Y".into(), set.height.data.iter().map(|p| p[0]).collect());
-    ch.insert("ao.Y".into(), set.ao.data.iter().map(|p| p[0]).collect());
+    ch.insert("metallic.Y".into(), top_down(&set.metallic).map(|p| p[0]).collect());
+    ch.insert("roughness.Y".into(), top_down(&set.roughness).map(|p| p[0]).collect());
+    ch.insert("height.Y".into(), top_down(&set.height).map(|p| p[0]).collect());
+    ch.insert("ao.Y".into(), top_down(&set.ao).map(|p| p[0]).collect());
     for (name, ctex) in &set.custom {
         push_rgba(&mut ch, name, ctex);
     }
@@ -897,7 +1013,7 @@ pub fn encode_tga(tex: &Tex2D, srgb: bool) -> Vec<u8> {
     out.extend_from_slice(&hdr);
     for px in &tex.data {
         let c = |v: f32| {
-            let x = if srgb { linear_to_srgb(v.clamp(0.0, 1.0)) } else { v.clamp(0.0, 1.0) };
+            let x = if srgb { linear_to_srgb_lut(v) } else { v.clamp(0.0, 1.0) };
             (x * 255.0 + 0.5) as u8
         };
         out.extend_from_slice(&[c(px[2]), c(px[1]), c(px[0]), (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
@@ -950,17 +1066,98 @@ pub fn decode_tga(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
         }
     }
     let mut tex = Tex2D::new(w, h, [0.0, 0.0, 0.0, 1.0]);
-    let conv = |v: f32| if decode_srgb { srgb_to_linear(v) } else { v };
+    const INV_255: f32 = 1.0 / 255.0;
+    let lut8: [f32; 256] = std::array::from_fn(|i| {
+        let v = i as f32 * INV_255;
+        if decode_srgb { srgb_to_linear(v) } else { v }
+    });
     for y in 0..h as usize {
         let dst_y = if top_origin { y } else { h as usize - 1 - y };
+        let dst_row = dst_y * w as usize;
+        let src_row = y * w as usize * bpp;
         for x in 0..w as usize {
-            let off = (y * w as usize + x) * bpp;
-            let b = conv(raw[off] as f32 / 255.0);
-            let g = conv(raw[off + 1] as f32 / 255.0);
-            let r = conv(raw[off + 2] as f32 / 255.0);
-            let a = if bpp == 4 { raw[off + 3] as f32 / 255.0 } else { 1.0 };
-            tex.data[dst_y * w as usize + x] = [r, g, b, a];
+            let off = src_row + x * bpp;
+            let b = lut8[raw[off] as usize];
+            let g = lut8[raw[off + 1] as usize];
+            let r = lut8[raw[off + 2] as usize];
+            let a = if bpp == 4 { raw[off + 3] as f32 * INV_255 } else { 1.0 };
+            tex.data[dst_row + x] = [r, g, b, a];
         }
     }
     Ok(tex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dithering_changes_only_what_would_have_bands() {
+        let even = Tex2D::new(16, 16, [0.123, 0.456, 0.789, 1.0]);
+        assert_eq!(even.pack_rgba8_dithered(true, true), even.pack_rgba8(true));
+        let mut exact = Tex2D::new(256, 2, [0.0, 0.0, 0.0, 1.0]);
+        exact.data.iter_mut().enumerate().for_each(|(i, px)| px[..3].fill((i % 256) as f32 / 255.0));
+        assert_eq!(exact.pack_rgba8_dithered(false, true), exact.pack_rgba8(false));
+        let mut slow = Tex2D::new(256, 2, [0.0, 0.0, 0.0, 1.0]);
+        slow.data.iter_mut().enumerate().for_each(|(i, px)| px[..3].fill(0.5 + (i % 256) as f32 / 25500.0));
+        assert_ne!(slow.pack_rgba8_dithered(false, true), slow.pack_rgba8(false));
+        // Half floats turn a slower one into wide steps, which are no even areas either.
+        let mut slower = Tex2D::new(64, 1024, [0.0, 0.0, 0.0, 1.0]);
+        for (i, px) in slower.data.iter_mut().enumerate() {
+            px[..3].fill(f16_to_f32(f32_to_f16(0.5 + (i / 64) as f32 / 1023.0 * 2.0 / 255.0)));
+        }
+        let packed = slower.pack_rgba8_dithered(false, true);
+        for y in (0..1024).step_by(16) {
+            let mean = |of: &dyn Fn(usize) -> f32| (y * 64..(y + 16) * 64).map(of).sum::<f32>() / 1024.0;
+            let (is, was) = (mean(&|i| f32::from(packed[i * 4])), mean(&|i| slower.data[i][0] * 255.0));
+            assert!((is - was).abs() < 0.12, "Row {y} is {is} instead of {was}");
+        }
+    }
+
+    #[test]
+    fn png_keeps_every_number() {
+        // Smooth, noisy and even rows, so that every filter and kind of block has its turn.
+        let (width, height) = (97u32, 60u32);
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 65535.0
+        };
+        let mut tex = Tex2D::new(width, height, [0.25, 0.5, 0.75, 1.0]);
+        for (i, px) in tex.data.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            match y / 20 {
+                0 => *px = [x as f32 / 96.0, y as f32 / 60.0, 0.5, (x + y) as f32 / 160.0],
+                1 => *px = [noise(), noise(), noise(), noise()],
+                _ => {}
+            }
+        }
+        for (pixels, kept) in [(PngPixels::Gray, 1), (PngPixels::Rgb, 3), (PngPixels::Rgba, 4)] {
+            for fine in [false, true] {
+                for srgb in [false, true] {
+                    let back = decode_png(&encode_png_as(&tex, pixels, fine, srgb, false), srgb).unwrap();
+                    assert_eq!((back.width, back.height), (width, height));
+                    let numbers = |tex: &Tex2D| -> Vec<u16> {
+                        if fine { tex.pack_rgba16_unorm(srgb) } else { tex.pack_rgba8_dithered(srgb, false).into_iter().map(u16::from).collect() }
+                    };
+                    let (sent, found) = (numbers(&tex), numbers(&back));
+                    assert!(sent.chunks(4).zip(found.chunks(4)).all(|(a, b)| a[..kept] == b[..kept]), "{kept} numbers, fine: {fine}, sRGB: {srgb}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zlib_decode_handles_stored_rle_and_short_period_overlapping_matches() {
+        // Stored blocks roundtrip (multi-block > 65535 bytes)
+        let stored_src: Vec<u8> = (0..70_000usize).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        assert_eq!(zlib_decode(&zlib_encode_stored(&stored_src)).unwrap(), stored_src);
+
+        // RLE (dist == 1) and short-period overlapping matches (dist == 3, dist == 5)
+        let mut pat = Vec::new();
+        pat.resize(4096, 0xAB);
+        for _ in 0..500 { pat.extend_from_slice(&[1, 2, 3]); }
+        for _ in 0..400 { pat.extend_from_slice(&[10, 20, 30, 40, 50]); }
+        assert_eq!(zlib_decode(&zlib_encode(&pat)).unwrap(), pat);
+    }
 }
