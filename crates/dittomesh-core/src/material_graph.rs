@@ -489,7 +489,7 @@ impl<const N: usize> Texture<N> {
 
     /// Branchless wrap bilinear sample for power-of-two dimensions (`w.is_power_of_two() && h.is_power_of_two()`).
     #[inline(always)]
-    fn sample_wrap_pow2(&self, u: f32, v: f32, w_shift: u32, w_mask: usize, h_mask: usize) -> [f32; N] {
+    pub(crate) fn sample_wrap_pow2(&self, u: f32, v: f32, w_shift: u32, w_mask: usize, h_mask: usize) -> [f32; N] {
         let fu = (u - u.floor()) * self.width as f32 - 0.5;
         let fv = (v - v.floor()) * self.height as f32 - 0.5;
         let x0 = fu.floor() as i32;

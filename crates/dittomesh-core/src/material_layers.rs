@@ -6749,21 +6749,56 @@ fn resample_tex(src: &Tex2D, nw: u32, nh: u32) -> Tex2D {
     if src.width == nw && src.height == nh {
         return src.clone();
     }
-    let total = (nw as usize) * (nh as usize);
+    let sw = src.width as usize;
+    let sw_i = src.width as i32;
+    let sh_i = src.height as i32;
+    let sw_f = src.width as f32;
+    let sh_f = src.height as f32;
+    let sw_max_f = (sw_i - 1) as f32;
+    let sh_max_f = (sh_i - 1) as f32;
+    let nw_u = nw as usize;
+    let nh_u = nh as usize;
+    let total = nw_u * nh_u;
+    let inv_nw = 1.0 / nw as f32;
+    let inv_nh = 1.0 / nh as f32;
+    let x_lut: Vec<(usize, usize, f32)> = (0..nw_u)
+        .map(|x| {
+            let u = (x as f32 + 0.5) * inv_nw;
+            let fu = (u.clamp(0.0, 1.0) * sw_f - 0.5).clamp(0.0, sw_max_f);
+            let x0 = (fu.floor() as i32).clamp(0, sw_i - 1);
+            let x1 = (x0 + 1).min(sw_i - 1);
+            (x0 as usize, x1 as usize, fu - x0 as f32)
+        })
+        .collect();
     let mut data: Vec<[f32; 4]> = Vec::with_capacity(total);
     // SAFETY: `[f32; 4]` is Copy; every texel `0..total` is written below.
     unsafe { data.set_len(total) };
     let dst_p = data.as_mut_ptr() as usize;
-    let inv_nw = 1.0 / nw as f32;
-    let inv_nh = 1.0 / nh as f32;
-    parallel_for(nh as usize, 16, |from, to| {
+    let src_data = &src.data;
+    let x_lut_ref = &x_lut;
+    parallel_for(nh_u, 16, |from, to| unsafe {
+        let dp = dst_p as *mut [f32; 4];
         for y in from..to {
             let v = (y as f32 + 0.5) * inv_nh;
-            let row = y * nw as usize;
-            for x in 0..nw as usize {
-                let u = (x as f32 + 0.5) * inv_nw;
-                // SAFETY: every row is written by one worker, and `data` outlives the loop.
-                unsafe { *(dst_p as *mut [f32; 4]).add(row + x) = src.sample_clamp(u, v) };
+            let fv = (v.clamp(0.0, 1.0) * sh_f - 0.5).clamp(0.0, sh_max_f);
+            let y0 = (fv.floor() as i32).clamp(0, sh_i - 1);
+            let y1 = (y0 + 1).min(sh_i - 1);
+            let ty = fv - y0 as f32;
+            let row0 = &src_data[y0 as usize * sw..];
+            let row1 = &src_data[y1 as usize * sw..];
+            let dst_row = y * nw_u;
+            for (x, &(x0, x1, tx)) in x_lut_ref.iter().enumerate() {
+                let c00 = row0[x0];
+                let c10 = row0[x1];
+                let c01 = row1[x0];
+                let c11 = row1[x1];
+                let mut out = [0.0f32; 4];
+                for k in 0..4 {
+                    let a = c00[k] + (c10[k] - c00[k]) * tx;
+                    let b = c01[k] + (c11[k] - c01[k]) * tx;
+                    out[k] = a + (b - a) * ty;
+                }
+                *dp.add(dst_row + x) = out;
             }
         }
     });
@@ -6834,6 +6869,17 @@ fn project_tex2d(
     let sc = tiling.max(0.05);
     let hard = hardness.clamp(1.0, 16.0);
     let hard_int = ((hard - hard.round()).abs() < 1e-4).then_some(hard.round() as i32);
+    let pow2 = (w as usize).is_power_of_two() && (h as usize).is_power_of_two();
+    let w_shift = (w as usize).trailing_zeros();
+    let w_mask = (w as usize).saturating_sub(1);
+    let h_mask = (h as usize).saturating_sub(1);
+    let sample_at = |u: f32, v: f32| {
+        if pow2 {
+            src.sample_wrap_pow2(u, v, w_shift, w_mask, h_mask)
+        } else {
+            src.sample_wrap(u, v)
+        }
+    };
     const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
     const INV_PI: f32 = 1.0 / std::f32::consts::PI;
     parallel_for(total, 4096, |s, e| unsafe {
@@ -6846,10 +6892,10 @@ fn project_tex2d(
             }
             let col = match mode {
                 ProjectionMode::Uv => src.data[i],
-                ProjectionMode::Planar => src.sample_wrap(p[0] * sc, p[1] * sc),
+                ProjectionMode::Planar => sample_at(p[0] * sc, p[1] * sc),
                 ProjectionMode::Cylindrical => {
                     let u = ((p[2] - 0.5).atan2(p[0] - 0.5) * INV_TAU + 0.5) * sc;
-                    src.sample_wrap(u, p[1] * sc)
+                    sample_at(u, p[1] * sc)
                 }
                 ProjectionMode::Spherical => {
                     let dx = p[0] - 0.5;
@@ -6858,7 +6904,7 @@ fn project_tex2d(
                     let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
                     let u = (dz.atan2(dx) * INV_TAU + 0.5) * sc;
                     let v = ((dy / r).clamp(-1.0, 1.0).asin() * INV_PI + 0.5) * sc;
-                    src.sample_wrap(u, v)
+                    sample_at(u, v)
                 }
                 ProjectionMode::Triplanar => {
                     let nw = nrm_map
@@ -6874,15 +6920,15 @@ fn project_tex2d(
                     let (wx, wy, wz) = (wx * inv, wy * inv, wz * inv);
                     let mut acc = [0.0f32; 4];
                     if wx > 1e-4 {
-                        let cx = src.sample_wrap(p[2] * sc, p[1] * sc);
+                        let cx = sample_at(p[2] * sc, p[1] * sc);
                         for k in 0..4 { acc[k] += cx[k] * wx; }
                     }
                     if wy > 1e-4 {
-                        let cy = src.sample_wrap(p[0] * sc, p[2] * sc);
+                        let cy = sample_at(p[0] * sc, p[2] * sc);
                         for k in 0..4 { acc[k] += cy[k] * wy; }
                     }
                     if wz > 1e-4 {
-                        let cz = src.sample_wrap(p[0] * sc, p[1] * sc);
+                        let cz = sample_at(p[0] * sc, p[1] * sc);
                         for k in 0..4 { acc[k] += cz[k] * wz; }
                     }
                     acc

@@ -303,6 +303,100 @@ impl PackedPbrMaps {
         }
     }
 
+    /// Bilinear and wrapping, returning `[base, aorm, emissive, normal]` from one shared neighbor lookup.
+    #[inline]
+    fn sample_all_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 4] {
+        let (left, right, tx) = neighbors(u, self.width);
+        let (top, bottom, ty) = neighbors(v, self.height);
+        let (upper, lower) = (top * self.width as usize, bottom * self.width as usize);
+        let lut = srgb_to_linear();
+        if tx == 0.0 && ty == 0.0 {
+            let i = upper + left;
+            return [
+                self.base_with(lut, i),
+                self.aorm_at(i),
+                self.emissive_at(i),
+                if self.normal.is_empty() { PbrTextureSet::DEFAULT_NORMAL } else { self.normal_at(i) },
+            ];
+        }
+        let taps = [upper + left, upper + right, lower + left, lower + right];
+        [
+            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
+            if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
+            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
+            if self.normal.is_empty() { PbrTextureSet::DEFAULT_NORMAL } else { bilinear(taps.map(|i| self.normal_at(i)), tx, ty) },
+        ]
+    }
+
+    /// Samples only the channels enabled in `channels` at `(u, v)` with one shared neighbor lookup,
+    /// accumulating `sample * weight` into the lane slot `s`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn accum_wrap_channels(
+        &self,
+        lut: &[f32; 256],
+        u: f32,
+        v: f32,
+        weight: f32,
+        s: usize,
+        channels: u8,
+        out: &mut [&mut Lane; 10],
+        normal: Option<&mut [&mut Lane; 3]>,
+    ) {
+        let (left, right, tx) = neighbors(u, self.width);
+        let (top, bottom, ty) = neighbors(v, self.height);
+        let (upper, lower) = (top * self.width as usize, bottom * self.width as usize);
+        let exact = tx == 0.0 && ty == 0.0;
+        let taps = [upper + left, upper + right, lower + left, lower + right];
+        if (channels & FILL_BASE) != 0 {
+            let [r, g, b, _] = if exact {
+                self.base_with(lut, taps[0])
+            } else {
+                bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty)
+            };
+            out[0][s] += r * weight;
+            out[1][s] += g * weight;
+            out[2][s] += b * weight;
+        }
+        if (channels & FILL_AORM_ALL) != 0 {
+            let [ao, rough, met, h] = if self.aorm.is_empty() {
+                self.aorm_at(0)
+            } else if exact {
+                self.aorm_at(taps[0])
+            } else {
+                bilinear(taps.map(|i| self.aorm_at(i)), tx, ty)
+            };
+            if (channels & FILL_AO) != 0 { out[3][s] += ao * weight; }
+            if (channels & FILL_ROUGHNESS) != 0 { out[4][s] += rough * weight; }
+            if (channels & FILL_METALLIC) != 0 { out[5][s] += met * weight; }
+            if (channels & FILL_HEIGHT) != 0 { out[6][s] += h * weight; }
+        }
+        if (channels & FILL_EMISSIVE) != 0 {
+            let [er, eg, eb, _] = if self.emissive.is_empty() {
+                self.emissive_at(0)
+            } else if exact {
+                self.emissive_at(taps[0])
+            } else {
+                bilinear(taps.map(|i| self.emissive_at(i)), tx, ty)
+            };
+            out[7][s] += er * weight;
+            out[8][s] += eg * weight;
+            out[9][s] += eb * weight;
+        }
+        if let Some(nrm) = normal {
+            let [nx, ny, nz, _] = if self.normal.is_empty() {
+                PbrTextureSet::DEFAULT_NORMAL
+            } else if exact {
+                self.normal_at(taps[0])
+            } else {
+                bilinear(taps.map(|i| self.normal_at(i)), tx, ty)
+            };
+            nrm[0][s] += nx * weight;
+            nrm[1][s] += ny * weight;
+            nrm[2][s] += nz * weight;
+        }
+    }
+
     /// Bilinear and wrapping, like [`Tex2D::sample_wrap`].
     #[inline]
     fn sample_wrap(&self, u: f32, v: f32) -> [[f32; 4]; 3] {
@@ -770,10 +864,11 @@ impl FillMaps {
     #[inline]
     fn sample(&self, u: f32, v: f32, edge_blend: f32) -> FillTexel {
         match self {
-            Self::Packed(maps) => FillTexel {
-                normal: maps.sample_normal(u, v, edge_blend),
-                ..expand(sample_seamless(u, v, edge_blend, |u, v| maps.sample_wrap(u, v)))
-            },
+            Self::Packed(maps) => {
+                let [base_color, aorm, emissive, normal] =
+                    sample_seamless(u, v, edge_blend, |u, v| maps.sample_all_wrap(u, v));
+                FillTexel { normal, ..expand([base_color, aorm, emissive]) }
+            }
             Self::Float(set) => {
                 let [base_color, metallic, roughness, height, normal, ao, emissive] = sample_seamless(u, v, edge_blend, |su, sv| {
                     [
@@ -1002,8 +1097,10 @@ impl FillSampler<'_> {
 
     /// Whether [`Self::row`] gives the same as [`Self::texel`].
     pub fn runs_on_rows(&self) -> bool {
-        let triplanar = self.place.projection == ProjectionMode::Triplanar && self.place.position.is_some();
-        matches!(self.maps, FillMaps::Packed(_)) && !triplanar
+        let triplanar_edge = self.place.projection == ProjectionMode::Triplanar
+            && self.place.position.is_some()
+            && self.place.edge_blend > 1e-4;
+        matches!(self.maps, FillMaps::Packed(_)) && !triplanar_edge
     }
 
     pub fn has_normal(&self) -> bool {
@@ -1025,6 +1122,12 @@ impl FillSampler<'_> {
         let edge_blend = place.edge_blend;
         let (tw, th) = place.tile;
         let tile_y = if th.is_power_of_two() { y & (th - 1) } else { y % th };
+        if place.projection == ProjectionMode::Triplanar {
+            if let Some(pos) = place.position {
+                self.row_triplanar(maps, pos, y, x0, len, tile_y, channels, out, normal);
+                return;
+            }
+        }
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
         let mut const_v: Option<f32> = None;
         if place.projection == ProjectionMode::Uv {
@@ -1152,6 +1255,101 @@ impl FillSampler<'_> {
             }
         } else {
             maps.sample_lanes(&u, &v, const_v, len, channels, &mut out, has_normal.then_some(normal));
+        }
+        if (channels & FILL_EMISSIVE) != 0 {
+            for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
+                if glow != 0.0 {
+                    lane[..len].iter_mut().for_each(|value| *value += glow);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn row_triplanar(
+        &self,
+        maps: &PackedPbrMaps,
+        pos: &BakedMap,
+        y: usize,
+        x0: usize,
+        len: usize,
+        tile_y: usize,
+        channels: u8,
+        mut out: [&mut Lane; 10],
+        mut normal: [&mut Lane; 3],
+    ) {
+        let place = &self.place;
+        let (tw, th) = place.tile;
+        let inv_tw = 1.0 / tw as f32;
+        let fallback_v = (tile_y as f32 + 0.5) * (1.0 / th as f32);
+        let tw_pow2 = tw.is_power_of_two();
+        let tw_mask = tw.wrapping_sub(1);
+        let row_base = y * place.width + x0;
+        let (mut px, mut py, mut pz, mut pa) = ([0.0f32; SPAN], [0.0f32; SPAN], [0.0f32; SPAN], [0.0f32; SPAN]);
+        pos.lanes3(row_base, &mut px[..len], &mut py[..len], &mut pz[..len]);
+        pos.lane(3, row_base, &mut pa[..len]);
+        let (mut nrx, mut nry, mut nrz) = ([0.5f32; SPAN], [1.0f32; SPAN], [0.5f32; SPAN]);
+        if let Some(wn) = place.world_normal {
+            wn.lanes3(row_base, &mut nrx[..len], &mut nry[..len], &mut nrz[..len]);
+        }
+        let h = place.hardness;
+        let hard_4 = (h - 4.0).abs() < 1e-4;
+        let hard_int = (!hard_4 && (h - h.round()).abs() < 1e-4).then_some(h.round() as i32);
+        let has_normal = (channels & FILL_NORMAL) != 0 && !maps.normal.is_empty();
+        let lut = srgb_to_linear();
+        if (channels & FILL_BASE) != 0 {
+            out[0][..len].fill(0.0);
+            out[1][..len].fill(0.0);
+            out[2][..len].fill(0.0);
+        }
+        if (channels & FILL_AO) != 0 { out[3][..len].fill(0.0); }
+        if (channels & FILL_ROUGHNESS) != 0 { out[4][..len].fill(0.0); }
+        if (channels & FILL_METALLIC) != 0 { out[5][..len].fill(0.0); }
+        if (channels & FILL_HEIGHT) != 0 { out[6][..len].fill(0.0); }
+        if (channels & FILL_EMISSIVE) != 0 {
+            out[7][..len].fill(0.0);
+            out[8][..len].fill(0.0);
+            out[9][..len].fill(0.0);
+        }
+        if has_normal {
+            normal[0][..len].fill(0.0);
+            normal[1][..len].fill(0.0);
+            normal[2][..len].fill(0.0);
+        }
+        let (sin, cos) = place.rotation;
+        let (tiling, off_u, off_v) = (place.tiling, place.offset[0], place.offset[1]);
+        let xform = |u: f32, v: f32| {
+            let (cu, cv) = (u - 0.5, v - 0.5);
+            ((cu * cos - cv * sin) * tiling + 0.5 + off_u, (cu * sin + cv * cos) * tiling + 0.5 + off_v)
+        };
+        for s in 0..len {
+            if pa[s] < 0.5 {
+                let tx = if tw_pow2 { (x0 + s) & tw_mask } else { (x0 + s) % tw };
+                let (su, sv) = xform((tx as f32 + 0.5) * inv_tw, fallback_v);
+                maps.accum_wrap_channels(lut, su, sv, 1.0, s, channels, &mut out, has_normal.then_some(&mut normal));
+                continue;
+            }
+            let n = [nrx[s] * 2.0 - 1.0, nry[s] * 2.0 - 1.0, nrz[s] * 2.0 - 1.0];
+            let weights = if hard_4 {
+                n.map(|c| {
+                    let c2 = c * c;
+                    c2 * c2
+                })
+            } else if let Some(p_int) = hard_int {
+                n.map(|c| c.abs().powi(p_int))
+            } else {
+                n.map(|c| c.abs().powf(h))
+            };
+            let inv = 1.0 / (weights[0] + weights[1] + weights[2]).max(1e-6);
+            let sides = [(pz[s], py[s]), (px[s], pz[s]), (px[s], py[s])];
+            for side in 0..3 {
+                let w = weights[side] * inv;
+                if w <= 0.0 {
+                    continue;
+                }
+                let (su, sv) = xform(sides[side].0, sides[side].1);
+                maps.accum_wrap_channels(lut, su, sv, w, s, channels, &mut out, has_normal.then_some(&mut normal));
+            }
         }
         if (channels & FILL_EMISSIVE) != 0 {
             for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
