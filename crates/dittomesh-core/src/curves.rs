@@ -474,27 +474,38 @@ impl NurbsSurface3D {
             let bv_ref = &bv_nz;
             let grain = if total_v >= 4096 { 4 } else { sv + 1 };
             parallel_for(sv + 1, grain, |j0, j1| {
+                let mut row_cp = vec![[0.0f32; 4]; nu];
                 for j in j0..j1 {
                     let v = j as f32 * inv_sv;
                     let bv = &bv_ref[j];
                     let base = j * row_len;
                     let v_row = unsafe { std::slice::from_raw_parts_mut((v_addr as *mut [f32; 3]).add(base), row_len) };
                     let uv_row = unsafe { std::slice::from_raw_parts_mut((uv_addr as *mut [f32; 2]).add(base), row_len) };
+                    // Pre-contract along V once per row, turning O(deg_u * deg_v) per point into O(deg_u).
+                    row_cp.fill([0.0; 4]);
+                    for &(cj, bv_j) in bv {
+                        let row_off = cj * nu;
+                        for ci in 0..nu {
+                            let cp = grid[row_off + ci];
+                            let w = bv_j * cp[3].max(1e-6);
+                            let dst = &mut row_cp[ci];
+                            dst[0] += cp[0] * w;
+                            dst[1] += cp[1] * w;
+                            dst[2] += cp[2] * w;
+                            dst[3] += w;
+                        }
+                    }
                     for i in 0..=su {
                         let u = i as f32 * inv_su;
                         let bu = &bu_ref[i];
                         let mut num = [0.0f32; 3];
                         let mut den = 0.0f32;
-                        for &(cj, bv_j) in bv {
-                            let row_off = cj * nu;
-                            for &(ci, bu_i) in bu {
-                                let cp = grid[row_off + ci];
-                                let w = bu_i * bv_j * cp[3].max(1e-6);
-                                num[0] += cp[0] * w;
-                                num[1] += cp[1] * w;
-                                num[2] += cp[2] * w;
-                                den += w;
-                            }
+                        for &(ci, bu_i) in bu {
+                            let rc = row_cp[ci];
+                            num[0] += rc[0] * bu_i;
+                            num[1] += rc[1] * bu_i;
+                            num[2] += rc[2] * bu_i;
+                            den += rc[3] * bu_i;
                         }
                         v_row[i] = if den > 1e-9 {
                             let inv = 1.0 / den;
@@ -723,19 +734,32 @@ impl MetaballField {
                             if dz2 * inv_r2 >= 1.0 {
                                 continue;
                             }
+                            let sign = if negative { -1.0f32 } else { 1.0f32 };
+                            let quad_stiff = (stiffness.max(1.0) - 2.0).abs() < 1e-6;
+                            let x_base = bmin[0] - center[0];
                             for y in b.y0..=b.y1 {
                                 let dy = (bmin[1] + y as f32 * vs) - center[1];
                                 let dyz2 = dy * dy + dz2;
                                 if dyz2 * inv_r2 >= 1.0 {
                                     continue;
                                 }
-                                let row = y * nx;
-                                for x in b.x0..=b.x1 {
-                                    let dx = (bmin[0] + x as f32 * vs) - center[0];
-                                    let d2_norm = (dx * dx + dyz2) * inv_r2;
-                                    if d2_norm < 1.0 {
-                                        let w = wyvill_weight(d2_norm, stiffness);
-                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                let row = &mut slab[y * nx..];
+                                if quad_stiff {
+                                    for x in b.x0..=b.x1 {
+                                        let dx = x_base + x as f32 * vs;
+                                        let d2_norm = (dx * dx + dyz2) * inv_r2;
+                                        if d2_norm < 1.0 {
+                                            let om = 1.0 - d2_norm;
+                                            row[x] += sign * (om * om);
+                                        }
+                                    }
+                                } else {
+                                    for x in b.x0..=b.x1 {
+                                        let dx = x_base + x as f32 * vs;
+                                        let d2_norm = (dx * dx + dyz2) * inv_r2;
+                                        if d2_norm < 1.0 {
+                                            row[x] += sign * wyvill_weight(d2_norm, stiffness);
+                                        }
                                     }
                                 }
                             }
@@ -746,22 +770,39 @@ impl MetaballField {
                             let inv_r2 = 1.0 / (4.0 * radius * radius);
                             let apz = pz - a[2];
                             let apz_abz = apz * ab[2];
+                            let sign = if negative { -1.0f32 } else { 1.0f32 };
+                            let quad_stiff = (stiffness.max(1.0) - 2.0).abs() < 1e-6;
                             for y in b.y0..=b.y1 {
                                 let py = bmin[1] + y as f32 * vs;
                                 let apy = py - a[1];
                                 let apyz_ab = apy * ab[1] + apz_abz;
-                                let row = y * nx;
-                                for x in b.x0..=b.x1 {
-                                    let px = bmin[0] + x as f32 * vs;
-                                    let apx = px - a[0];
-                                    let t = ((apx * ab[0] + apyz_ab) * inv_ab2).clamp(0.0, 1.0);
-                                    let dx = px - (a[0] + ab[0] * t);
-                                    let dy = py - (a[1] + ab[1] * t);
-                                    let dz = pz - (a[2] + ab[2] * t);
-                                    let d2_norm = (dx * dx + dy * dy + dz * dz) * inv_r2;
-                                    if d2_norm < 1.0 {
-                                        let w = wyvill_weight(d2_norm, stiffness);
-                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                let row = &mut slab[y * nx..];
+                                if quad_stiff {
+                                    for x in b.x0..=b.x1 {
+                                        let px = bmin[0] + x as f32 * vs;
+                                        let apx = px - a[0];
+                                        let t = ((apx * ab[0] + apyz_ab) * inv_ab2).clamp(0.0, 1.0);
+                                        let dx = px - (a[0] + ab[0] * t);
+                                        let dy = py - (a[1] + ab[1] * t);
+                                        let dz = pz - (a[2] + ab[2] * t);
+                                        let d2_norm = (dx * dx + dy * dy + dz * dz) * inv_r2;
+                                        if d2_norm < 1.0 {
+                                            let om = 1.0 - d2_norm;
+                                            row[x] += sign * (om * om);
+                                        }
+                                    }
+                                } else {
+                                    for x in b.x0..=b.x1 {
+                                        let px = bmin[0] + x as f32 * vs;
+                                        let apx = px - a[0];
+                                        let t = ((apx * ab[0] + apyz_ab) * inv_ab2).clamp(0.0, 1.0);
+                                        let dx = px - (a[0] + ab[0] * t);
+                                        let dy = py - (a[1] + ab[1] * t);
+                                        let dz = pz - (a[2] + ab[2] * t);
+                                        let d2_norm = (dx * dx + dy * dy + dz * dz) * inv_r2;
+                                        if d2_norm < 1.0 {
+                                            row[x] += sign * wyvill_weight(d2_norm, stiffness);
+                                        }
                                     }
                                 }
                             }
@@ -775,19 +816,32 @@ impl MetaballField {
                             if nz2 >= 1.0 {
                                 continue;
                             }
+                            let sign = if negative { -1.0f32 } else { 1.0f32 };
+                            let quad_stiff = (stiffness.max(1.0) - 2.0).abs() < 1e-6;
+                            let x_base = bmin[0] - center[0];
                             for y in b.y0..=b.y1 {
                                 let ny_n = ((bmin[1] + y as f32 * vs) - center[1]) * inv_ry;
                                 let nyz2 = ny_n * ny_n + nz2;
                                 if nyz2 >= 1.0 {
                                     continue;
                                 }
-                                let row = y * nx;
-                                for x in b.x0..=b.x1 {
-                                    let nx_n = ((bmin[0] + x as f32 * vs) - center[0]) * inv_rx;
-                                    let d2_norm = nx_n * nx_n + nyz2;
-                                    if d2_norm < 1.0 {
-                                        let w = wyvill_weight(d2_norm, stiffness);
-                                        if negative { slab[row + x] -= w; } else { slab[row + x] += w; }
+                                let row = &mut slab[y * nx..];
+                                if quad_stiff {
+                                    for x in b.x0..=b.x1 {
+                                        let nx_n = (x_base + x as f32 * vs) * inv_rx;
+                                        let d2_norm = nx_n * nx_n + nyz2;
+                                        if d2_norm < 1.0 {
+                                            let om = 1.0 - d2_norm;
+                                            row[x] += sign * (om * om);
+                                        }
+                                    }
+                                } else {
+                                    for x in b.x0..=b.x1 {
+                                        let nx_n = (x_base + x as f32 * vs) * inv_rx;
+                                        let d2_norm = nx_n * nx_n + nyz2;
+                                        if d2_norm < 1.0 {
+                                            row[x] += sign * wyvill_weight(d2_norm, stiffness);
+                                        }
                                     }
                                 }
                             }
@@ -915,57 +969,66 @@ impl MetaballField {
             }
         }
 
-        // Emit dual quads for every interior grid edge with a sign flip!
-        let mut offsets = vec![0u32];
-        let mut flat = Vec::new();
-        let mut push_quad = |a: u32, b: u32, c: u32, d: u32, flip: bool| {
-            if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX { return; }
-            if flip {
-                flat.extend_from_slice(&[a, d, c, b]);
-            } else {
-                flat.extend_from_slice(&[a, b, c, d]);
-            }
-            offsets.push(flat.len() as u32);
-        };
-
-        for z in 1..(nz - 1) {
-            let z_base = z * slice_len;
-            for y in 1..(ny - 1) {
-                let row = z_base + y * nx;
-                for x in 1..(nx - 1) {
-                    let i = row + x;
-                    let v0 = field[i] > 0.0;
-                    // +X edge
-                    if v0 != (field[i + 1] > 0.0) {
-                        push_quad(
-                            cell_vert[i - nx - slice_len],
-                            cell_vert[i - slice_len],
-                            cell_vert[i],
-                            cell_vert[i - nx],
-                            !v0,
-                        );
+        // Emit dual quads in parallel across interior Z slabs (exact deterministic (z, y, x) order).
+        let z_interior = nz.saturating_sub(2);
+        let mut slab_quads: Vec<Vec<[u32; 4]>> = (0..z_interior).map(|_| Vec::new()).collect();
+        let sq_addr = slab_quads.as_mut_ptr() as usize;
+        let cv_ref = &cell_vert;
+        parallel_for(z_interior, 2, |zs, ze| {
+            for zi in zs..ze {
+                let z = zi + 1;
+                let out = unsafe { &mut *(sq_addr as *mut Vec<[u32; 4]>).add(zi) };
+                let z_base = z * slice_len;
+                let mut emit = |a: u32, b: u32, c: u32, d: u32, flip: bool| {
+                    if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
+                        return;
                     }
-                    // +Y edge
-                    if v0 != (field[i + nx] > 0.0) {
-                        push_quad(
-                            cell_vert[i - 1 - slice_len],
-                            cell_vert[i - 1],
-                            cell_vert[i],
-                            cell_vert[i - slice_len],
-                            !v0,
-                        );
-                    }
-                    // +Z edge
-                    if v0 != (field[i + slice_len] > 0.0) {
-                        push_quad(
-                            cell_vert[i - 1 - nx],
-                            cell_vert[i - nx],
-                            cell_vert[i],
-                            cell_vert[i - 1],
-                            !v0,
-                        );
+                    out.push(if flip { [a, d, c, b] } else { [a, b, c, d] });
+                };
+                for y in 1..(ny - 1) {
+                    let row = z_base + y * nx;
+                    for x in 1..(nx - 1) {
+                        let i = row + x;
+                        let v0 = field_ref[i] > 0.0;
+                        if v0 != (field_ref[i + 1] > 0.0) {
+                            emit(
+                                cv_ref[i - nx - slice_len],
+                                cv_ref[i - slice_len],
+                                cv_ref[i],
+                                cv_ref[i - nx],
+                                !v0,
+                            );
+                        }
+                        if v0 != (field_ref[i + nx] > 0.0) {
+                            emit(
+                                cv_ref[i - 1 - slice_len],
+                                cv_ref[i - 1],
+                                cv_ref[i],
+                                cv_ref[i - slice_len],
+                                !v0,
+                            );
+                        }
+                        if v0 != (field_ref[i + slice_len] > 0.0) {
+                            emit(
+                                cv_ref[i - 1 - nx],
+                                cv_ref[i - nx],
+                                cv_ref[i],
+                                cv_ref[i - 1],
+                                !v0,
+                            );
+                        }
                     }
                 }
+            }
+        });
+        let total_quads: usize = slab_quads.iter().map(|s| s.len()).sum();
+        let mut offsets = Vec::with_capacity(total_quads + 1);
+        offsets.push(0u32);
+        let mut flat = Vec::with_capacity(total_quads * 4);
+        for slab in slab_quads {
+            for q in slab {
+                flat.extend_from_slice(&q);
+                offsets.push(flat.len() as u32);
             }
         }
 

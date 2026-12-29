@@ -183,18 +183,25 @@ fn emit_axis(axis: usize, p: &[[f64; 3]; 3], lo: [i32; 3], hi: [i32; 3], tri: u3
     let (xmin, xmax) = (xa.min(xb).min(xc), xa.max(xb).max(xc));
     let tri_packed = (tri << 1) | u32::from(!ccw);
     let narrow_u = hi[ua] - lo[ua] >= 8;
-    let clip_edges = [(au, av, bu, bv), (bu, bv, cu, cv), (cu, cv, au, av)];
+    let clip_edges = if narrow_u {
+        [(au, av, bu, bv), (bu, bv, cu, cv), (cu, cv, au, av)].map(|(p0u, p0v, p1u, p1v)| {
+            let slope = if p0v == p1v { 0.0 } else { (p1u - p0u) / (p1v - p0v) };
+            (p0u, p0v, p1u, p1v, slope)
+        })
+    } else {
+        [(0.0, 0.0, 0.0, 0.0, 0.0); 3]
+    };
     for iv in lo[va]..=hi[va] {
         let pv = iv as f64 * h;
         let (iu_lo, iu_hi) = if narrow_u {
             let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
-            for (p0u, p0v, p1u, p1v) in clip_edges {
+            for (p0u, p0v, p1u, p1v, slope) in clip_edges {
                 if (p0v <= pv && pv <= p1v) || (p1v <= pv && pv <= p0v) {
                     if p0v == p1v {
                         u_min = u_min.min(p0u.min(p1u));
                         u_max = u_max.max(p0u.max(p1u));
                     } else {
-                        let u = p0u + (pv - p0v) * ((p1u - p0u) / (p1v - p0v));
+                        let u = p0u + (pv - p0v) * slope;
                         u_min = u_min.min(u);
                         u_max = u_max.max(u);
                     }

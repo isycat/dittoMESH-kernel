@@ -467,13 +467,28 @@ impl HalfEdgeMesh {
                     *ev1.add(eid) = (k & 0xFFFF_FFFF) as u32;
                     *ehe.add(eid) = first_h;
                     let run_len = j - i;
-                    for r in 0..run_len {
-                        let cur_h = (*sp.add(i + r)).1;
-                        let nxt_h = (*sp.add(i + (r + 1) % run_len)).1;
-                        let prv_h = (*sp.add(i + (r + run_len - 1) % run_len)).1;
-                        *hee.add(cur_h as usize) = eid as u32;
-                        *hrn.add(cur_h as usize) = nxt_h;
-                        *hrp.add(cur_h as usize) = prv_h;
+                    if run_len == 2 {
+                        let h0 = first_h;
+                        let h1 = (*sp.add(i + 1)).1;
+                        *hee.add(h0 as usize) = eid as u32;
+                        *hrn.add(h0 as usize) = h1;
+                        *hrp.add(h0 as usize) = h1;
+                        *hee.add(h1 as usize) = eid as u32;
+                        *hrn.add(h1 as usize) = h0;
+                        *hrp.add(h1 as usize) = h0;
+                    } else if run_len == 1 {
+                        *hee.add(first_h as usize) = eid as u32;
+                        *hrn.add(first_h as usize) = first_h;
+                        *hrp.add(first_h as usize) = first_h;
+                    } else {
+                        for r in 0..run_len {
+                            let cur_h = (*sp.add(i + r)).1;
+                            let nxt_h = (*sp.add(i + if r + 1 == run_len { 0 } else { r + 1 })).1;
+                            let prv_h = (*sp.add(i + if r == 0 { run_len - 1 } else { r - 1 })).1;
+                            *hee.add(cur_h as usize) = eid as u32;
+                            *hrn.add(cur_h as usize) = nxt_h;
+                            *hrp.add(cur_h as usize) = prv_h;
+                        }
                     }
                     eid += 1;
                     i = j;
@@ -981,7 +996,43 @@ impl HalfEdgeMesh {
     /// Triangulates all live faces (triangles, shortest-diagonal quads, ear-clipped n-gons via Zig)
     /// into `geom.tri_indices` and `geom.tri_to_face`.
     pub fn extract_triangles(&self, geom: &mut GeometryStore) {
+        let slots = self.total_face_slots();
         let needs_face_normals = self.face_vert_count.iter().any(|&k| k > 3);
+        if !needs_face_normals && slots > 0 && self.face_alive.count_ones() == slots && self.face_vert_count.iter().all(|&k| k == 3) {
+            let tri_len = slots * 3;
+            let mut tri_indices = uninit_vec::<u32>(tri_len);
+            let mut tri_to_face = uninit_vec::<u32>(slots);
+            let ti_p = tri_indices.as_mut_ptr() as usize;
+            let tf_p = tri_to_face.as_mut_ptr() as usize;
+            let ff = &self.face_first_he;
+            let ho = &self.he_origin;
+            let hn = &self.he_next;
+            let valid = std::sync::atomic::AtomicBool::new(true);
+            parallel_for(slots, 8192, |s, e| unsafe {
+                let ti = ti_p as *mut u32;
+                let tf = tf_p as *mut u32;
+                for fi in s..e {
+                    let h0 = ff[fi];
+                    let h1 = if h0 != NONE { hn[h0 as usize] } else { NONE };
+                    let h2 = if h1 != NONE { hn[h1 as usize] } else { NONE };
+                    if h2 == NONE || hn[h2 as usize] != h0 {
+                        valid.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    let base = fi * 3;
+                    *ti.add(base) = ho[h0 as usize];
+                    *ti.add(base + 1) = ho[h1 as usize];
+                    *ti.add(base + 2) = ho[h2 as usize];
+                    *tf.add(fi) = fi as u32;
+                }
+            });
+            if valid.load(std::sync::atomic::Ordering::Relaxed) {
+                geom.tri_indices = tri_indices;
+                geom.tri_to_face = tri_to_face;
+                geom.invalidate_adjacency();
+                return;
+            }
+        }
         let (_, _, _, fnx, fny, fnz) = if needs_face_normals {
             self.compute_face_centroids_normals(geom)
         } else {
@@ -992,7 +1043,6 @@ impl HalfEdgeMesh {
 
         // Every chunk of faces makes its own list, and the lists are joined in order.
         const FACES: usize = 1 << 12;
-        let slots = self.total_face_slots();
         let parts: Vec<std::sync::OnceLock<(Vec<u32>, Vec<u32>)>> = std::iter::repeat_with(Default::default).take(slots.div_ceil(FACES)).collect();
         {
             let geom = &*geom;
@@ -1003,6 +1053,20 @@ impl HalfEdgeMesh {
                     let mut tris: Vec<u32> = Vec::with_capacity(FACES * 6);
                     let mut faces: Vec<u32> = Vec::with_capacity(FACES * 2);
                     for fi in (chunk * FACES..((chunk + 1) * FACES).min(slots)).filter(|&f| self.face_alive.get(f)) {
+                        if self.face_vert_count[fi] == 3 {
+                            let h0 = self.face_first_he[fi];
+                            if h0 != NONE {
+                                let h1 = self.he_next[h0 as usize];
+                                let h2 = if h1 != NONE { self.he_next[h1 as usize] } else { NONE };
+                                if h2 != NONE && self.he_next[h2 as usize] == h0 {
+                                    tris.push(self.he_origin[h0 as usize]);
+                                    tris.push(self.he_origin[h1 as usize]);
+                                    tris.push(self.he_origin[h2 as usize]);
+                                    faces.push(fi as u32);
+                                    continue;
+                                }
+                            }
+                        }
                         self.face_vertices(fi as u32, &mut poly);
                         let k = poly.len();
                         if k < 3 {
@@ -1221,21 +1285,34 @@ fn triangulate_ngon_orthonormal(geom: &GeometryStore, poly: &[u32], normal: [f32
         if cross <= 1e-10 {
             return Ear::Flat;
         }
+        let abx = b[0] - a[0];
+        let aby = b[1] - a[1];
+        let bcx = c[0] - b[0];
+        let bcy = c[1] - b[1];
+        let cax = a[0] - c[0];
+        let cay = a[1] - c[1];
+        let min_x = a[0].min(b[0]).min(c[0]) - 1e-6;
+        let max_x = a[0].max(b[0]).max(c[0]) + 1e-6;
+        let min_y = a[1].min(b[1]).min(c[1]) - 1e-6;
+        let max_y = a[1].max(b[1]).max(c[1]) + 1e-6;
         for &oj in ring {
             if oj == prev || oj == curr || oj == next {
                 continue;
             }
             let p = pts[oj];
-            let c0 = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) * orient;
-            let c1 = ((c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0])) * orient;
-            let c2 = ((a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0])) * orient;
+            if p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y {
+                continue;
+            }
+            let c0 = (abx * (p[1] - a[1]) - aby * (p[0] - a[0])) * orient;
+            let c1 = (bcx * (p[1] - b[1]) - bcy * (p[0] - b[0])) * orient;
+            let c2 = (cax * (p[1] - c[1]) - cay * (p[0] - c[0])) * orient;
             if c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7 {
                 return Ear::Blocked(oj);
             }
         }
-        let ab = (b[0] - a[0]).hypot(b[1] - a[1]);
-        let bc = (c[0] - b[0]).hypot(c[1] - b[1]);
-        let ca = (a[0] - c[0]).hypot(a[1] - c[1]);
+        let ab = (abx * abx + aby * aby).sqrt();
+        let bc = (bcx * bcx + bcy * bcy).sqrt();
+        let ca = (cax * cax + cay * cay).sqrt();
         Ear::Score(cross / ((ab + bc + ca).powi(2) + 1e-12))
     };
 
