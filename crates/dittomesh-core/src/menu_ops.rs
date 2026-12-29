@@ -110,34 +110,63 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-12 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, 1.0, 0.0] }
 }
 
-/// Puts a mesh of these polygons in place of the old one. The faces of `carry` are numbered as `polys`.
-fn rebuild_mesh_from_polys(mesh: &mut Mesh, verts: Vec<[f32; 3]>, polys: Vec<Vec<u32>>, carry: Carry) -> EditResult {
+/// Puts a mesh of flat polygons (`offsets` + `corners`, each with >= 3 vertices) in place of the old one.
+/// The faces of `carry` are numbered as `0..(offsets.len() - 1)`.
+fn rebuild_mesh_from_flat_polys(
+    mesh: &mut Mesh,
+    verts: Vec<[f32; 3]>,
+    offsets: Vec<u32>,
+    corners: Vec<u32>,
+    carry: Carry,
+) -> EditResult {
     let topo = mesh.topo.as_mut().expect("the caller has built the topology");
-    let res = edit_b5::rebuild_from_polys(&mut mesh.geom, topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty, verts, polys, carry);
+    let res = edit_b5::rebuild_from_flat_polys(
+        &mut mesh.geom,
+        topo,
+        &mut mesh.attrs,
+        &mut mesh.pbvh,
+        &mut mesh.dirty,
+        verts,
+        offsets,
+        corners,
+        carry,
+    );
     mesh.ray_bvh.invalidate();
     res
 }
 
-fn extract_live_polygons(topo: &HalfEdgeMesh) -> Vec<(u32, Vec<u32>)> {
-    let mut out = Vec::new();
+/// Extracts all live polygons (>= 3 corners) into flat `(faces, offsets, corners)` buffers with zero per-face heap allocs.
+fn extract_live_polygons_flat(topo: &HalfEdgeMesh) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let live_fc = topo.live_face_count();
+    let mut faces = Vec::with_capacity(live_fc);
+    let mut offsets = Vec::with_capacity(live_fc + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 4);
+    let mut ring = Vec::with_capacity(8);
     for f in topo.face_alive.iter_ones() {
         let fu = f as usize;
         let start = topo.face_first_he[fu];
-        if start == NONE { continue; }
-        let mut verts = Vec::new();
+        if start == NONE {
+            continue;
+        }
+        ring.clear();
         let mut cur = start;
         let mut guard = 0usize;
         loop {
-            verts.push(topo.he_origin[cur as usize]);
+            ring.push(topo.he_origin[cur as usize]);
             cur = topo.he_next[cur as usize];
             guard += 1;
-            if cur == start || cur == NONE || guard > 512 { break; }
+            if cur == start || cur == NONE || guard > 512 {
+                break;
+            }
         }
-        if verts.len() >= 3 {
-            out.push((f, verts));
+        if ring.len() >= 3 {
+            faces.push(f);
+            corners.extend_from_slice(&ring);
+            offsets.push(corners.len() as u32);
         }
     }
-    out
+    (faces, offsets, corners)
 }
 
 // ============================================================================
@@ -613,11 +642,11 @@ pub fn shade_auto_smooth(mesh: &mut Mesh, angle_rad: f32) -> u32 {
 pub fn delete_loose(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
     let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
+    let (faces, offsets, mut corners) = extract_live_polygons_flat(mesh.topo.as_ref().unwrap());
     let mut used = vec![false; mesh.geom.vertex_count()];
-    for (_, p) in &polys {
-        for &v in p {
-            if (v as usize) < used.len() { used[v as usize] = true; }
+    for &v in &corners {
+        if (v as usize) < used.len() {
+            used[v as usize] = true;
         }
     }
     let mut remap = vec![u32::MAX; mesh.geom.vertex_count()];
@@ -631,12 +660,11 @@ pub fn delete_loose(mesh: &mut Mesh) -> EditResult {
         }
     }
     carry.keep_verts(&kept);
-    carry.faces_from(polys.iter().map(|&(f, _)| f).collect());
-    let new_polys: Vec<Vec<u32>> = polys
-        .into_iter()
-        .map(|(_, p)| p.into_iter().map(|v| remap[v as usize]).collect())
-        .collect();
-    rebuild_mesh_from_polys(mesh, new_verts, new_polys, carry)
+    carry.faces_from(faces);
+    for v in &mut corners {
+        *v = remap[*v as usize];
+    }
+    rebuild_mesh_from_flat_polys(mesh, new_verts, offsets, corners, carry)
 }
 
 /// **Mesh → Clean Up → Make Planar Faces**: iteratively projects non-planar quad/n-gon vertices
@@ -1004,42 +1032,40 @@ pub fn snap_to_symmetry_with_symmetry(
 pub fn split_selection(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
     let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
+    let (faces, offsets, mut corners) = extract_live_polygons_flat(mesh.topo.as_ref().unwrap());
     let mut verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
         .collect();
     let mut used_unsel = vec![false; verts.len()];
-    for (fid, p) in &polys {
-        if !mesh.attrs.face_select.get(*fid as usize) {
-            for &v in p { used_unsel[v as usize] = true; }
+    for (pi, &fid) in faces.iter().enumerate() {
+        if !mesh.attrs.face_select.get(fid as usize) {
+            let s = offsets[pi] as usize;
+            let e = offsets[pi + 1] as usize;
+            for &v in &corners[s..e] {
+                used_unsel[v as usize] = true;
+            }
         }
     }
     let mut dup_map: DetHashMap<u32, u32> = DetHashMap::default();
-    let mut new_polys = Vec::with_capacity(polys.len());
-    carry.faces_from(polys.iter().map(|&(f, _)| f).collect());
-    for (fid, p) in polys {
+    for (pi, &fid) in faces.iter().enumerate() {
         if mesh.attrs.face_select.get(fid as usize) {
-            let np = p
-                .into_iter()
-                .map(|v| {
-                    if used_unsel[v as usize] {
-                        *dup_map.entry(v).or_insert_with(|| {
-                            let id = verts.len() as u32;
-                            verts.push(verts[v as usize]);
-                            carry.vert(id, &[(v, 1.0)]);
-                            id
-                        })
-                    } else {
-                        v
-                    }
-                })
-                .collect();
-            new_polys.push(np);
-        } else {
-            new_polys.push(p);
+            let s = offsets[pi] as usize;
+            let e = offsets[pi + 1] as usize;
+            for v in &mut corners[s..e] {
+                if used_unsel[*v as usize] {
+                    let old_v = *v;
+                    *v = *dup_map.entry(old_v).or_insert_with(|| {
+                        let id = verts.len() as u32;
+                        verts.push(verts[old_v as usize]);
+                        carry.vert(id, &[(old_v, 1.0)]);
+                        id
+                    });
+                }
+            }
         }
     }
-    rebuild_mesh_from_polys(mesh, verts, new_polys, carry)
+    carry.faces_from(faces);
+    rebuild_mesh_from_flat_polys(mesh, verts, offsets, corners, carry)
 }
 
 /// **Mesh → Separate → By Loose Parts**: splits disconnected topological shells into individual `Mesh` objects!
@@ -1190,12 +1216,36 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
         .collect();
     verts[keep] = target;
 
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
-    let mut new_polys = Vec::with_capacity(polys.len());
-    let mut from = Vec::with_capacity(polys.len());
-    for (f, p) in polys {
-        let mut cleaned = Vec::with_capacity(p.len());
-        for v in p {
+    let topo = mesh.topo.as_ref().unwrap();
+    let live_fc = topo.live_face_count();
+    let mut offsets = Vec::with_capacity(live_fc + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 4);
+    let mut from = Vec::with_capacity(live_fc);
+    let mut ring = Vec::with_capacity(8);
+    let mut cleaned = Vec::with_capacity(8);
+    let mut uniq = Vec::with_capacity(8);
+    for f in topo.face_alive.iter_ones() {
+        let start = topo.face_first_he[f as usize];
+        if start == NONE {
+            continue;
+        }
+        ring.clear();
+        let mut cur = start;
+        let mut guard = 0usize;
+        loop {
+            ring.push(topo.he_origin[cur as usize]);
+            cur = topo.he_next[cur as usize];
+            guard += 1;
+            if cur == start || cur == NONE || guard > 512 {
+                break;
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        cleaned.clear();
+        for &v in &ring {
             let rv = if vert_select.get(v as usize) { keep_u32 } else { v };
             if cleaned.last().copied() != Some(rv) {
                 cleaned.push(rv);
@@ -1205,12 +1255,15 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
             cleaned.pop();
         }
         // Remove duplicate vertices inside same face
-        let mut uniq = Vec::with_capacity(cleaned.len());
-        for v in cleaned {
-            if !uniq.contains(&v) { uniq.push(v); }
+        uniq.clear();
+        for &v in &cleaned {
+            if !uniq.contains(&v) {
+                uniq.push(v);
+            }
         }
         if uniq.len() >= 3 {
-            new_polys.push(uniq);
+            corners.extend_from_slice(&uniq);
+            offsets.push(corners.len() as u32);
             from.push(f);
         }
     }
@@ -1228,11 +1281,10 @@ pub fn merge_selected_at_point(mesh: &mut Mesh, target: [f32; 3]) -> EditResult 
     carry.keep_verts(&kept);
     carry.weld((0..verts.len()).map(|v| remap[if vert_select.get(v) { keep } else { v }]).collect());
     carry.faces_from(from);
-    let remapped_polys: Vec<Vec<u32>> = new_polys
-        .into_iter()
-        .map(|p| p.into_iter().map(|v| remap[v as usize]).collect())
-        .collect();
-    rebuild_mesh_from_polys(mesh, compact_v, remapped_polys, carry)
+    for v in &mut corners {
+        *v = remap[*v as usize];
+    }
+    rebuild_mesh_from_flat_polys(mesh, compact_v, offsets, corners, carry)
 }
 
 /// **Mesh → Merge (`M`) → At Center**: collapses all selected vertices to their average centroid!
@@ -1662,16 +1714,38 @@ pub fn extrude_selected_vertices(mesh: &mut Mesh, offset: [f32; 3]) -> EditResul
 pub fn connect_vertex_pairs(mesh: &mut Mesh) -> EditResult {
     mesh.ensure_topology();
     let mut carry = Carry::new(&mesh.geom, mesh.topo.as_ref(), &mesh.attrs);
-    let polys = extract_live_polygons(mesh.topo.as_ref().unwrap());
     let verts: Vec<[f32; 3]> = (0..mesh.geom.vertex_count())
         .map(|v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
         .collect();
-    let mut new_polys = Vec::with_capacity(polys.len() + 8);
-    let mut from = Vec::with_capacity(polys.len() + 8);
-    for (f, p) in polys {
+    let topo = mesh.topo.as_ref().unwrap();
+    let live_fc = topo.live_face_count();
+    let mut offsets = Vec::with_capacity(live_fc + 9);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 4 + 32);
+    let mut from = Vec::with_capacity(live_fc + 8);
+    let mut ring = Vec::with_capacity(8);
+    for f in topo.face_alive.iter_ones() {
+        let start = topo.face_first_he[f as usize];
+        if start == NONE {
+            continue;
+        }
+        ring.clear();
+        let mut cur = start;
+        let mut guard = 0usize;
+        loop {
+            ring.push(topo.he_origin[cur as usize]);
+            cur = topo.he_next[cur as usize];
+            guard += 1;
+            if cur == start || cur == NONE || guard > 512 {
+                break;
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
         let mut sel_cnt = 0usize;
         let (mut i0, mut i1) = (0usize, 0usize);
-        for (i, &v) in p.iter().enumerate() {
+        for (i, &v) in ring.iter().enumerate() {
             if mesh.attrs.vert_select.get(v as usize) {
                 if sel_cnt == 0 {
                     i0 = i;
@@ -1685,25 +1759,24 @@ pub fn connect_vertex_pairs(mesh: &mut Mesh) -> EditResult {
             }
         }
         if sel_cnt == 2 {
-            let n = p.len();
+            let n = ring.len();
             let adj = (i1 == i0 + 1) || (i0 == 0 && i1 == n - 1);
             if !adj {
-                let mut f1 = Vec::with_capacity(i1 - i0 + 1);
-                f1.extend_from_slice(&p[i0..=i1]);
-                let mut f2 = Vec::with_capacity((n - i1) + i0 + 1);
-                f2.extend_from_slice(&p[i1..n]);
-                f2.extend_from_slice(&p[0..=i0]);
-                new_polys.push(f1);
-                new_polys.push(f2);
+                corners.extend_from_slice(&ring[i0..=i1]);
+                offsets.push(corners.len() as u32);
+                corners.extend_from_slice(&ring[i1..n]);
+                corners.extend_from_slice(&ring[0..=i0]);
+                offsets.push(corners.len() as u32);
                 from.extend([f, f]);
                 continue;
             }
         }
-        new_polys.push(p);
+        corners.extend_from_slice(&ring);
+        offsets.push(corners.len() as u32);
         from.push(f);
     }
     carry.faces_from(from);
-    rebuild_mesh_from_polys(mesh, verts, new_polys, carry)
+    rebuild_mesh_from_flat_polys(mesh, verts, offsets, corners, carry)
 }
 
 /// **Vertex → Blend From Shape**: blends selected (or all) vertex positions toward Shape Key `key_index` by `factor`!
@@ -1985,12 +2058,17 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
         let topo = mesh.topo.as_ref().unwrap();
         let mut carry = Carry::new(&mesh.geom, Some(topo), &mesh.attrs);
         let vc = topo.vert_count;
-        let polys = extract_live_polygons(topo);
+        let (faces, p_off, p_corners) = extract_live_polygons_flat(topo);
+        let poly_count = faces.len();
         // Flat CSR vertex->quad incidence (zero per-vertex Vec allocs); BFS derives quad-edge neighbors directly.
         let mut q_off = vec![0u32; vc + 1];
-        for (_, p) in &polys {
-            if p.len() != 4 { continue; }
-            for &u in p {
+        for pi in 0..poly_count {
+            let s = p_off[pi] as usize;
+            let e = p_off[pi + 1] as usize;
+            if e - s != 4 {
+                continue;
+            }
+            for &u in &p_corners[s..e] {
                 q_off[u as usize + 1] += 1;
             }
         }
@@ -1999,9 +2077,13 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
         }
         let mut q_idx = vec![0usize; q_off[vc] as usize];
         let mut q_cur = q_off[..vc].to_vec();
-        for (pi, (_, p)) in polys.iter().enumerate() {
-            if p.len() != 4 { continue; }
-            for &u in p {
+        for pi in 0..poly_count {
+            let s = p_off[pi] as usize;
+            let e = p_off[pi + 1] as usize;
+            if e - s != 4 {
+                continue;
+            }
+            for &u in &p_corners[s..e] {
                 let slot = q_cur[u as usize] as usize;
                 q_idx[slot] = pi;
                 q_cur[u as usize] += 1;
@@ -2021,7 +2103,7 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 h += 1;
                 let nc = 1 - color[u];
                 for &pi in &q_idx[q_off[u] as usize..q_off[u + 1] as usize] {
-                    let p = &polys[pi].1;
+                    let p = &p_corners[p_off[pi] as usize..p_off[pi + 1] as usize];
                     if let Some(pos) = p.iter().position(|&x| x as usize == u) {
                         for nb in [p[(pos + 3) & 3] as usize, p[(pos + 1) & 3] as usize] {
                             if color[nb] == -1 {
@@ -2033,9 +2115,11 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 }
             }
         }
-        let mut consumed = vec![false; polys.len()];
-        let mut from = Vec::with_capacity(polys.len() / 2);
-        let mut new_polys: Vec<Vec<u32>> = Vec::with_capacity(polys.len() / 2);
+        let mut consumed = vec![false; poly_count];
+        let mut from = Vec::with_capacity(poly_count / 2 + 4);
+        let mut new_offsets = Vec::with_capacity(poly_count / 2 + 5);
+        new_offsets.push(0u32);
+        let mut new_corners = Vec::with_capacity(p_corners.len() / 2 + 16);
         for v in 0..vc {
             let v_qs = &q_idx[q_off[v] as usize..q_off[v + 1] as usize];
             if color[v] != 1 || v_qs.len() != 4 { continue; }
@@ -2044,7 +2128,7 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             let mut ring_edges = [(0u32, 0u32); 4];
             let mut valid = true;
             for (ei, &pi) in v_qs.iter().enumerate() {
-                let p = &polys[pi].1;
+                let p = &p_corners[p_off[pi] as usize..p_off[pi + 1] as usize];
                 let Some(pos) = p.iter().position(|&x| x as usize == v) else { valid = false; break; };
                 let prev = p[(pos + 3) & 3];
                 let next = p[(pos + 1) & 3];
@@ -2069,21 +2153,25 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             }
             if !valid { continue; }
             for &pi in v_qs { consumed[pi] = true; }
-            let joined = [polys[v_qs[0]].0, polys[v_qs[1]].0, polys[v_qs[2]].0, polys[v_qs[3]].0];
-            carry.face_joining(new_polys.len() as u32, &joined);
+            let joined = [faces[v_qs[0]], faces[v_qs[1]], faces[v_qs[2]], faces[v_qs[3]]];
+            carry.face_joining((new_offsets.len() - 1) as u32, &joined);
             from.push(joined[0]);
-            new_polys.push(ordered.to_vec());
+            new_corners.extend_from_slice(&ordered);
+            new_offsets.push(new_corners.len() as u32);
         }
-        // Keep any unconsumed faces (boundaries/non-quads) by moving instead of cloning.
-        for (pi, (f, p)) in polys.into_iter().enumerate() {
+        // Keep any unconsumed faces (boundaries/non-quads) directly into flat corners.
+        for (pi, &f) in faces.iter().enumerate() {
             if !consumed[pi] {
-                new_polys.push(p);
+                new_corners.extend_from_slice(&p_corners[p_off[pi] as usize..p_off[pi + 1] as usize]);
+                new_offsets.push(new_corners.len() as u32);
                 from.push(f);
             }
         }
         // Compact remaining vertices
         let mut used_v = vec![false; vc];
-        for p in &new_polys { for &v in p { used_v[v as usize] = true; } }
+        for &v in &new_corners {
+            used_v[v as usize] = true;
+        }
         let mut remap = vec![u32::MAX; vc];
         let mut kept = Vec::with_capacity(vc);
         let mut verts = Vec::with_capacity(vc);
@@ -2094,14 +2182,12 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
                 verts.push([mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]]);
             }
         }
-        for p in &mut new_polys {
-            for v in p.iter_mut() {
-                *v = remap[*v as usize];
-            }
+        for v in &mut new_corners {
+            *v = remap[*v as usize];
         }
         carry.keep_verts(&kept);
         carry.faces_from(from);
-        rebuild_mesh_from_polys(mesh, verts, new_polys, carry);
+        rebuild_mesh_from_flat_polys(mesh, verts, new_offsets, new_corners, carry);
     }
     EditResult {
         vert_count: mesh.geom.vertex_count() as u32,

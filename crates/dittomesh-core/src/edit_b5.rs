@@ -115,6 +115,26 @@ fn extract_positions(geom: &GeometryStore) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// The vertices and flat polygons (`offsets` + `corners`, each >= 3 corners) with the source face of each.
+fn extract_polys_flat(geom: &GeometryStore, topo: &HalfEdgeMesh) -> (Vec<[f32; 3]>, Vec<u32>, Vec<u32>, Vec<u32>) {
+    let positions = extract_positions(geom);
+    let live_fc = topo.live_face_count();
+    let mut offsets = Vec::with_capacity(live_fc + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 4);
+    let mut faces = Vec::with_capacity(live_fc);
+    let mut ring = Vec::with_capacity(8);
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() >= 3 {
+            corners.extend_from_slice(&ring);
+            offsets.push(corners.len() as u32);
+            faces.push(f);
+        }
+    }
+    (positions, offsets, corners, faces)
+}
+
 /// The vertices, and the polygons with the face each comes from.
 pub(crate) fn extract_polys(geom: &GeometryStore, topo: &HalfEdgeMesh) -> (Vec<[f32; 3]>, Vec<Vec<u32>>, Vec<u32>) {
     let positions = extract_positions(geom);
@@ -202,7 +222,7 @@ pub fn make_edge_or_face(
         u.push(UndoEntry::snapshot("Make Face (F)", geom, Some(topo), attrs));
     }
 
-    let (positions, mut polys, mut from) = extract_polys(geom, topo);
+    let (positions, mut offsets, mut corners, mut from) = extract_polys_flat(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let sel_set: DetHashSet<u32> = sel.iter().copied().collect();
 
@@ -238,9 +258,10 @@ pub fn make_edge_or_face(
     };
 
     from.push(topo.find_edge(ordered[0], ordered[1]).map_or(NONE, |e| topo.edge_incident_faces(e).0));
-    polys.push(ordered);
+    corners.extend_from_slice(&ordered);
+    offsets.push(corners.len() as u32);
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry)
 }
 
 fn order_verts_planar(pos: &[[f32; 3]], verts: &[u32]) -> Vec<u32> {
@@ -317,26 +338,25 @@ pub fn connect_vertex_path(
         u.push(UndoEntry::snapshot("Connect Vertex Path (J)", geom, Some(topo), attrs));
     }
 
-    let (positions, polys, faces) = extract_polys(geom, topo);
+    let (positions, p_off, p_corners, faces) = extract_polys_flat(geom, topo);
+    let poly_count = faces.len();
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let mut from = Vec::with_capacity(poly_count);
     let vc = positions.len();
 
     // Flat vertex-to-face CSR so each polygon is visited at most once during face-diagonal BFS:
     // O(sum(k)) total work with zero per-vertex HashSet allocations (instead of O(sum(k^2))).
     let mut v2f_off = vec![0u32; vc + 1];
-    for poly in &polys {
-        for &v in poly {
-            v2f_off[v as usize + 1] += 1;
-        }
+    for &v in &p_corners {
+        v2f_off[v as usize + 1] += 1;
     }
     for v in 0..vc {
         v2f_off[v + 1] += v2f_off[v];
     }
     let mut v2f_idx = vec![0u32; v2f_off[vc] as usize];
     let mut cursor = v2f_off[..vc].to_vec();
-    for (pi, poly) in polys.iter().enumerate() {
-        for &v in poly {
+    for pi in 0..poly_count {
+        for &v in &p_corners[p_off[pi] as usize..p_off[pi + 1] as usize] {
             let slot = cursor[v as usize] as usize;
             v2f_idx[slot] = pi as u32;
             cursor[v as usize] += 1;
@@ -346,7 +366,7 @@ pub fn connect_vertex_path(
     // BFS shortest path from v_start to v_end across faces!
     let mut prev = vec![NONE; vc];
     let mut visited = vec![false; vc];
-    let mut face_visited = vec![false; polys.len()];
+    let mut face_visited = vec![false; poly_count];
     let mut q = VecDeque::new();
     visited[v_start as usize] = true;
     q.push_back(v_start);
@@ -362,7 +382,7 @@ pub fn connect_vertex_path(
                 continue;
             }
             face_visited[p_idx] = true;
-            for &w in &polys[p_idx] {
+            for &w in &p_corners[p_off[p_idx] as usize..p_off[p_idx + 1] as usize] {
                 if !visited[w as usize] {
                     visited[w as usize] = true;
                     prev[w as usize] = u;
@@ -392,7 +412,7 @@ pub fn connect_vertex_path(
     path.reverse();
 
     // Map each polygon hit by a path segment directly via `v2f_off`/`v2f_idx`: O(|path| * deg) instead of O(F * |path|).
-    let mut poly_split: Vec<Option<(usize, usize)>> = vec![None; polys.len()];
+    let mut poly_split: Vec<Option<(usize, usize)>> = vec![None; poly_count];
     let mut split_count = 0usize;
     for w in path.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -403,7 +423,7 @@ pub fn connect_vertex_path(
             if poly_split[p_idx].is_some() {
                 continue;
             }
-            let poly = &polys[p_idx];
+            let poly = &p_corners[p_off[p_idx] as usize..p_off[p_idx + 1] as usize];
             if let (Some(ia), Some(ib)) = (poly.iter().position(|&x| x == a), poly.iter().position(|&x| x == b)) {
                 let n = poly.len();
                 let dist = ia.abs_diff(ib);
@@ -415,27 +435,29 @@ pub fn connect_vertex_path(
         }
     }
 
-    let mut out_polys = Vec::with_capacity(polys.len() + split_count);
-    for (p_idx, (poly, f)) in polys.into_iter().zip(faces).enumerate() {
+    let mut out_offsets = Vec::with_capacity(poly_count + split_count + 1);
+    out_offsets.push(0u32);
+    let mut out_corners = Vec::with_capacity(p_corners.len() + split_count * 2);
+    for (p_idx, &f) in faces.iter().enumerate() {
+        let poly = &p_corners[p_off[p_idx] as usize..p_off[p_idx + 1] as usize];
         if let Some((i0, i1)) = poly_split[p_idx] {
             let n = poly.len();
-            let mut p1 = Vec::with_capacity(i1 - i0 + 1);
-            p1.extend_from_slice(&poly[i0..=i1]);
-            let mut p2 = Vec::with_capacity(n - i1 + i0 + 1);
-            p2.extend_from_slice(&poly[i1..n]);
-            p2.extend_from_slice(&poly[0..=i0]);
-            out_polys.push(p1);
+            out_corners.extend_from_slice(&poly[i0..=i1]);
+            out_offsets.push(out_corners.len() as u32);
             from.push(f);
-            out_polys.push(p2);
+            out_corners.extend_from_slice(&poly[i1..n]);
+            out_corners.extend_from_slice(&poly[0..=i0]);
+            out_offsets.push(out_corners.len() as u32);
             from.push(f);
         } else {
-            out_polys.push(poly);
+            out_corners.extend_from_slice(poly);
+            out_offsets.push(out_corners.len() as u32);
             from.push(f);
         }
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry)
 }
 
 /// Blender **Grid Fill**: fills a closed boundary edge loop of even length `2 * (span + other)`
@@ -534,7 +556,7 @@ pub fn grid_fill(
         u.push(UndoEntry::snapshot("Grid Fill", geom, Some(topo), attrs));
     }
 
-    let (mut positions, mut polys, mut from) = extract_polys(geom, topo);
+    let (mut positions, mut offsets, mut corners, mut from) = extract_polys_flat(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let mut grid = vec![vec![NONE; cols + 1]; rows + 1];
 
@@ -586,15 +608,19 @@ pub fn grid_fill(
 
     // Emit `rows * cols` new quads!
     let beside = topo.find_edge(ring[0], ring[1]).map_or(NONE, |e| topo.edge_incident_faces(e).0);
+    offsets.reserve(rows * cols);
+    corners.reserve(rows * cols * 4);
+    from.reserve(rows * cols);
     for r in 0..rows {
         for c in 0..cols {
-            polys.push(vec![grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]]);
+            corners.extend_from_slice(&[grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]]);
+            offsets.push(corners.len() as u32);
             from.push(beside);
         }
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry)
 }
 
 // ============================================================================
@@ -830,9 +856,9 @@ pub fn loop_cut_multi(
     // Subdivide every quad of the ring through `start_edge` into `(n_cuts + 1)` strips.
     let (ring_edges, _) = crate::edit::quad_ring(topo, start_edge);
 
-    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut positions = extract_positions(geom);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let live_fc = topo.live_face_count();
     // Create `n_cuts` intermediate vertices along every ring edge, which adjacent quads share. They run
     // from the same side on every edge, so that an offset keeps the loops parallel.
     let mut edge_cuts: DetHashMap<(u32, u32), Vec<u32>> = det_map_with_capacity(ring_edges.len());
@@ -854,8 +880,8 @@ pub fn loop_cut_multi(
         edge_cuts.insert((a, b), pts);
     }
 
-    let get_chain = |a: u32, b: u32, ec: &DetHashMap<(u32, u32), Vec<u32>>| -> Vec<u32> {
-        let mut chain = Vec::with_capacity(n_cuts as usize + 2);
+    let fill_chain = |a: u32, b: u32, ec: &DetHashMap<(u32, u32), Vec<u32>>, chain: &mut Vec<u32>| {
+        chain.clear();
         chain.push(a);
         if let Some(pts) = ec.get(&(a, b)) {
             chain.extend_from_slice(pts);
@@ -863,37 +889,50 @@ pub fn loop_cut_multi(
             chain.extend(pts.iter().rev().copied());
         }
         chain.push(b);
-        chain
     };
 
-    let mut out_polys = Vec::with_capacity(polys.len() + edge_cuts.len() * n_cuts as usize);
-    for (poly, f) in polys.into_iter().zip(faces) {
-        if poly.len() == 4 {
-            let is_cut = |i: usize| edge_cuts.contains_key(&(poly[i], poly[(i + 1) % 4])) || edge_cuts.contains_key(&(poly[(i + 1) % 4], poly[i]));
+    let est_faces = live_fc + edge_cuts.len() * n_cuts as usize;
+    let mut from = Vec::with_capacity(est_faces);
+    let mut offsets = Vec::with_capacity(est_faces + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(est_faces * 4);
+    let mut ring = Vec::with_capacity(8);
+    let mut chain_a = Vec::with_capacity(n_cuts as usize + 2);
+    let mut chain_b = Vec::with_capacity(n_cuts as usize + 2);
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() < 3 {
+            continue;
+        }
+        if ring.len() == 4 {
+            let is_cut = |i: usize| edge_cuts.contains_key(&(ring[i], ring[(i + 1) % 4])) || edge_cuts.contains_key(&(ring[(i + 1) % 4], ring[i]));
             if is_cut(0) && is_cut(2) {
-                let top = get_chain(poly[0], poly[1], &edge_cuts);
-                let bot = get_chain(poly[3], poly[2], &edge_cuts);
+                fill_chain(ring[0], ring[1], &edge_cuts, &mut chain_a);
+                fill_chain(ring[3], ring[2], &edge_cuts, &mut chain_b);
                 for k in 0..=n_cuts as usize {
-                    out_polys.push(vec![top[k], top[k + 1], bot[k + 1], bot[k]]);
+                    corners.extend_from_slice(&[chain_a[k], chain_a[k + 1], chain_b[k + 1], chain_b[k]]);
+                    offsets.push(corners.len() as u32);
                     from.push(f);
                 }
                 continue;
             } else if is_cut(1) && is_cut(3) {
-                let right = get_chain(poly[1], poly[2], &edge_cuts);
-                let left = get_chain(poly[0], poly[3], &edge_cuts);
+                fill_chain(ring[1], ring[2], &edge_cuts, &mut chain_a);
+                fill_chain(ring[0], ring[3], &edge_cuts, &mut chain_b);
                 for k in 0..=n_cuts as usize {
-                    out_polys.push(vec![left[k], right[k], right[k + 1], left[k + 1]]);
+                    corners.extend_from_slice(&[chain_b[k], chain_a[k], chain_a[k + 1], chain_b[k + 1]]);
+                    offsets.push(corners.len() as u32);
                     from.push(f);
                 }
                 continue;
             }
         }
-        out_polys.push(poly);
+        corners.extend_from_slice(&ring);
+        offsets.push(corners.len() as u32);
         from.push(f);
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry)
 }
 
 // ============================================================================
@@ -1230,57 +1269,58 @@ pub fn dissolve_selected_vertices(
     if let Some(u) = undo {
         u.push(UndoEntry::snapshot("Dissolve Vertices", geom, Some(topo), attrs));
     }
-    let (positions, polys, faces) = extract_polys(geom, topo);
+    let positions = extract_positions(geom);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
-    let mut keep_polys = Vec::new();
-    let mut touched_polys: Vec<Vec<u32>> = Vec::new();
-    let mut touched_faces = Vec::new();
-    for (p, f) in polys.into_iter().zip(faces) {
-        if p.iter().any(|&v| attrs.vert_select.get(v as usize)) {
-            touched_polys.push(p);
-            touched_faces.push(f);
+    let live_fc = topo.live_face_count();
+    let mut from = Vec::with_capacity(live_fc);
+    let mut offsets = Vec::with_capacity(live_fc + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 4);
+    let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
+    let mut face_at: DetHashMap<(u32, u32), u32> = DetHashMap::default();
+    let mut avg_n = [0.0f32; 3];
+    let mut ring = Vec::with_capacity(8);
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() < 3 {
+            continue;
+        }
+        if ring.iter().any(|&v| attrs.vert_select.get(v as usize)) {
+            let n = ring.len();
+            for i in 0..n {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                if !dir_edges.remove(&(b, a)) {
+                    dir_edges.insert((a, b));
+                }
+                face_at.insert((a, b), f);
+            }
+            let pn = poly_normal(&positions, &ring);
+            avg_n[0] += pn[0];
+            avg_n[1] += pn[1];
+            avg_n[2] += pn[2];
         } else {
-            keep_polys.push(p);
+            corners.extend_from_slice(&ring);
+            offsets.push(corners.len() as u32);
             from.push(f);
         }
     }
 
-    // The outline of the touched faces, from which the dissolved vertices then drop out.
-    let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
-    let mut face_at: DetHashMap<(u32, u32), u32> = DetHashMap::default();
-    for (p, &f) in touched_polys.iter().zip(&touched_faces) {
-        let n = p.len();
-        for i in 0..n {
-            let (a, b) = (p[i], p[(i + 1) % n]);
-            if !dir_edges.remove(&(b, a)) {
-                dir_edges.insert((a, b));
-            }
-            face_at.insert((a, b), f);
-        }
-    }
-    let mut avg_n = [0.0f32; 3];
-    for p in &touched_polys {
-        let pn = poly_normal(&positions, p);
-        avg_n[0] += pn[0];
-        avg_n[1] += pn[1];
-        avg_n[2] += pn[2];
-    }
     for mut lp in stitch_boundary_loops(&dir_edges) {
         let mut joined: Vec<u32> = (0..lp.len()).map(|i| face_at[&(lp[i], lp[(i + 1) % lp.len()])]).collect();
         joined.sort_unstable();
         joined.dedup();
         lp.retain(|&v| !attrs.vert_select.get(v as usize));
         if lp.len() >= 3 && dot3(poly_normal(&positions, &lp), avg_n) >= -1e-4 {
-            carry.face_joining(keep_polys.len() as u32, &joined);
+            carry.face_joining((offsets.len() - 1) as u32, &joined);
             from.push(joined[0]);
-            keep_polys.push(lp);
+            corners.extend_from_slice(&lp);
+            offsets.push(corners.len() as u32);
         }
     }
 
     // Compact live vertices and clear stale selection bits.
     carry.faces_from(from);
-    let res = compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys, carry);
+    let res = compact_and_rebuild_flat(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry);
     attrs.vert_select.clear_all();
     attrs.edge_select.clear_all();
     attrs.face_select.clear_all();
