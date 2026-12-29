@@ -1641,14 +1641,11 @@ pub fn bevel_edges_b5(
     // Select edges matching angle limit or bevel weight if no explicit edge selection exists!
     let had_selection = attrs.edge_select.count_ones() > 0;
     if !had_selection {
-        let mut ring = Vec::with_capacity(8);
-        let mut f_normals: Vec<[f32; 3]> = vec![[0.0, 1.0, 0.0]; topo.total_face_slots()];
-        for f in topo.face_alive.iter_ones() {
-            topo.face_vertices(f, &mut ring);
-            if ring.len() >= 3 {
-                f_normals[f as usize] = poly_normal_geom(geom, &ring);
-            }
-        }
+        let f_normals = if angle_limit_rad > 0.0 {
+            compute_face_normals(geom, topo)
+        } else {
+            Vec::new()
+        };
         let weights_key = use_weights.then(|| (AttrDomain::Edge, semantic::BEVEL_WEIGHT.to_string()));
         let weights: Option<&[f32]> = weights_key.as_ref().and_then(|k| match attrs.columns.get(k) {
             Some(AttrColumn::F32(w)) => Some(w.as_slice()),
@@ -1672,9 +1669,12 @@ pub fn bevel_edges_b5(
                     let mut cur = start_he;
                     loop {
                         let f = topo.he_face[cur as usize];
-                        if f != NONE && fc < 2 {
+                        if f != NONE {
                             adj_f[fc] = f;
                             fc += 1;
+                            if fc == 2 {
+                                break;
+                            }
                         }
                         cur = topo.he_radial_next[cur as usize];
                         if cur == start_he || cur == NONE {
@@ -2216,6 +2216,23 @@ fn poly_area_sq(pts: &[[f32; 3]]) -> f32 {
     nx * nx + ny * ny + nz * nz
 }
 
+#[inline]
+fn poly_area_sq_indexed(positions: &[[f32; 3]], ring: &[u32]) -> f32 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n {
+        let a = positions[ring[i] as usize];
+        let b = positions[ring[if i + 1 == n { 0 } else { i + 1 }] as usize];
+        nx += (a[1] - b[1]) * (a[2] + b[2]);
+        ny += (a[2] - b[2]) * (a[0] + b[0]);
+        nz += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    nx * nx + ny * ny + nz * nz
+}
+
 fn same_cyclic_orientation(a: &[u32], b: &[u32]) -> bool {
     let m = a.len();
     if m != b.len() || m < 3 {
@@ -2235,15 +2252,17 @@ fn weld_spatial_vertex(
     inv_cell: f32,
     weld_tol2: f32,
 ) -> u32 {
-    let cx = (p[0] * inv_cell).floor() as i32;
-    let cy = (p[1] * inv_cell).floor() as i32;
-    let cz = (p[2] * inv_cell).floor() as i32;
+    // Cell size is `2 * weld_tol` (`inv_cell = 0.5 / weld_tol`), so any point within `weld_tol`
+    // lies in the 2×2×2 cell block anchored at `floor(p * inv_cell - 0.5)`.
+    let bx = (p[0] * inv_cell - 0.5).floor() as i32;
+    let by = (p[1] * inv_cell - 0.5).floor() as i32;
+    let bz = (p[2] * inv_cell - 0.5).floor() as i32;
     let mut best_id = NONE;
     let mut best_d2 = weld_tol2;
-    for dx in -1..=1 {
-        for dy in -1..=1 {
-            for dz in -1..=1 {
-                if let Some(&head) = grid_head.get(&(cx + dx, cy + dy, cz + dz)) {
+    for dx in 0..=1 {
+        for dy in 0..=1 {
+            for dz in 0..=1 {
+                if let Some(&head) = grid_head.get(&(bx + dx, by + dy, bz + dz)) {
                     let mut vid = head;
                     while vid != NONE {
                         let d2 = dist_sq(welded_pos[vid as usize], p);
@@ -2262,6 +2281,9 @@ fn weld_spatial_vertex(
     } else {
         let id = welded_pos.len() as u32;
         welded_pos.push(p);
+        let cx = (p[0] * inv_cell).floor() as i32;
+        let cy = (p[1] * inv_cell).floor() as i32;
+        let cz = (p[2] * inv_cell).floor() as i32;
         let prev = grid_head.insert((cx, cy, cz), id).unwrap_or(NONE);
         grid_next.push(prev);
         id
@@ -2296,8 +2318,10 @@ fn symmetrize_radial(
     let clip_eps = 1e-6f32;
 
     let mut wedge_polys: Vec<(Vec<[f32; 3]>, usize)> = Vec::with_capacity(polys.len());
+    let mut pts: Vec<[f32; 3]> = Vec::with_capacity(8);
     for (i, poly) in polys.iter().enumerate() {
-        let pts: Vec<[f32; 3]> = poly.iter().map(|&v| positions[v as usize]).collect();
+        pts.clear();
+        pts.extend(poly.iter().map(|&v| positions[v as usize]));
         let clipped0 = clip_poly_halfspace(&pts, n0, clip_eps);
         if clipped0.len() < 3 {
             continue;
@@ -2313,7 +2337,7 @@ fn symmetrize_radial(
     }
 
     let weld_tol2 = weld_tol * weld_tol;
-    let inv_cell = 1.0 / weld_tol;
+    let inv_cell = 0.5 / weld_tol;
     let mut welded_pos: Vec<[f32; 3]> = Vec::with_capacity(positions.len());
     let mut grid_head: DetHashMap<(i32, i32, i32), u32> = det_map_with_capacity(positions.len());
     let mut grid_next: Vec<u32> = Vec::with_capacity(positions.len());
@@ -2321,12 +2345,13 @@ fn symmetrize_radial(
     let mut parts: Vec<Weights> = Vec::with_capacity(positions.len());
     let mut out_polys: Vec<Option<(Vec<u32>, u32)>> = Vec::with_capacity(wedge_polys.len() * radial_count as usize);
     let mut face_map: DetHashMap<Vec<u32>, usize> = det_map_with_capacity(wedge_polys.len() * radial_count as usize);
+    let mut ring: Vec<u32> = Vec::with_capacity(8);
 
     for k in 0..radial_count {
         let ang = k as f32 * alpha;
         let (s, c) = ang.sin_cos();
         for (wpoly, source) in &wedge_polys {
-            let mut ring: Vec<u32> = Vec::with_capacity(wpoly.len());
+            ring.clear();
             for &pt in wpoly {
                 let (u, v, w) = to_radial_frame(radial_axis, pt);
                 let rp = if u * u + v * v <= weld_tol2 {
@@ -2346,16 +2371,12 @@ fn symmetrize_radial(
                 ring.pop();
             }
             let mut uniq: Vec<u32> = Vec::with_capacity(ring.len());
-            for vid in ring {
+            for &vid in &ring {
                 if !uniq.contains(&vid) {
                     uniq.push(vid);
                 }
             }
-            if uniq.len() < 3 {
-                continue;
-            }
-            let rpts: Vec<[f32; 3]> = uniq.iter().map(|&v| welded_pos[v as usize]).collect();
-            if poly_area_sq(&rpts) <= 1e-12 {
+            if uniq.len() < 3 || poly_area_sq_indexed(&welded_pos, &uniq) <= 1e-12 {
                 continue;
             }
             let mut key = uniq.clone();
@@ -2937,16 +2958,38 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     (out_pos, out_tris)
 }
 
-/// Blender **Select Sharp Edges**: selects all manifold edges whose dihedral angle exceeds `angle_rad`.
-pub fn select_sharp_edges(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut AttributeStore, angle_rad: f32) -> u32 {
-    let mut ring = Vec::with_capacity(8);
-    let mut f_normals = vec![[0.0, 1.0, 0.0]; topo.total_face_slots()];
-    for f in topo.face_alive.iter_ones() {
-        topo.face_vertices(f, &mut ring);
-        if ring.len() >= 3 {
-            f_normals[f as usize] = poly_normal_geom(geom, &ring);
+fn compute_face_normals(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Vec<[f32; 3]> {
+    let fc = topo.total_face_slots();
+    let mut f_normals = vec![[0.0, 1.0, 0.0]; fc];
+    if fc >= 4096 {
+        let dst_p = f_normals.as_mut_ptr() as usize;
+        crate::pool::parallel_for(fc, 2048, |beg, end| unsafe {
+            let dst = dst_p as *mut [f32; 3];
+            let mut ring = Vec::with_capacity(8);
+            for f in beg..end {
+                if topo.face_alive.get(f) {
+                    topo.face_vertices(f as u32, &mut ring);
+                    if ring.len() >= 3 {
+                        *dst.add(f) = poly_normal_geom(geom, &ring);
+                    }
+                }
+            }
+        });
+    } else {
+        let mut ring = Vec::with_capacity(8);
+        for f in topo.face_alive.iter_ones() {
+            topo.face_vertices(f, &mut ring);
+            if ring.len() >= 3 {
+                f_normals[f as usize] = poly_normal_geom(geom, &ring);
+            }
         }
     }
+    f_normals
+}
+
+/// Blender **Select Sharp Edges**: selects all manifold edges whose dihedral angle exceeds `angle_rad`.
+pub fn select_sharp_edges(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut AttributeStore, angle_rad: f32) -> u32 {
+    let f_normals = compute_face_normals(geom, topo);
     let cos_thresh = angle_rad.cos();
     let mut count = 0u32;
     for e in topo.edge_alive.iter_ones() {
@@ -2957,9 +3000,12 @@ pub fn select_sharp_edges(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut
             let mut cur = start_he;
             loop {
                 let f = topo.he_face[cur as usize];
-                if f != NONE && fc < 2 {
+                if f != NONE {
                     adj_f[fc] = f;
                     fc += 1;
+                    if fc == 2 {
+                        break;
+                    }
                 }
                 cur = topo.he_radial_next[cur as usize];
                 if cur == start_he || cur == NONE {
@@ -3095,27 +3141,26 @@ pub(crate) fn compact_and_rebuild(
     polys: Vec<Vec<u32>>,
     mut carry: Carry,
 ) -> EditResult {
-    let mut kept_verts = Vec::new();
+    let mut kept_verts = Vec::with_capacity(positions.len());
     let kept_faces: Vec<u32> = (0..polys.len() as u32).filter(|&i| polys[i as usize].len() >= 3).collect();
     carry.keep_faces(&kept_faces);
     let mut remap = vec![NONE; positions.len()];
-    let mut new_pos = Vec::new();
-    let mut new_polys = Vec::with_capacity(polys.len());
-    for p in polys {
+    let mut new_pos = Vec::with_capacity(positions.len());
+    let mut new_polys = Vec::with_capacity(kept_faces.len());
+    for mut p in polys {
         if p.len() < 3 {
             continue;
         }
-        let mut np = Vec::with_capacity(p.len());
-        for v in p {
-            let vu = v as usize;
+        for v in &mut p {
+            let vu = *v as usize;
             if remap[vu] == NONE {
                 remap[vu] = new_pos.len() as u32;
                 new_pos.push(positions[vu]);
-                kept_verts.push(v);
+                kept_verts.push(*v);
             }
-            np.push(remap[vu]);
+            *v = remap[vu];
         }
-        new_polys.push(np);
+        new_polys.push(p);
     }
     carry.keep_verts(&kept_verts);
     rebuild_from_polys(geom, topo, attrs, pbvh, dirty, new_pos, new_polys, carry)
