@@ -891,16 +891,20 @@ pub fn uv_pack_corner_islands(
         if isl.tris.is_empty() {
             continue;
         }
-        let mut area_uv = 0.0f32;
-        for &ti in &isl.tris {
-            let tb = ti as usize * 3;
-            let a = corner_uvs[tb];
-            let b = corner_uvs[tb + 1];
-            let c = corner_uvs[tb + 2];
-            area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
-        }
-        let td_scale = if equalize_texel_density && area_uv > 1e-10 && isl.area_3d > 1e-10 {
-            (isl.area_3d / area_uv).sqrt()
+        let td_scale = if equalize_texel_density && isl.area_3d > 1e-10 {
+            let mut area_uv = 0.0f32;
+            for &ti in &isl.tris {
+                let tb = ti as usize * 3;
+                let a = corner_uvs[tb];
+                let b = corner_uvs[tb + 1];
+                let c = corner_uvs[tb + 2];
+                area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+            }
+            if area_uv > 1e-10 {
+                (isl.area_3d / area_uv).sqrt()
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
@@ -1201,16 +1205,20 @@ pub fn uv_pack_islands_to_region(
             max_u = max_u.max(uv[0]);
             max_v = max_v.max(uv[1]);
         }
-        let mut area_uv = 0.0f32;
-        for &ti in &isl.tris {
-            let tb = ti as usize * 3;
-            let a = uvs[geom.tri_indices[tb] as usize];
-            let b = uvs[geom.tri_indices[tb + 1] as usize];
-            let c = uvs[geom.tri_indices[tb + 2] as usize];
-            area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
-        }
-        let td_scale = if equalize_texel_density && area_uv > 1e-10 && isl.area_3d > 1e-10 {
-            (isl.area_3d / area_uv).sqrt()
+        let td_scale = if equalize_texel_density && isl.area_3d > 1e-10 {
+            let mut area_uv = 0.0f32;
+            for &ti in &isl.tris {
+                let tb = ti as usize * 3;
+                let a = uvs[geom.tri_indices[tb] as usize];
+                let b = uvs[geom.tri_indices[tb + 1] as usize];
+                let c = uvs[geom.tri_indices[tb + 2] as usize];
+                area_uv += 0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+            }
+            if area_uv > 1e-10 {
+                (isl.area_3d / area_uv).sqrt()
+            } else {
+                1.0
+            }
         } else {
             1.0
         };
@@ -1287,12 +1295,26 @@ pub(crate) fn pack_boxes_tight(
             .then_with(|| (dims[b].0 * dims[b].1).partial_cmp(&(dims[a].0 * dims[a].1)).unwrap_or(std::cmp::Ordering::Equal))
     });
 
+    #[inline(always)]
+    fn push_sky_merged(dst: &mut Vec<(f32, f32, f32)>, seg: (f32, f32, f32)) {
+        if let Some(last) = dst.last_mut()
+            && (last.2 - seg.2).abs() < 1e-6
+        {
+            last.1 += seg.1;
+            return;
+        }
+        dst.push(seg);
+    }
+
     // Try packing all boxes scaled by `scale` inside `usable_w × usable_h` with exact UV margin `m`.
+    // Reuses scratch buffers across all binary-search iterations (zero per-step allocations) and rebuilds
+    // the skyline in one O(|sky|) pass with inline equal-height merging.
     // For high island counts (`n > 256`), use an O(N) row-shelf packer so UV packing never hangs in O(N²).
-    let try_pack = |scale: f32| -> Option<Vec<(f32, f32, bool)>> {
-        let bin_w = usable_w + m;
-        let bin_h = usable_h + m;
-        let mut out = vec![(0.0f32, 0.0f32, false); n];
+    let bin_w = usable_w + m;
+    let bin_h = usable_h + m;
+    let mut sky: Vec<(f32, f32, f32)> = Vec::with_capacity(if n <= 256 { n.min(64) + 4 } else { 0 });
+    let mut next_sky: Vec<(f32, f32, f32)> = Vec::with_capacity(if n <= 256 { n.min(64) + 4 } else { 0 });
+    let mut try_pack = |scale: f32, out: &mut [(f32, f32, bool)]| -> bool {
         if n > 256 {
             let mut cur_x = 0.0f32;
             let mut cur_y = 0.0f32;
@@ -1305,7 +1327,7 @@ pub(crate) fn pack_boxes_tight(
                     (rh0 * scale + m, rw0 * scale + m, true)
                 };
                 if bw > bin_w + 1e-5 || bh > bin_h + 1e-5 {
-                    return None;
+                    return false;
                 }
                 if cur_x + bw > bin_w + 1e-5 {
                     cur_x = 0.0;
@@ -1313,7 +1335,7 @@ pub(crate) fn pack_boxes_tight(
                     row_h = 0.0;
                 }
                 if cur_y + bh > bin_h + 1e-5 {
-                    return None;
+                    return false;
                 }
                 out[idx] = (cur_x, cur_y, rot);
                 cur_x += bw;
@@ -1321,10 +1343,11 @@ pub(crate) fn pack_boxes_tight(
                     row_h = bh;
                 }
             }
-            return Some(out);
+            return true;
         }
         // Piecewise-constant skyline segments `(x, width, y)` covering `[0, bin_w]`.
-        let mut sky: Vec<(f32, f32, f32)> = vec![(0.0, bin_w, 0.0)];
+        sky.clear();
+        sky.push((0.0, bin_w, 0.0));
 
         for &idx in &order {
             let (rw0, rh0) = dims[idx];
@@ -1375,61 +1398,66 @@ pub(crate) fn pack_boxes_tight(
                 }
             }
             if best_si == usize::MAX {
-                return None;
+                return false;
             }
             let place_y = best_y - best_h;
             out[idx] = (best_x, place_y, best_rot);
 
-            // Insert new skyline segment `(best_x, best_w, best_y)` and trim/merge overlapped segments.
+            // Rebuild skyline in one O(|sky|) pass with inline adjacent equal-height merging.
             let end_x = best_x + best_w;
-            sky.insert(best_si, (best_x, best_w, best_y));
-            let i = best_si + 1;
+            next_sky.clear();
+            for &seg in &sky[..best_si] {
+                push_sky_merged(&mut next_sky, seg);
+            }
+            push_sky_merged(&mut next_sky, (best_x, best_w, best_y));
+            let mut i = best_si;
             while i < sky.len() {
-                let seg_end = sky[i].0 + sky[i].1;
+                let mut seg = sky[i];
+                let seg_end = seg.0 + seg.1;
                 if seg_end <= end_x + 1e-6 {
-                    sky.remove(i);
-                } else {
-                    let overlap = end_x - sky[i].0;
-                    if overlap > 0.0 {
-                        sky[i].0 += overlap;
-                        sky[i].1 -= overlap;
-                    }
-                    break;
+                    i += 1;
+                    continue;
                 }
-            }
-            // Merge adjacent equal-height segments.
-            let mut j = 0;
-            while j + 1 < sky.len() {
-                if (sky[j].2 - sky[j + 1].2).abs() < 1e-6 {
-                    sky[j].1 += sky[j + 1].1;
-                    sky.remove(j + 1);
-                } else {
-                    j += 1;
+                let overlap = end_x - seg.0;
+                if overlap > 0.0 {
+                    seg.0 += overlap;
+                    seg.1 -= overlap;
                 }
+                push_sky_merged(&mut next_sky, seg);
+                i += 1;
+                break;
             }
+            for &seg in &sky[i..] {
+                push_sky_merged(&mut next_sky, seg);
+            }
+            std::mem::swap(&mut sky, &mut next_sky);
         }
-        Some(out)
+        true
     };
 
     let area_sum: f32 = dims.iter().map(|&(w, h)| w * h).sum::<f32>().max(1e-10);
     let max_dim = dims.iter().map(|&(w, h)| w.min(h)).fold(1e-5f32, f32::max);
     let mut hi = ((usable_w * usable_h) / area_sum).sqrt().min(usable_w.max(usable_h) / max_dim);
     let mut lo = 0.0f32;
-    let mut best_placed: Option<Vec<(f32, f32, bool)>> = None;
+    let mut trial = vec![(0.0f32, 0.0f32, false); n];
+    let mut best_placed = vec![(0.0f32, 0.0f32, false); n];
+    let mut has_best = false;
     let mut best_scale = hi * 0.1;
 
     // Bracket upper bound safely if initial hi actually fits (e.g. single tiny box).
-    if let Some(p) = try_pack(hi) {
-        best_placed = Some(p);
+    if try_pack(hi, &mut trial) {
+        std::mem::swap(&mut best_placed, &mut trial);
+        has_best = true;
         best_scale = hi;
         lo = hi;
     } else {
         // Find a guaranteed feasible `lo` quickly.
         let mut s = hi * 0.5;
         for _ in 0..24 {
-            if let Some(p) = try_pack(s) {
+            if try_pack(s, &mut trial) {
                 lo = s;
-                best_placed = Some(p);
+                std::mem::swap(&mut best_placed, &mut trial);
+                has_best = true;
                 best_scale = s;
                 break;
             }
@@ -1444,18 +1472,20 @@ pub(crate) fn pack_boxes_tight(
         if mid <= lo + 1e-7 {
             break;
         }
-        if let Some(p) = try_pack(mid) {
+        if try_pack(mid, &mut trial) {
             lo = mid;
             best_scale = mid;
-            best_placed = Some(p);
+            std::mem::swap(&mut best_placed, &mut trial);
+            has_best = true;
         } else {
             hi = mid;
         }
     }
 
-    match best_placed {
-        Some(p) => (p, best_scale),
-        None => (vec![(0.0, 0.0, false); n], 1.0),
+    if has_best {
+        (best_placed, best_scale)
+    } else {
+        (vec![(0.0, 0.0, false); n], 1.0)
     }
 }
 

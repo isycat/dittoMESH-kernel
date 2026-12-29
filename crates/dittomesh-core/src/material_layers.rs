@@ -5751,14 +5751,46 @@ impl MaterialLayerStack {
                 let dl1_dy = e1y * inv_d;
                 let fx0 = x0 as f32 + 0.5 - p2[0];
                 let fy0 = y0 as f32 + 0.5 - p2[1];
+                let dl2_dx = -(dl0_dx + dl1_dx);
                 let mut l0_row = dl0_dx * fx0 + dl0_dy * fy0;
                 let mut l1_row = dl1_dx * fx0 + dl1_dy * fy0;
+                let span_w = (x1 - x0) as f32;
+                let use_clip = x1 - x0 >= 8;
                 let mut hit_any = false;
                 for py in y0..=y1 {
                     let row = py as usize * wu;
-                    let mut l0 = l0_row;
-                    let mut l1 = l1_row;
-                    for px in x0..=x1 {
+                    let (kx0, kx1) = if use_clip {
+                        let mut lo = 0.0f32;
+                        let mut hi = span_w;
+                        let mut ok = true;
+                        for (val, slope) in [
+                            (l0_row + 2e-4, dl0_dx),
+                            (l1_row + 2e-4, dl1_dx),
+                            (1.0 + 2e-4 - l0_row - l1_row, dl2_dx),
+                        ] {
+                            if slope > 1e-12 {
+                                lo = lo.max(-val / slope);
+                            } else if slope < -1e-12 {
+                                hi = hi.min(-val / slope);
+                            } else if val < 0.0 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok || lo > hi {
+                            l0_row += dl0_dy;
+                            l1_row += dl1_dy;
+                            continue;
+                        }
+                        let a = (lo.floor() as i32 - 1).max(0) as u32;
+                        let b = (hi.ceil() as i32 + 1).min((x1 - x0) as i32) as u32;
+                        (a, b)
+                    } else {
+                        (0u32, x1 - x0)
+                    };
+                    let mut l0 = l0_row + kx0 as f32 * dl0_dx;
+                    let mut l1 = l1_row + kx0 as f32 * dl1_dx;
+                    for px in (x0 + kx0)..=(x0 + kx1) {
                         let l2 = 1.0 - l0 - l1;
                         if l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4 {
                             hit_any = true;

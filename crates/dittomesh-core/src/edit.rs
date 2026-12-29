@@ -725,8 +725,9 @@ pub fn merge_vertices_by_distance(
         }
     }
 
-    // Flat chained spatial hash (zero per-bucket Vec allocs, zero SipHash!).
-    let inv_cell = 1.0 / threshold;
+    // Flat chained spatial hash with cell size `2 * threshold` (8-cell 2×2×2 probe instead of 27-cell,
+    // zero per-bucket Vec allocs, zero SipHash!).
+    let inv_cell = 0.5 / threshold;
     let thresh_sq = threshold * threshold;
     let table_len = (n * 2).next_power_of_two().max(64);
     let mask = table_len - 1;
@@ -752,15 +753,18 @@ pub fn merge_vertices_by_distance(
         let px = geom.px[v];
         let py = geom.py[v];
         let pz = geom.pz[v];
-        let cx = (px * inv_cell).floor() as i32;
-        let cy = (py * inv_cell).floor() as i32;
-        let cz = (pz * inv_cell).floor() as i32;
+        let sx = px * inv_cell;
+        let sy = py * inv_cell;
+        let sz = pz * inv_cell;
+        let bx = (sx - 0.5).floor() as i32;
+        let by = (sy - 0.5).floor() as i32;
+        let bz = (sz - 0.5).floor() as i32;
 
         let mut found = NONE;
-        'search: for dz in -1..=1 {
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let mut cand = heads[cell_slot(cx + dx, cy + dy, cz + dz, mask)];
+        'search: for dz in 0..=1 {
+            for dy in 0..=1 {
+                for dx in 0..=1 {
+                    let mut cand = heads[cell_slot(bx + dx, by + dy, bz + dz, mask)];
                     while cand != NONE {
                         let ci = cand as usize;
                         let ex = new_px[ci] - px;
@@ -785,7 +789,7 @@ pub fn merge_vertices_by_distance(
             new_px.push(px);
             new_py.push(py);
             new_pz.push(pz);
-            let slot = cell_slot(cx, cy, cz, mask);
+            let slot = cell_slot(sx.floor() as i32, sy.floor() as i32, sz.floor() as i32, mask);
             next_in_bucket.push(heads[slot]);
             heads[slot] = nv;
             remap[v] = nv;
