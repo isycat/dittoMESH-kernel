@@ -61,22 +61,64 @@ impl<'a> Reader<'a> {
         let body = &self.text[self.at + 1..end];
         self.at = end + 1;
         let values = body.split_once(':').map_or("", |(_, values)| values);
+        let parse_slice = |s: &str, cap: usize| -> Result<Vec<f64>, String> {
+            let bytes = s.as_bytes();
+            let n = bytes.len();
+            let mut out = Vec::with_capacity(cap);
+            let mut i = 0;
+            while i < n {
+                while i < n && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+                    i += 1;
+                }
+                let start = i;
+                while i < n && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i > start {
+                    let v = &s[start..i];
+                    out.push(v.parse::<f64>().map_err(|_| format!("'{v}' is no number"))?);
+                }
+            }
+            Ok(out)
+        };
+        if values.len() < 65_536 {
+            return Ok(FbxProp::ArrF64(parse_slice(values, expected)?));
+        }
         let bytes = values.as_bytes();
         let n = bytes.len();
+        let chunks = (n / 32_768).clamp(1, 32);
+        let step = n / chunks;
+        let mut ranges = Vec::with_capacity(chunks);
+        let mut start = 0usize;
+        for k in 1..chunks {
+            let mut cut = (k * step).max(start);
+            while cut < n && bytes[cut] != b',' && !bytes[cut].is_ascii_whitespace() {
+                cut += 1;
+            }
+            if cut > start && cut < n {
+                ranges.push((start, cut));
+                start = cut;
+            }
+        }
+        if start < n {
+            ranges.push((start, n));
+        }
+        if ranges.len() <= 1 {
+            return Ok(FbxProp::ArrF64(parse_slice(values, expected)?));
+        }
+        let mut parts: Vec<Result<Vec<f64>, String>> = (0..ranges.len()).map(|_| Ok(Vec::new())).collect();
+        let ptr = parts.as_mut_ptr() as usize;
+        let per_cap = expected / ranges.len();
+        crate::pool::parallel_for(ranges.len(), 1, |beg, end| unsafe {
+            let base = ptr as *mut Result<Vec<f64>, String>;
+            for idx in beg..end {
+                let (a, b) = ranges[idx];
+                *base.add(idx) = parse_slice(&values[a..b], per_cap);
+            }
+        });
         let mut out = Vec::with_capacity(expected);
-        let mut i = 0;
-        while i < n {
-            while i < n && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
-                i += 1;
-            }
-            let start = i;
-            while i < n && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i > start {
-                let v = &values[start..i];
-                out.push(v.parse::<f64>().map_err(|_| format!("'{v}' is no number"))?);
-            }
+        for part in parts {
+            out.extend_from_slice(&part?);
         }
         Ok(FbxProp::ArrF64(out))
     }

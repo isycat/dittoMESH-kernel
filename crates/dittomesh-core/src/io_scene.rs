@@ -366,10 +366,25 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
             }
             if let Some(colors) = &mut colors { colors[v] = color; }
         } else {
-            let cur_uv = if has_uvs { uvs[v] } else { [0.0; 2] };
-            let cur_t = if has_uvs { tangents[v] } else { [0.0; 4] };
-            let key_bits = bits(n, uv, t, color);
-            if bits(normals[v], cur_uv, cur_t, own(v)) != key_bits {
+            let same_n = normals[v][0].to_bits() == n[0].to_bits()
+                && normals[v][1].to_bits() == n[1].to_bits()
+                && normals[v][2].to_bits() == n[2].to_bits();
+            let same_uv = !has_uvs
+                || (uvs[v][0].to_bits() == uv[0].to_bits()
+                    && uvs[v][1].to_bits() == uv[1].to_bits()
+                    && tangents[v][0].to_bits() == t[0].to_bits()
+                    && tangents[v][1].to_bits() == t[1].to_bits()
+                    && tangents[v][2].to_bits() == t[2].to_bits()
+                    && tangents[v][3].to_bits() == t[3].to_bits());
+            let same_c = colors.as_ref().is_none_or(|c| {
+                let cv = c[v];
+                cv[0].to_bits() == color[0].to_bits()
+                    && cv[1].to_bits() == color[1].to_bits()
+                    && cv[2].to_bits() == color[2].to_bits()
+                    && cv[3].to_bits() == color[3].to_bits()
+            });
+            if !(same_n && same_uv && same_c) {
+                let key_bits = bits(n, uv, t, color);
                 *index = *copies.entry((v as u32, key_bits)).or_insert_with(|| {
                     source.push(v as u32);
                     normals.push(n);
@@ -598,8 +613,8 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     // glTF multiplies vertex colours with the base colour, which already has them once the mesh is painted.
     let mut verts = gltf_vertices(mesh, matches!(maps, SceneMaps::None));
     let parts = verts.split(&triangle_places(mesh, &maps));
-    let source = || verts.source.iter().map(|&v| v as usize);
-    let vc = verts.source.len();
+    let source_ids = &verts.source;
+    let vc = source_ids.len();
     let ic = verts.indices.len();
     let mut bin: Vec<u8> = Vec::with_capacity(vc * 64 + ic * 4 + 4096);
     let mut bvs: Vec<String> = Vec::new();
@@ -634,7 +649,24 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     };
 
     // 1. Positions (VEC3 f32 + min/max)
-    let positions: Vec<[f32; 3]> = source().map(|v| [g.px[v], g.py[v], g.pz[v]]).collect();
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vc);
+    if vc >= 8192 {
+        // SAFETY: `[f32; 3]` is `Copy` and every index `0..vc` is written below.
+        unsafe { positions.set_len(vc) };
+        let dst = positions.as_mut_ptr() as usize;
+        crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+            let dp = dst as *mut [f32; 3];
+            for i in beg..end {
+                let v = source_ids[i] as usize;
+                *dp.add(i) = [g.px[v], g.py[v], g.pz[v]];
+            }
+        });
+    } else {
+        positions.extend(source_ids.iter().map(|&v| {
+            let v = v as usize;
+            [g.px[v], g.py[v], g.pz[v]]
+        }));
+    }
     push_attribute(&mut bin, &mut bvs, &mut accs, "POSITION", (5126, "VEC3"), slice_le_bytes(&positions), Some(&positions));
 
     // 2. Normals (VEC3 f32)
@@ -644,8 +676,21 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
     //    bitangent `w * cross(normal, tangent)` points to the top of the image, as glTF expects.
     if let (Some(uvs), Some(tangents)) = (&verts.uvs, &verts.tangents) {
         let mut flipped_uvs: Vec<[f32; 2]> = Vec::with_capacity(vc);
-        for uv in uvs {
-            flipped_uvs.push([uv[0], 1.0 - uv[1]]);
+        if vc >= 8192 {
+            // SAFETY: `[f32; 2]` is `Copy` and every index `0..vc` is written below.
+            unsafe { flipped_uvs.set_len(vc) };
+            let dst = flipped_uvs.as_mut_ptr() as usize;
+            crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 2];
+                for i in beg..end {
+                    let uv = uvs[i];
+                    *dp.add(i) = [uv[0], 1.0 - uv[1]];
+                }
+            });
+        } else {
+            for uv in uvs {
+                flipped_uvs.push([uv[0], 1.0 - uv[1]]);
+            }
         }
         push_attribute(&mut bin, &mut bvs, &mut accs, "TEXCOORD_0", (5126, "VEC2"), slice_le_bytes(&flipped_uvs), None);
 
@@ -654,10 +699,21 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
 
     // 4. Optional COLOR_0, which is linear in glTF
     if let Some(colors) = &verts.colors {
-        let lin_colors: Vec<[f32; 4]> = colors
-            .iter()
-            .map(|&[r, g, bl, a]| [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(bl), a])
-            .collect();
+        let mut lin_colors: Vec<[f32; 4]> = Vec::with_capacity(vc);
+        if vc >= 8192 {
+            // SAFETY: `[f32; 4]` is `Copy` and every index `0..vc` is written below.
+            unsafe { lin_colors.set_len(vc) };
+            let dst = lin_colors.as_mut_ptr() as usize;
+            crate::pool::parallel_for(vc, 2048, |beg, end| unsafe {
+                let dp = dst as *mut [f32; 4];
+                for i in beg..end {
+                    let [r, gr, bl, a] = colors[i];
+                    *dp.add(i) = [srgb_to_linear(r), srgb_to_linear(gr), srgb_to_linear(bl), a];
+                }
+            });
+        } else {
+            lin_colors.extend(colors.iter().map(|&[r, gr, bl, a]| [srgb_to_linear(r), srgb_to_linear(gr), srgb_to_linear(bl), a]));
+        }
         push_attribute(&mut bin, &mut bvs, &mut accs, "COLOR_0", (5126, "VEC4"), slice_le_bytes(&lin_colors), None);
     }
 
@@ -671,10 +727,33 @@ fn write_glb(mesh: &Mesh, skeleton: Option<&Skeleton>, actions: &[RigAction], ma
                 push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), slice_le_bytes(ji), None);
                 push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), slice_le_bytes(wi), None);
             } else {
-                let joints: Vec<[u16; 4]> = source().map(|v| ji[v]).collect();
+                let mut joints: Vec<[u16; 4]> = Vec::with_capacity(vc);
+                let mut weights: Vec<[f32; 4]> = Vec::with_capacity(vc);
+                if vc >= 8192 {
+                    // SAFETY: `[u16; 4]` and `[f32; 4]` are `Copy` and every index `0..vc` is written below.
+                    unsafe {
+                        joints.set_len(vc);
+                        weights.set_len(vc);
+                    }
+                    let jd = joints.as_mut_ptr() as usize;
+                    let wd = weights.as_mut_ptr() as usize;
+                    crate::pool::parallel_for(vc, 4096, |beg, end| unsafe {
+                        let jp = jd as *mut [u16; 4];
+                        let wp = wd as *mut [f32; 4];
+                        for i in beg..end {
+                            let v = source_ids[i] as usize;
+                            *jp.add(i) = ji[v];
+                            *wp.add(i) = wi[v];
+                        }
+                    });
+                } else {
+                    for &v in source_ids {
+                        let v = v as usize;
+                        joints.push(ji[v]);
+                        weights.push(wi[v]);
+                    }
+                }
                 push_attribute(&mut bin, &mut bvs, &mut accs, "JOINTS_0", (5123, "VEC4"), slice_le_bytes(&joints), None);
-
-                let weights: Vec<[f32; 4]> = source().map(|v| wi[v]).collect();
                 push_attribute(&mut bin, &mut bvs, &mut accs, "WEIGHTS_0", (5126, "VEC4"), slice_le_bytes(&weights), None);
             }
             true
@@ -941,6 +1020,24 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                 if let Some(t) = em {
                     set.emissive = t;
                 }
+                let map_gray = |data: &mut [[f32; 4]], f: &(dyn Fn([f32; 4]) -> f32 + Sync)| {
+                    let n = data.len();
+                    if n >= 16_384 {
+                        let ptr = data.as_mut_ptr() as usize;
+                        crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                            let dp = ptr as *mut [f32; 4];
+                            for i in beg..end {
+                                let v = f(*dp.add(i));
+                                *dp.add(i) = [v, v, v, 1.0];
+                            }
+                        });
+                    } else {
+                        for px in data.iter_mut() {
+                            let v = f(*px);
+                            *px = [v, v, v, 1.0];
+                        }
+                    }
+                };
                 if let Some(exts) = m0.get("extensions") {
                     if let Some(cc) = exts.get("KHR_materials_clearcoat") {
                         let cf = cc.get("clearcoatFactor").and_then(Json::as_f64).map_or(0.0, |v| v as f32);
@@ -950,10 +1047,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, false))
                         {
-                            for px in &mut ct.data {
-                                let v = (px[0] * cf).clamp(0.0, 1.0);
-                                *px = [v, v, v, 1.0];
-                            }
+                            map_gray(&mut ct.data, &|px| (px[0] * cf).clamp(0.0, 1.0));
                             set.custom.insert("coat".to_string(), ct);
                         } else if cf > 1e-4 {
                             set.custom.insert("coat".to_string(), Tex2D::new(set.base_color.width, set.base_color.height, [cf, cf, cf, 1.0]));
@@ -965,10 +1059,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, false))
                         {
-                            for px in &mut crt.data {
-                                let v = (px[1] * crf).clamp(0.0, 1.0);
-                                *px = [v, v, v, 1.0];
-                            }
+                            map_gray(&mut crt.data, &|px| (px[1] * crf).clamp(0.0, 1.0));
                             set.custom.insert("coat_roughness".to_string(), crt);
                         }
                     }
@@ -979,10 +1070,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                             .and_then(Json::as_usize)
                             .and_then(|ti| decode_gltf_tex(ti, true))
                         {
-                            for px in &mut st.data {
-                                let v = px[0].max(px[1]).max(px[2]).clamp(0.0, 1.0);
-                                *px = [v, v, v, 1.0];
-                            }
+                            map_gray(&mut st.data, &|px| px[0].max(px[1]).max(px[2]).clamp(0.0, 1.0));
                             set.custom.insert("sheen".to_string(), st);
                         }
                     }
@@ -995,10 +1083,7 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                         .and_then(Json::as_usize)
                         .and_then(|ti| decode_gltf_tex(ti, false))
                     {
-                        for px in &mut st.data {
-                            let v = (px[0] * weight).clamp(0.0, 1.0);
-                            *px = [v, v, v, 1.0];
-                        }
+                        map_gray(&mut st.data, &|px| (px[0] * weight).clamp(0.0, 1.0));
                         set.custom.insert("subsurface".to_string(), st);
                     }
                 }
@@ -1008,11 +1093,24 @@ fn read_glb(bytes: &[u8], decode: bool) -> Result<SceneAsset, String> {
                     set.height = one.unwrap_or(height);
                 }
                 if m0.get("alphaMode").and_then(Json::as_str).is_some_and(|m| m != "OPAQUE") {
-                    let mut op = Tex2D::new(set.base_color.width, set.base_color.height, [1.0, 1.0, 1.0, 1.0]);
-                    for (dst, src) in op.data.iter_mut().zip(set.base_color.data.iter()) {
-                        *dst = [src[3], src[3], src[3], 1.0];
+                    let n = set.base_color.data.len();
+                    let mut op_data: Vec<[f32; 4]> = Vec::with_capacity(n);
+                    if n >= 16_384 {
+                        // SAFETY: `[f32; 4]` is `Copy` and every index `0..n` is written below.
+                        unsafe { op_data.set_len(n) };
+                        let dst = op_data.as_mut_ptr() as usize;
+                        let src = &set.base_color.data;
+                        crate::pool::parallel_for(n, 4096, |beg, end| unsafe {
+                            let dp = dst as *mut [f32; 4];
+                            for i in beg..end {
+                                let a = src[i][3];
+                                *dp.add(i) = [a, a, a, 1.0];
+                            }
+                        });
+                    } else {
+                        op_data.extend(set.base_color.data.iter().map(|src| [src[3], src[3], src[3], 1.0]));
                     }
-                    set.custom.insert("opacity".to_string(), op);
+                    set.custom.insert("opacity".to_string(), Tex2D { width: set.base_color.width, height: set.base_color.height, data: op_data });
                 }
                 pbr_textures = Some(set);
             }
@@ -1658,8 +1756,21 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                         let byte_len = arr_len.checked_mul(4).ok_or("truncated f32 FBX array")?;
                         if byte_len > raw.len() { return Err("truncated f32 FBX array".into()); }
                         let mut v = Vec::with_capacity(arr_len);
-                        for chunk in raw[..byte_len].chunks_exact(4) {
-                            v.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64);
+                        if arr_len >= 16_384 {
+                            // SAFETY: `f64` is `Copy` and every index `0..arr_len` is written below.
+                            unsafe { v.set_len(arr_len) };
+                            let dst = v.as_mut_ptr() as usize;
+                            crate::pool::parallel_for(arr_len, 4096, |beg, end| unsafe {
+                                let dp = dst as *mut f64;
+                                for i in beg..end {
+                                    let o = i * 4;
+                                    *dp.add(i) = f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]) as f64;
+                                }
+                            });
+                        } else {
+                            for chunk in raw[..byte_len].chunks_exact(4) {
+                                v.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64);
+                            }
                         }
                         FbxProp::ArrF64(v)
                     }

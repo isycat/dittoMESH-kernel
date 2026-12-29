@@ -209,17 +209,22 @@ fn label_in(about: &str) -> Option<String> {
     Some(text.replace("\\\"", "\"").replace("\\\\", "\\"))
 }
 
-fn numbers(text: &str) -> Vec<f64> {
+#[inline]
+fn is_usd_num_byte(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+}
+
+fn numbers_seq(text: &str) -> Vec<f64> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n / 6);
     let mut i = 0;
     while i < n {
-        while i < n && !matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+        while i < n && !is_usd_num_byte(bytes[i]) {
             i += 1;
         }
         let start = i;
-        while i < n && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+        while i < n && is_usd_num_byte(bytes[i]) {
             i += 1;
         }
         if i > start {
@@ -231,7 +236,55 @@ fn numbers(text: &str) -> Vec<f64> {
     out
 }
 
-fn integers(text: &str) -> Vec<i32> {
+fn split_ascii_delimiters(text: &str, min_chunk: usize, is_tok: fn(u8) -> bool) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let chunks = (n / min_chunk).clamp(1, 32);
+    let step = n / chunks;
+    let mut ranges = Vec::with_capacity(chunks);
+    let mut start = 0usize;
+    for k in 1..chunks {
+        let mut cut = (k * step).max(start);
+        while cut < n && (bytes[cut] >= 0x80 || is_tok(bytes[cut])) {
+            cut += 1;
+        }
+        if cut > start && cut < n {
+            ranges.push((start, cut));
+            start = cut;
+        }
+    }
+    if start < n {
+        ranges.push((start, n));
+    }
+    ranges
+}
+
+fn numbers(text: &str) -> Vec<f64> {
+    if text.len() < 65_536 {
+        return numbers_seq(text);
+    }
+    let ranges = split_ascii_delimiters(text, 32_768, is_usd_num_byte);
+    if ranges.len() <= 1 {
+        return numbers_seq(text);
+    }
+    let mut parts: Vec<Vec<f64>> = vec![Vec::new(); ranges.len()];
+    let ptr = parts.as_mut_ptr() as usize;
+    crate::pool::parallel_for(ranges.len(), 1, |beg, end| unsafe {
+        let base = ptr as *mut Vec<f64>;
+        for idx in beg..end {
+            let (a, b) = ranges[idx];
+            *base.add(idx) = numbers_seq(&text[a..b]);
+        }
+    });
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+fn integers_seq(text: &str) -> Vec<i32> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n / 4);
@@ -261,7 +314,7 @@ fn integers(text: &str) -> Vec<i32> {
         }
         // Fallback if token is float-formatted (e.g. `1.0` or `1e2`).
         if i < n && matches!(bytes[i], b'.' | b'e' | b'E') {
-            while i < n && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+            while i < n && is_usd_num_byte(bytes[i]) {
                 i += 1;
             }
             if let Ok(f) = text[start..i].parse::<f64>() {
@@ -271,6 +324,31 @@ fn integers(text: &str) -> Vec<i32> {
             let signed = if neg { -val } else { val };
             out.push(signed.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
         }
+    }
+    out
+}
+
+fn integers(text: &str) -> Vec<i32> {
+    if text.len() < 65_536 {
+        return integers_seq(text);
+    }
+    let ranges = split_ascii_delimiters(text, 32_768, is_usd_num_byte);
+    if ranges.len() <= 1 {
+        return integers_seq(text);
+    }
+    let mut parts: Vec<Vec<i32>> = vec![Vec::new(); ranges.len()];
+    let ptr = parts.as_mut_ptr() as usize;
+    crate::pool::parallel_for(ranges.len(), 1, |beg, end| unsafe {
+        let base = ptr as *mut Vec<i32>;
+        for idx in beg..end {
+            let (a, b) = ranges[idx];
+            *base.add(idx) = integers_seq(&text[a..b]);
+        }
+    });
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in parts {
+        out.extend_from_slice(&part);
     }
     out
 }
