@@ -309,19 +309,86 @@ pub(crate) fn keep_imported(mesh: &mut Mesh, normals: &[V3]) {
 pub(crate) fn same_triangles(old: &[u32], now: impl Fn(u32) -> u32, new: &[u32], was: impl Fn(u32) -> u32) -> Vec<u32> {
     // The names from the lowest on, and the place of that corner.
     let named = |t: usize, names: [u32; 3]| {
-        let first = (0..3).min_by_key(|&k| names[k])?;
-        (!names.contains(&NONE)).then(|| ([0, 1, 2].map(|k| names[(first + k) % 3]), (t * 3 + first) as u32))
+        if names[0] == NONE || names[1] == NONE || names[2] == NONE {
+            return None;
+        }
+        let first = if names[0] <= names[1] && names[0] <= names[2] {
+            0
+        } else if names[1] <= names[2] {
+            1
+        } else {
+            2
+        };
+        let rot = match first {
+            0 => names,
+            1 => [names[1], names[2], names[0]],
+            _ => [names[2], names[0], names[1]],
+        };
+        Some((rot, (t * 3 + first) as u32))
     };
     let turn = |corner: u32, by: u32| corner / 3 * 3 + (corner % 3 + by) % 3;
-    let mut known: DetHashMap<[u32; 3], u32> = det_map_with_capacity(old.len() / 3);
+    let mut old_named: Vec<([u32; 3], u32)> = Vec::with_capacity(old.len() / 3);
+    let mut max_first = 0u32;
     for (t, tri) in old.chunks_exact(3).enumerate() {
-        if let Some((names, at)) = named(t, [0, 1, 2].map(|k| now(tri[k]))) {
-            known.insert(names, at);
+        if let Some((names, at)) = named(t, [now(tri[0]), now(tri[1]), now(tri[2])]) {
+            if names[0] > max_first {
+                max_first = names[0];
+            }
+            old_named.push((names, at));
         }
     }
     let mut from = vec![NONE; new.len()];
+    if old_named.is_empty() {
+        return from;
+    }
+    let bucket_cap = (old.len().saturating_mul(2)).max(4096);
+    if (max_first as usize) < bucket_cap {
+        let nb = max_first as usize + 1;
+        let mut deg = vec![0u32; nb];
+        for &(names, _) in &old_named {
+            deg[names[0] as usize] += 1;
+        }
+        let mut off = vec![0usize; nb + 1];
+        for b in 0..nb {
+            off[b + 1] = off[b] + deg[b] as usize;
+        }
+        let total = off[nb];
+        let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(total);
+        // SAFETY: Every slot in `0..total` is written once below via `cursor`.
+        unsafe { entries.set_len(total); }
+        let mut cursor = off[..nb].to_vec();
+        for &(names, at) in &old_named {
+            let b = names[0] as usize;
+            let pos = cursor[b];
+            cursor[b] = pos + 1;
+            entries[pos] = (names[1], names[2], at);
+        }
+        for (t, tri) in new.chunks_exact(3).enumerate() {
+            let Some((names, at)) = named(t, [was(tri[0]), was(tri[1]), was(tri[2])]) else { continue };
+            let b = names[0] as usize;
+            if b >= nb {
+                continue;
+            }
+            // Reverse scan matches HashMap's last-insert-wins semantics on duplicate triangles.
+            let Some(&(_, _, source)) = entries[off[b]..off[b + 1]]
+                .iter()
+                .rev()
+                .find(|&&(n1, n2, _)| n1 == names[1] && n2 == names[2])
+            else {
+                continue;
+            };
+            for k in 0..3 {
+                from[turn(at, k) as usize] = turn(source, k);
+            }
+        }
+        return from;
+    }
+    let mut known: DetHashMap<[u32; 3], u32> = det_map_with_capacity(old_named.len());
+    for (names, at) in old_named {
+        known.insert(names, at);
+    }
     for (t, tri) in new.chunks_exact(3).enumerate() {
-        let Some((names, at)) = named(t, [0, 1, 2].map(|k| was(tri[k]))) else { continue };
+        let Some((names, at)) = named(t, [was(tri[0]), was(tri[1]), was(tri[2])]) else { continue };
         let Some(&source) = known.get(&names) else { continue };
         for k in 0..3 {
             from[turn(at, k) as usize] = turn(source, k);

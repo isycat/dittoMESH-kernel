@@ -943,7 +943,8 @@ fn analyze_chart_topo_with_scratch(
 
     let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
     let mut bnd_next: Vec<usize> = Vec::new();
-    let mut bnd_head: DetHashMap<usize, (usize, usize)> = DetHashMap::default();
+    let mut bnd_head = vec![usize::MAX; total_corners];
+    let mut bnd_tail = vec![usize::MAX; total_corners];
 
     for (ci, &lf) in chart_faces.iter().enumerate() {
         let vs = data.face_verts_slice(lf);
@@ -959,15 +960,12 @@ fn analyze_chart_topo_with_scratch(
                 let idx = bnd_he.len();
                 bnd_he.push((ra, rb, vs[k], vs[nk]));
                 bnd_next.push(usize::MAX);
-                match bnd_head.entry(ra) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert((idx, idx));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        let (_, tail) = slot.get_mut();
-                        bnd_next[*tail] = idx;
-                        *tail = idx;
-                    }
+                if bnd_head[ra] == usize::MAX {
+                    bnd_head[ra] = idx;
+                    bnd_tail[ra] = idx;
+                } else {
+                    bnd_next[bnd_tail[ra]] = idx;
+                    bnd_tail[ra] = idx;
                 }
             }
         }
@@ -995,14 +993,13 @@ fn analyze_chart_topo_with_scratch(
             bnd_vert_loop.entry(vb).or_insert(loop_id);
             guard += 1;
             let mut next_opt = None;
-            if let Some(&(mut ni, _)) = bnd_head.get(&rb) {
-                while ni != usize::MAX {
-                    if !he_visited[ni] {
-                        next_opt = Some(ni);
-                        break;
-                    }
-                    ni = bnd_next[ni];
+            let mut ni = bnd_head[rb];
+            while ni != usize::MAX {
+                if !he_visited[ni] {
+                    next_opt = Some(ni);
+                    break;
                 }
+                ni = bnd_next[ni];
             }
             match next_opt {
                 Some(ni) => cur = ni,
