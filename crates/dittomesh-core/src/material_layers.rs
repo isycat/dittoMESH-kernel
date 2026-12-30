@@ -2784,7 +2784,7 @@ impl MaterialLayerStack {
             return [0, 0, 0, 0];
         }
         let mut images = Images { base: Some(out_base), aorm: Some(out_aorm), normal: out_normal, emissive: out_emissive };
-        texture_pack::pack(&self.composite, (w, h), &[[x0, y0, x1, y1]], &mut images, true);
+        texture_pack::pack_direct(&self.composite, (w, h), &[[x0, y0, x1, y1]], &mut images, true);
         [x0, h - y1, x1 - x0, y1 - y0]
     }
 
@@ -2826,7 +2826,7 @@ impl MaterialLayerStack {
         self.last_eval_tiles.clear();
         if full_repack {
             self.eval_rects_scratch = rects;
-            texture_pack::pack(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
+            texture_pack::pack_direct(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
             out_rects[0] = [0, 0, w, h];
             return (1, PACK_CH_ALL);
         }
@@ -6561,7 +6561,17 @@ impl MaterialLayerStack {
         if actual_need_normal {
             // Pad heights into UV gutters first, so that UV borders don't look like cliffs.
             if has_gutter {
-                Gutter::new(is_full, &self.uv_gutter_source, &gutter_pairs).pad(&mut self.composite.height);
+                let gutter = Gutter::new(
+                    is_full,
+                    has_gutter_index,
+                    wu,
+                    tile_cols,
+                    &self.uv_gutter_source,
+                    &self.tile_has_gutter,
+                    &self.gutter_by_tile,
+                    &gutter_pairs,
+                );
+                gutter.pad(&mut self.composite.height);
             }
             // Scale Scharr gradient strength linearly with tile resolution so physical UV height slopes
             // render with identical bump depth at 256, 512, 1K, 2K, and 4K resolutions.
@@ -6607,21 +6617,17 @@ impl MaterialLayerStack {
         }
 
         if has_gutter {
-            let gutter = Gutter::new(is_full, &self.uv_gutter_source, &gutter_pairs);
-            if need_base {
-                gutter.pad(&mut self.composite.base_color);
-            }
-            if need_aorm {
-                gutter.pad(&mut self.composite.metallic);
-                gutter.pad(&mut self.composite.roughness);
-                gutter.pad(&mut self.composite.ao);
-            }
-            if actual_need_normal {
-                gutter.pad(&mut self.composite.normal);
-            }
-            if need_emissive {
-                gutter.pad(&mut self.composite.emissive);
-            }
+            let gutter = Gutter::new(
+                is_full,
+                has_gutter_index,
+                wu,
+                tile_cols,
+                &self.uv_gutter_source,
+                &self.tile_has_gutter,
+                &self.gutter_by_tile,
+                &gutter_pairs,
+            );
+            gutter.pad_composite(&mut self.composite, need_base, need_aorm, actual_need_normal, need_emissive);
         }
         self.eval_gutter_scratch = gutter_pairs;
         self.eval_rects_scratch = comp_rects;
@@ -7222,13 +7228,36 @@ fn project_tex2d(
 enum Gutter<'a> {
     /// For each texel, the one to copy.
     Whole(&'a [u32]),
+    /// Only tiles with gutter pixels, avoiding full-texture scans on full evaluations.
+    Indexed {
+        width: usize,
+        tile_cols: usize,
+        tile_has_gutter: &'a [u8],
+        by_tile: &'a [Vec<(u32, u32)>],
+    },
     /// Texels to write, each with the one to copy.
     Pairs(&'a [(u32, u32)]),
 }
 
 impl<'a> Gutter<'a> {
-    fn new(whole: bool, sources: &'a [u32], pairs: &'a [(u32, u32)]) -> Self {
-        if whole { Self::Whole(sources) } else { Self::Pairs(pairs) }
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        whole: bool,
+        has_index: bool,
+        width: usize,
+        tile_cols: usize,
+        sources: &'a [u32],
+        tile_has_gutter: &'a [u8],
+        by_tile: &'a [Vec<(u32, u32)>],
+        pairs: &'a [(u32, u32)],
+    ) -> Self {
+        if !whole {
+            Self::Pairs(pairs)
+        } else if has_index && tile_has_gutter.len() == by_tile.len() {
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile }
+        } else {
+            Self::Whole(sources)
+        }
     }
 
     fn pad<const N: usize>(&self, tex: &mut Texture<N>) {
@@ -7238,14 +7267,125 @@ impl<'a> Gutter<'a> {
             let texels = texels as *mut [f32; N];
             *texels.add(to) = *texels.add(from as usize);
         };
-        match self {
+        match *self {
             Self::Whole(sources) => parallel_for(sources.len().min(tex.data.len()), 1 << 15, |from, to| {
                 for (i, &source) in sources[from..to].iter().enumerate().filter(|(_, source)| **source != u32::MAX) {
                     copy(from + i, source);
                 }
             }),
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile } => {
+                let w_pow2 = width.is_power_of_two();
+                let w_mask = width.saturating_sub(1);
+                let w_shift = width.trailing_zeros();
+                let y_shift = w_shift + DIRTY_TILE_SHIFT;
+                let total = tex.data.len();
+                parallel_for(by_tile.len(), 16, |from, to| {
+                    for tid in from..to {
+                        if tile_has_gutter[tid] == 0 {
+                            continue;
+                        }
+                        let ty = tid / tile_cols;
+                        let tx = tid - ty * tile_cols;
+                        for &(dst, src) in &by_tile[tid] {
+                            let d = dst as usize;
+                            let belongs = if w_pow2 {
+                                (d >> y_shift) == ty && ((d & w_mask) >> DIRTY_TILE_SHIFT) == tx
+                            } else {
+                                ((d / width) >> DIRTY_TILE_SHIFT) == ty && ((d % width) >> DIRTY_TILE_SHIFT) == tx
+                            };
+                            if belongs && d < total && (src as usize) < total {
+                                copy(d, src);
+                            }
+                        }
+                    }
+                });
+            }
             Self::Pairs(pairs) => {
                 let run = |from: usize, to: usize| pairs[from..to].iter().for_each(|&(to, from)| copy(to as usize, from));
+                if pairs.len() >= 8_192 { parallel_for(pairs.len(), 2048, run) } else { run(0, pairs.len()) }
+            }
+        }
+    }
+
+    /// Pads all active composite channels in a single pass over the gutter mapping.
+    fn pad_composite(&self, composite: &mut Composite, need_base: bool, need_aorm: bool, need_normal: bool, need_emissive: bool) {
+        if !(need_base || need_aorm || need_normal || need_emissive) {
+            return;
+        }
+        let total = composite.base_color.data.len();
+        let bc_p = need_base.then(|| composite.base_color.data.as_mut_ptr() as usize);
+        let mt_p = need_aorm.then(|| composite.metallic.data.as_mut_ptr() as usize);
+        let rg_p = need_aorm.then(|| composite.roughness.data.as_mut_ptr() as usize);
+        let ao_p = need_aorm.then(|| composite.ao.data.as_mut_ptr() as usize);
+        let nr_p = need_normal.then(|| composite.normal.data.as_mut_ptr() as usize);
+        let em_p = need_emissive.then(|| composite.emissive.data.as_mut_ptr() as usize);
+        // SAFETY: sources lie within UV islands and are never written, and each gutter `to` is written at most once.
+        let copy_all = |to: usize, from: usize| unsafe {
+            if let Some(p) = bc_p {
+                let ptr = p as *mut [f32; 4];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = mt_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = rg_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = ao_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = nr_p {
+                let ptr = p as *mut [f32; 3];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = em_p {
+                let ptr = p as *mut [f32; 3];
+                *ptr.add(to) = *ptr.add(from);
+            }
+        };
+        match *self {
+            Self::Whole(sources) => parallel_for(sources.len().min(total), 1 << 15, |from, to| {
+                for (i, &source) in sources[from..to].iter().enumerate() {
+                    if source != u32::MAX {
+                        copy_all(from + i, source as usize);
+                    }
+                }
+            }),
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile } => {
+                let w_pow2 = width.is_power_of_two();
+                let w_mask = width.saturating_sub(1);
+                let w_shift = width.trailing_zeros();
+                let y_shift = w_shift + DIRTY_TILE_SHIFT;
+                parallel_for(by_tile.len(), 16, |from, to| {
+                    for tid in from..to {
+                        if tile_has_gutter[tid] == 0 {
+                            continue;
+                        }
+                        let ty = tid / tile_cols;
+                        let tx = tid - ty * tile_cols;
+                        for &(dst, src) in &by_tile[tid] {
+                            let d = dst as usize;
+                            let belongs = if w_pow2 {
+                                (d >> y_shift) == ty && ((d & w_mask) >> DIRTY_TILE_SHIFT) == tx
+                            } else {
+                                ((d / width) >> DIRTY_TILE_SHIFT) == ty && ((d % width) >> DIRTY_TILE_SHIFT) == tx
+                            };
+                            if belongs && d < total && (src as usize) < total {
+                                copy_all(d, src as usize);
+                            }
+                        }
+                    }
+                });
+            }
+            Self::Pairs(pairs) => {
+                let run = |from: usize, to: usize| {
+                    for &(dst, src) in &pairs[from..to] {
+                        copy_all(dst as usize, src as usize);
+                    }
+                };
                 if pairs.len() >= 8_192 { parallel_for(pairs.len(), 2048, run) } else { run(0, pairs.len()) }
             }
         }

@@ -956,8 +956,10 @@ impl Dabs<'_> {
         let lanes = |plane: &[f32; TEXELS], row: usize| -> Lanes { std::array::from_fn(|k| plane[start + row * SIDE + k]) };
         let mut remaining = [[1.0f32; LANES]; LANES];
         let mut sat_mask = [0u8; LANES];
+        let mut touched_rows = 0u8;
         let mut copies = [[0u8; LANES]; LANES];
         let mut edges: Option<[Edge; LANES]> = None;
+        let multi_copy = self.copies.len() > 1;
         'copies: for (copy, centers) in self.copies.iter().enumerate() {
             if !around[copy].meets(&sheet.blocks[at], widest) {
                 continue;
@@ -971,6 +973,7 @@ impl Dabs<'_> {
                     let uniform = sheet.least[at] <= self.radius;
                     let uniform_r2 = self.radius * self.radius;
                     let uniform_inv = 1.0 / self.radius;
+                    let zero_hardness = self.hardness <= 0.0;
                     std::array::from_fn(|row| {
                         if row_masks[row] == 0 {
                             return Edge {
@@ -988,7 +991,11 @@ impl Dabs<'_> {
                             });
                             (radius.map(|r| r * r), radius.map(|r| 1.0 / r))
                         };
-                        let (inv_soft, hard_soft) = if NEEDS_DIST {
+                        let (inv_soft, hard_soft) = if !NEEDS_DIST {
+                            ([0.0; LANES], [0.0; LANES])
+                        } else if zero_hardness {
+                            (inverse, [0.0; LANES])
+                        } else {
                             let reach = lanes(&sheet.reach, row);
                             // Keep the soft edge at least a texel wide.
                             let hard: Lanes = std::array::from_fn(|l| self.hardness.min((1.0 - reach[l] * 1.25 * inverse[l]).clamp(0.0, 0.995)));
@@ -997,8 +1004,6 @@ impl Dabs<'_> {
                                 std::array::from_fn(|l| inverse[l] * soft[l]),
                                 std::array::from_fn(|l| hard[l] * soft[l]),
                             )
-                        } else {
-                            ([0.0; LANES], [0.0; LANES])
                         };
                         Edge { radius_sq, inverse, inv_soft, hard_soft }
                     })
@@ -1038,7 +1043,6 @@ impl Dabs<'_> {
                     }
                     facing
                 });
-                let multi_copy = self.copies.len() > 1;
                 for (row, edge) in edges.iter().enumerate() {
                     let active = row_masks[row] & !sat_mask[row];
                     if active == 0 {
@@ -1056,6 +1060,7 @@ impl Dabs<'_> {
                     if hit_mask == 0 {
                         continue;
                     }
+                    touched_rows |= 1u8 << row;
                     let mut weight: Lanes = if NEEDS_DIST {
                         std::array::from_fn(|l| {
                             let distance = (dist_sq[l].sqrt() * edge.inv_soft[l] - edge.hard_soft[l]).clamp(0.0, 1.0);
@@ -1098,20 +1103,21 @@ impl Dabs<'_> {
                 }
             }
         }
-        if edges.is_none() {
+        if touched_rows == 0 {
             return [0; LANES];
         }
         std::array::from_fn(|row| {
             let rmask = row_masks[row];
-            if rmask == 0 {
+            if rmask == 0 || (touched_rows & (1u8 << row)) == 0 {
                 return 0;
             }
             let mut painted = 0;
+            let row_start = start + row * SIDE;
             for l in 0..LANES {
-                let texel = start + row * SIDE + l;
+                let texel = row_start + l;
                 let weight = 1.0 - remaining[row][l];
                 work.weight[texel] = weight;
-                work.copy[texel] = copies[row][l];
+                work.copy[texel] = if multi_copy { copies[row][l] } else { 0 };
                 painted |= u8::from(weight > 1e-6) << l;
             }
             painted & rmask

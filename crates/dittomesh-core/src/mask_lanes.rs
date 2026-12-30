@@ -275,6 +275,9 @@ pub(crate) fn generated(op: &MaskEffectOp, rect: Rect, view: MaskView) -> Textur
 
 fn blend(mask: &mut Lane, top: &Lane, mode: LayerBlendMode, opacity: f32) {
     let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 1e-6 {
+        return;
+    }
     match mode {
         LayerBlendMode::Normal | LayerBlendMode::PassThrough => {
             for (value, &t) in mask.iter_mut().zip(top) {
@@ -286,7 +289,6 @@ fn blend(mask: &mut Lane, top: &Lane, mode: LayerBlendMode, opacity: f32) {
                 *value += (*value * t - *value) * opacity;
             }
         }
-        _ if opacity <= 1e-6 => {}
         LayerBlendMode::Screen => {
             for (value, &s) in mask.iter_mut().zip(top) {
                 let b = *value;
