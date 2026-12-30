@@ -1350,7 +1350,10 @@ pub fn dissolve_selected_faces(
             }
         }
     }
-    let mut clusters: DetHashMap<u32, Vec<u32>> = DetHashMap::default();
+    let fc = topo.total_face_slots();
+    let mut root_slot = vec![NONE; fc];
+    let mut c_counts: Vec<u32> = Vec::new();
+    let mut sel_pairs: Vec<(u32, u32)> = Vec::new();
     let mut ring = Vec::with_capacity(8);
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
@@ -1362,11 +1365,37 @@ pub fn dissolve_selected_faces(
             offsets.push(corners.len() as u32);
             from.push(f);
         } else {
-            let r = uf_find(&mut parent, f);
-            clusters.entry(r).or_default().push(f);
+            let r = uf_find(&mut parent, f) as usize;
+            let slot = if root_slot[r] == NONE {
+                let s = c_counts.len() as u32;
+                root_slot[r] = s;
+                c_counts.push(0);
+                s
+            } else {
+                root_slot[r]
+            };
+            c_counts[slot as usize] += 1;
+            sel_pairs.push((slot, f));
         }
     }
-    for faces in clusters.values() {
+    let nc = c_counts.len();
+    let mut c_off = vec![0usize; nc + 1];
+    for i in 0..nc {
+        c_off[i + 1] = c_off[i] + c_counts[i] as usize;
+    }
+    let mut c_faces: Vec<u32> = Vec::with_capacity(c_off[nc]);
+    // SAFETY: Every slot in `0..c_off[nc]` is written once below via `c_cur`.
+    unsafe { c_faces.set_len(c_off[nc]); }
+    let mut c_cur = c_off[..nc].to_vec();
+    for (slot, f) in sel_pairs {
+        let su = slot as usize;
+        let pos = c_cur[su];
+        c_cur[su] = pos + 1;
+        c_faces[pos] = f;
+    }
+    let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
+    for ci in 0..nc {
+        let faces = &c_faces[c_off[ci]..c_off[ci + 1]];
         if faces.len() == 1 {
             topo.face_vertices(faces[0], &mut ring);
             if ring.len() >= 3 {
@@ -1376,7 +1405,7 @@ pub fn dissolve_selected_faces(
             }
             continue;
         }
-        let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
+        dir_edges.clear();
         let mut avg_n = [0.0f32; 3];
         for &f in faces {
             topo.face_vertices(f, &mut ring);

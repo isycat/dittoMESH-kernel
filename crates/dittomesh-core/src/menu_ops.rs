@@ -19,7 +19,7 @@
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::carry::Carry;
-use crate::det_hash::{DetHashMap, det_map_with_capacity};
+use crate::det_hash::DetHashMap;
 use crate::dirty::DirtyFlags;
 use crate::edit::EditResult;
 use crate::edit_b5;
@@ -2110,12 +2110,40 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             .collect()
     };
 
-    // Inline edge incidence slots `(t0, t1, count)` reused across passes (zero per-edge Vec allocs).
-    let mut edge_tris: DetHashMap<u64, (u32, u32, u8)> = det_map_with_capacity(tc * 3 / 2 + 16);
+    // Zero-hash lower-vertex CSR of `(hi, tri)` half-edges reused across passes.
+    let vc = mesh.geom.vertex_count();
+    let mut deg = vec![0u32; vc];
+    let mut off = vec![0usize; vc + 1];
+    let mut cursor = vec![0usize; vc];
+    let mut hi_tri: Vec<(u32, u32)> = Vec::with_capacity(tc * 3);
     let mut flipped_tri = vec![false; tc];
 
     for _ in 0..max_passes.clamp(1, 16) {
-        edge_tris.clear();
+        deg.fill(0);
+        for t in 0..tc {
+            let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+            if any_sel && !mesh.attrs.face_select.get(fid) { continue; }
+            let tb = t * 3;
+            let vs = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
+            for k in 0..3 {
+                let lo = vs[k].min(vs[(k + 1) % 3]) as usize;
+                if lo < vc {
+                    deg[lo] += 1;
+                }
+            }
+        }
+        off[0] = 0;
+        for v in 0..vc {
+            off[v + 1] = off[v] + deg[v] as usize;
+        }
+        let total = off[vc];
+        hi_tri.clear();
+        if hi_tri.capacity() < total {
+            hi_tri.reserve(total - hi_tri.capacity());
+        }
+        // SAFETY: Every slot in `0..total` is written once below via `cursor`.
+        unsafe { hi_tri.set_len(total); }
+        cursor.copy_from_slice(&off[..vc]);
         for t in 0..tc {
             let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if any_sel && !mesh.attrs.face_select.get(fid) { continue; }
@@ -2124,61 +2152,79 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             for k in 0..3 {
                 let u = vs[k];
                 let v = vs[(k + 1) % 3];
-                let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-                edge_tris
-                    .entry(key)
-                    .and_modify(|e| {
-                        if e.2 == 1 {
-                            e.1 = t as u32;
-                        }
-                        e.2 = e.2.saturating_add(1);
-                    })
-                    .or_insert((t as u32, NONE, 1));
+                let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                if lo < vc {
+                    let pos = cursor[lo];
+                    cursor[lo] = pos + 1;
+                    hi_tri[pos] = (hi, t as u32);
+                }
+            }
+        }
+        for lo in 0..vc {
+            let s = off[lo];
+            let e = off[lo + 1];
+            if e - s > 1 {
+                hi_tri[s..e].sort_unstable_by_key(|&(h, _)| h);
             }
         }
         flipped_tri.fill(false);
         let mut flips = 0u32;
-        for (&key, &(t0u, t1u, cnt)) in &edge_tris {
-            let (va, vb) = ((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32);
-            if cnt != 2 { continue; }
-            let (t0, t1) = (t0u as usize, t1u as usize);
-            if flipped_tri[t0] || flipped_tri[t1] { continue; }
-            let n0 = tri_nrms[t0];
-            let n1 = tri_nrms[t1];
-            if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
-            let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
-            let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
-            let mut u = va;
-            let mut v = vb;
-            let mut c0 = NONE;
-            for k in 0..3 {
-                if (vs0[k] == va && vs0[(k + 1) % 3] == vb) || (vs0[k] == vb && vs0[(k + 1) % 3] == va) {
-                    u = vs0[k];
-                    v = vs0[(k + 1) % 3];
-                    c0 = vs0[(k + 2) % 3];
-                    break;
+        for lo in 0..vc {
+            let s = off[lo];
+            let e = off[lo + 1];
+            if s == e { continue; }
+            let va = lo as u32;
+            let mut i = s;
+            while i < e {
+                let vb = hi_tri[i].0;
+                let mut j = i + 1;
+                while j < e && hi_tri[j].0 == vb {
+                    j += 1;
                 }
-            }
-            let c1 = vs1.iter().copied().find(|&x| x != u && x != v).unwrap_or(NONE);
-            if c0 == NONE || c1 == NONE || c0 == c1 { continue; }
-            // Check proposed flip doesn't create an existing edge or invert normal!
-            let new_key = if c0 < c1 { ((c0 as u64) << 32) | c1 as u64 } else { ((c1 as u64) << 32) | c0 as u64 };
-            if edge_tris.contains_key(&new_key) { continue; }
-            let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
-            let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
-            if dot3(fn0, n0) < 0.7 || dot3(fn1, n1) < 0.7 { continue; }
-            // acos is strictly decreasing on [-1, 1]: reject non-improving flips without calling acos().
-            let cur_max_cos = max_corner_cos(&mesh.geom, u, v, c0).max(max_corner_cos(&mesh.geom, v, u, c1));
-            let new_max_cos = max_corner_cos(&mesh.geom, c0, u, c1).max(max_corner_cos(&mesh.geom, c1, v, c0));
-            if new_max_cos < cur_max_cos && new_max_cos.acos() > cur_max_cos.acos() + 1e-4 {
-                mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&[c0, u, c1]);
-                mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&[c1, v, c0]);
-                tri_nrms[t0] = fn0;
-                tri_nrms[t1] = fn1;
-                flipped_tri[t0] = true;
-                flipped_tri[t1] = true;
-                flips += 1;
-                flipped.push((t0, t1));
+                if j - i != 2 {
+                    i = j;
+                    continue;
+                }
+                let (t0, t1) = (hi_tri[i].1 as usize, hi_tri[i + 1].1 as usize);
+                i = j;
+                if flipped_tri[t0] || flipped_tri[t1] { continue; }
+                let n0 = tri_nrms[t0];
+                let n1 = tri_nrms[t1];
+                if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
+                let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
+                let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
+                let mut u = va;
+                let mut v = vb;
+                let mut c0 = NONE;
+                for k in 0..3 {
+                    if (vs0[k] == va && vs0[(k + 1) % 3] == vb) || (vs0[k] == vb && vs0[(k + 1) % 3] == va) {
+                        u = vs0[k];
+                        v = vs0[(k + 1) % 3];
+                        c0 = vs0[(k + 2) % 3];
+                        break;
+                    }
+                }
+                let c1 = vs1.iter().copied().find(|&x| x != u && x != v).unwrap_or(NONE);
+                if c0 == NONE || c1 == NONE || c0 == c1 { continue; }
+                // Check proposed flip doesn't create an existing edge or invert normal!
+                let (nlo, nhi) = if c0 < c1 { (c0 as usize, c1) } else { (c1 as usize, c0) };
+                if nlo < vc && hi_tri[off[nlo]..off[nlo + 1]].iter().any(|&(h, _)| h == nhi) { continue; }
+                let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
+                let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
+                if dot3(fn0, n0) < 0.7 || dot3(fn1, n1) < 0.7 { continue; }
+                // acos is strictly decreasing on [-1, 1]: reject non-improving flips without calling acos().
+                let cur_max_cos = max_corner_cos(&mesh.geom, u, v, c0).max(max_corner_cos(&mesh.geom, v, u, c1));
+                let new_max_cos = max_corner_cos(&mesh.geom, c0, u, c1).max(max_corner_cos(&mesh.geom, c1, v, c0));
+                if new_max_cos < cur_max_cos && new_max_cos.acos() > cur_max_cos.acos() + 1e-4 {
+                    mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&[c0, u, c1]);
+                    mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&[c1, v, c0]);
+                    tri_nrms[t0] = fn0;
+                    tri_nrms[t1] = fn1;
+                    flipped_tri[t0] = true;
+                    flipped_tri[t1] = true;
+                    flips += 1;
+                    flipped.push((t0, t1));
+                }
             }
         }
         total_flips += flips;

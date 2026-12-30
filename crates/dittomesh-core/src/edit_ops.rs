@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use crate::attr::AttributeStore;
 use crate::carry::Carry;
-use crate::det_hash::{DetHashMap, det_map_with_capacity};
+use crate::det_hash::DetHashMap;
 use crate::dirty::DirtyTracker;
 use crate::edit::{self, EditResult, finish_topo_edit};
 use crate::geometry::GeometryStore;
@@ -1117,28 +1117,40 @@ pub fn proportional_translate(
 
     if connected_only {
         geom.ensure_adjacency();
-        let mut dist: DetHashMap<u32, f32> = det_map_with_capacity(selected.len() * 4);
-        let mut heap: BinaryHeap<DistNode> = BinaryHeap::new();
+        let mut dist = vec![f32::INFINITY; vc];
+        let mut touched: Vec<u32> = Vec::with_capacity(selected.len() * 4);
+        let mut heap: BinaryHeap<DistNode> = BinaryHeap::with_capacity(selected.len() * 4);
         for &v in &selected {
-            dist.insert(v, 0.0);
-            heap.push(DistNode { dist: 0.0, v });
+            let vu = v as usize;
+            if vu < vc && dist[vu] == f32::INFINITY {
+                dist[vu] = 0.0;
+                touched.push(v);
+                heap.push(DistNode { dist: 0.0, v });
+            }
         }
         while let Some(DistNode { dist: d, v }) = heap.pop() {
-            if d > dist.get(&v).copied().unwrap_or(f32::INFINITY) || d >= radius {
+            if d > dist[v as usize] || d >= radius {
                 continue;
             }
             let pv = geom.vertex_pos(v);
             for &nb in geom.adjacency.neighbors_of(v) {
+                let nbu = nb as usize;
                 let pn = geom.vertex_pos(nb);
-                let edge_len = ((pn[0] - pv[0]).powi(2) + (pn[1] - pv[1]).powi(2) + (pn[2] - pv[2]).powi(2)).sqrt();
-                let nd = d + edge_len;
-                if nd < radius && nd < dist.get(&nb).copied().unwrap_or(f32::INFINITY) {
-                    dist.insert(nb, nd);
+                let dx = pn[0] - pv[0];
+                let dy = pn[1] - pv[1];
+                let dz = pn[2] - pv[2];
+                let nd = d + (dx * dx + dy * dy + dz * dz).sqrt();
+                if nd < radius && nd < dist[nbu] {
+                    if dist[nbu] == f32::INFINITY {
+                        touched.push(nb);
+                    }
+                    dist[nbu] = nd;
                     heap.push(DistNode { dist: nd, v: nb });
                 }
             }
         }
-        for (v, d) in dist {
+        for v in touched {
+            let d = dist[v as usize];
             if d < radius {
                 let w = eval_falloff(d / radius, falloff);
                 if w > 0.0 {

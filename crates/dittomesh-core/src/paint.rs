@@ -1957,6 +1957,89 @@ pub fn bake_texture_to_vertex_colors(
         return 0;
     }
     let single_tile = (canvas.tiles.len() == 1).then(|| canvas.tiles.iter().next()).flatten();
+    if corner_uvs.is_none()
+        && let Some(vu) = vert_uvs
+    {
+        let vu_owned = vu.to_vec();
+        let vlen = vu_owned.len().min(vc);
+        let mut used = vec![0u8; vc];
+        for t in 0..tc {
+            let tb = t * 3;
+            let a = geom.tri_indices[tb] as usize;
+            let b = geom.tri_indices[tb + 1] as usize;
+            let c = geom.tri_indices[tb + 2] as usize;
+            if a >= vlen || b >= vlen || c >= vlen {
+                continue;
+            }
+            used[a] = 1;
+            used[b] = 1;
+            used[c] = 1;
+        }
+        let colors = ensure_vertex_colors(attrs, vc);
+        let baked = if vlen >= 8192 {
+            let cnt = std::sync::atomic::AtomicU32::new(0);
+            let colors_p = colors.as_mut_ptr() as usize;
+            let used_ref = &used;
+            let vu_ref = &vu_owned;
+            parallel_for(vlen, 2048, |beg, end| unsafe {
+                let dst = colors_p as *mut [f32; 4];
+                let mut local = 0u32;
+                if let Some((&only_udim, only_tile)) = single_tile {
+                    for v in beg..end {
+                        if used_ref[v] == 0 {
+                            continue;
+                        }
+                        let (udim, lu, lv) = UdimTextureSet::uv_to_udim(vu_ref[v][0], vu_ref[v][1]);
+                        if udim == only_udim {
+                            *dst.add(v) = only_tile.sample_bilinear(lu, lv);
+                            local += 1;
+                        }
+                    }
+                } else {
+                    for v in beg..end {
+                        if used_ref[v] == 0 {
+                            continue;
+                        }
+                        if let Some(col) = canvas.sample_uv(vu_ref[v][0], vu_ref[v][1]) {
+                            *dst.add(v) = col;
+                            local += 1;
+                        }
+                    }
+                }
+                if local > 0 {
+                    cnt.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            cnt.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            let mut local = 0u32;
+            if let Some((&only_udim, only_tile)) = single_tile {
+                for v in 0..vlen {
+                    if used[v] == 0 {
+                        continue;
+                    }
+                    let (udim, lu, lv) = UdimTextureSet::uv_to_udim(vu_owned[v][0], vu_owned[v][1]);
+                    if udim == only_udim {
+                        colors[v] = only_tile.sample_bilinear(lu, lv);
+                        local += 1;
+                    }
+                }
+            } else {
+                for v in 0..vlen {
+                    if used[v] == 0 {
+                        continue;
+                    }
+                    if let Some(col) = canvas.sample_uv(vu_owned[v][0], vu_owned[v][1]) {
+                        colors[v] = col;
+                        local += 1;
+                    }
+                }
+            }
+            local
+        };
+        dirty.mark_all_dirty(vc as u32);
+        return baked;
+    }
     let mut sum = vec![[0.0f32; 4]; vc];
     let mut cnt = vec![0u32; vc];
     for t in 0..tc {
