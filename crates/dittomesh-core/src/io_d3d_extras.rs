@@ -109,17 +109,21 @@ fn read_clip(r: &mut Reader<'_>, bones: usize) -> Result<RigAction, String> {
     let name = r.read_str()?;
     // The bytes of one key.
     let count = r.read_count(49)?;
+    let raw = r.take(count * 49)?;
     let mut keyframes = Vec::with_capacity(count);
-    for _ in 0..count {
-        let bone_id = u16::try_from(r.read_u32()?).ok().filter(|&b| usize::from(b) < bones).ok_or("invalid bone of a clip in .d3d")?;
-        let interp = match r.read_u8()? {
+    for rec in raw.chunks_exact(49) {
+        let bone_id = u16::try_from(u32::from_le_bytes(rec[0..4].try_into().unwrap()))
+            .ok()
+            .filter(|&b| usize::from(b) < bones)
+            .ok_or("invalid bone of a clip in .d3d")?;
+        let interp = match rec[4] {
             0 => KeyframeInterp::Step,
             2 => KeyframeInterp::SmoothStep,
             _ => KeyframeInterp::Linear,
         };
-        let mut v = [0.0; 11];
-        for value in &mut v {
-            *value = r.read_f32()?;
+        let mut v = [0.0f32; 11];
+        for (dst, b) in v.iter_mut().zip(rec[5..49].chunks_exact(4)) {
+            *dst = f32::from_le_bytes(b.try_into().unwrap());
         }
         let [time, x, y, z, rx, ry, rz, rw, sx, sy, sz] = v;
         keyframes.push(BoneKeyframe { time, bone_id, location: [x, y, z], rotation: [rx, ry, rz, rw], scale: [sx, sy, sz], interp });
@@ -296,8 +300,11 @@ fn write_bits(out: &mut Vec<u8>, bits: &BitSet, order: impl Iterator<Item = u32>
 
 fn read_bits(r: &mut Reader<'_>, bits: &mut BitSet, len: usize, place: impl Fn(usize) -> Option<u32>) -> Result<(), String> {
     bits.resize(len, false);
-    for _ in 0..r.read_u32()? {
-        let at = place(r.read_u32()? as usize).filter(|&at| (at as usize) < len).ok_or("invalid flag in .d3d")?;
+    let count = r.read_count(4)?;
+    let raw = r.take(count * 4)?;
+    for chunk in raw.chunks_exact(4) {
+        let idx = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
+        let at = place(idx).filter(|&at| (at as usize) < len).ok_or("invalid flag in .d3d")?;
         bits.set(at as usize, true);
     }
     Ok(())
@@ -490,9 +497,14 @@ fn read_columns(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
         (AttrDomain::Face, Some(topo)) => sized_column(column, topo.total_face_slots())?,
         (AttrDomain::Corner, Some(_)) => {
             let corners = Places::of(mesh).corners;
-            let mut placed = AttrColumn::new(column.attr_type(), corners.len());
-            placed.set_places(&corners, &sized_column(column, corners.len())?);
-            placed
+            let column = sized_column(column, corners.len())?;
+            if corners.iter().enumerate().all(|(i, &c)| c as usize == i) {
+                column
+            } else {
+                let mut placed = AttrColumn::new(column.attr_type(), corners.len());
+                placed.set_places(&corners, &column);
+                placed
+            }
         }
         (AttrDomain::Edge, _) => return Err("misplaced edge attribute in .d3d".into()),
         _ => column,
@@ -525,11 +537,17 @@ fn write_edge_columns(out: &mut Vec<u8>, mesh: &Mesh) {
             write_u32(out, topo.edge_v0[edge as usize]);
             write_u32(out, topo.edge_v1[edge as usize]);
         }
+        let identity = edges.len() == topo.total_edge_slots()
+            && edges.iter().enumerate().all(|(i, &e)| e as usize == i);
         write_u32(out, columns.len() as u32);
         for ((domain, name), column) in columns {
-            let mut column = column.clone();
-            column.permute(&edges);
-            write_column(out, *domain, name, &column);
+            if identity && column.len() == edges.len() {
+                write_column(out, *domain, name, column);
+            } else {
+                let mut column = column.clone();
+                column.permute(&edges);
+                write_column(out, *domain, name, &column);
+            }
         }
     });
 }
@@ -537,10 +555,12 @@ fn write_edge_columns(out: &mut Vec<u8>, mesh: &Mesh) {
 fn read_edge_columns(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
     let topo = mesh.ensure_topology();
     let slots = topo.total_edge_slots();
-    let count = r.read_u32()? as usize;
-    let mut edges = Vec::with_capacity(count.min(slots));
-    for _ in 0..count {
-        let (a, b) = (r.read_u32()?, r.read_u32()?);
+    let count = r.read_count(8)?;
+    let raw = r.take(count * 8)?;
+    let mut edges = Vec::with_capacity(count);
+    for pair in raw.chunks_exact(8) {
+        let a = u32::from_le_bytes(pair[0..4].try_into().unwrap());
+        let b = u32::from_le_bytes(pair[4..8].try_into().unwrap());
         // `set_places` passes over an edge that is not there.
         edges.push(topo.find_edge(a, b).unwrap_or(NONE));
     }

@@ -169,12 +169,26 @@ fn write_triangle_uvs(out: &mut Vec<u8>, meshes: &[&Mesh]) {
         write_u32(out, ordinal as u32);
         write_u32(out, tc as u32);
         out.reserve(tc * 40);
+        let mut chunk = [0u8; 40 * 128];
+        let mut used = 0usize;
         for (tri, indices) in mesh.geom.tri_indices.chunks_exact(3).enumerate() {
-            write_u32(out, face_ids[mesh.geom.tri_to_face[tri] as usize]);
-            for (j, &vertex) in indices.iter().enumerate() {
-                write_u32(out, vertex);
-                write_le_slice(out, &uv[3 * tri + j]);
+            if used == chunk.len() {
+                out.extend_from_slice(&chunk);
+                used = 0;
             }
+            let dst = &mut chunk[used..used + 40];
+            dst[0..4].copy_from_slice(&face_ids[mesh.geom.tri_to_face[tri] as usize].to_le_bytes());
+            for j in 0..3 {
+                let o = 4 + j * 12;
+                let [u, v] = uv[3 * tri + j];
+                dst[o..o + 4].copy_from_slice(&indices[j].to_le_bytes());
+                dst[o + 4..o + 8].copy_from_slice(&u.to_le_bytes());
+                dst[o + 8..o + 12].copy_from_slice(&v.to_le_bytes());
+            }
+            used += 40;
+        }
+        if used > 0 {
+            out.extend_from_slice(&chunk[..used]);
         }
     }
 }
@@ -379,9 +393,24 @@ fn write_mesh(out: &mut Vec<u8>, mesh: &Mesh) {
     write_u8(out, u8::from(has_skin));
     if let (Some(si), Some(sw)) = (skin_idx, skin_wgt) {
         out.reserve(vc * 24);
+        let mut chunk = [0u8; 24 * 256];
+        let mut used = 0usize;
         for i in 0..vc {
-            write_le_slice(out, &si[i]);
-            write_le_slice(out, &sw[i]);
+            if used == chunk.len() {
+                out.extend_from_slice(&chunk);
+                used = 0;
+            }
+            let dst = &mut chunk[used..used + 24];
+            let idx = si[i];
+            let wgt = sw[i];
+            for k in 0..4 {
+                dst[k * 2..k * 2 + 2].copy_from_slice(&idx[k].to_le_bytes());
+                dst[8 + k * 4..12 + k * 4].copy_from_slice(&wgt[k].to_le_bytes());
+            }
+            used += 24;
+        }
+        if used > 0 {
+            out.extend_from_slice(&chunk[..used]);
         }
     }
 

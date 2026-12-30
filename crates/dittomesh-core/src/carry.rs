@@ -901,7 +901,7 @@ fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) +
 
 /// The mix of the vertices of `ring` that stands for a point on its outline.
 pub(crate) fn on_outline(positions: &[[f32; 3]], ring: &[u32], p: [f32; 3]) -> Weights {
-    let mut best = (f32::INFINITY, Weights::new());
+    let mut best: Option<(f32, u32, u32, f32)> = None;
     for (i, &a) in ring.iter().enumerate() {
         let b = ring[(i + 1) % ring.len()];
         let (pa, pb) = (positions[a as usize], positions[b as usize]);
@@ -909,9 +909,10 @@ pub(crate) fn on_outline(positions: &[[f32; 3]], ring: &[u32], p: [f32; 3]) -> W
         let length2: f32 = along.iter().map(|x| x * x).sum();
         let t = (along.iter().zip(&to).map(|(x, y)| x * y).sum::<f32>() / length2.max(1e-20)).clamp(0.0, 1.0);
         let distance: f32 = (0..3).map(|k| (to[k] - along[k] * t).powi(2)).sum();
-        if distance < best.0 {
-            best = (distance, [(a, 1.0 - t), (b, t)].into_iter().filter(|&(_, weight)| weight > 1e-6).collect());
+        if best.is_none_or(|(d, ..)| distance < d) {
+            best = Some((distance, a, b, t));
         }
     }
-    best.1
+    let Some((_, a, b, t)) = best else { return Weights::new() };
+    [(a, 1.0 - t), (b, t)].into_iter().filter(|&(_, weight)| weight > 1e-6).collect()
 }
