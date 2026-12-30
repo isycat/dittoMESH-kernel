@@ -492,46 +492,60 @@ impl Carry {
     /// Finds the place of every welded vertex on the old surface: the nearest point of the
     /// triangles that ended in it, one for each piece of the UV layout. Vertex values follow it too.
     fn place_welded(&mut self, geom: &GeometryStore) -> Option<WeldedCorners> {
-        let (new_of, old) = (self.welded.as_ref()?, self.corners.as_ref()?);
-        let mut moved: DetHashMap<u32, (f32, u32, [f32; 3])> = DetHashMap::default();
+        let Self { verts, blend_starts, blend_parts, welded, corners, .. } = self;
+        let (new_of, old) = (welded.as_ref()?, corners.as_ref()?);
+        let vc = geom.vertex_count();
+        let mut moved: Vec<(f32, u32, [f32; 3])> = vec![(f32::INFINITY, NONE, [0.0; 3]); vc];
         let chart_of_tri = old.charts();
-        let mut nearest: DetHashMap<(u32, u32), (f32, u32, [f32; 3])> = DetHashMap::with_capacity_and_hasher(geom.vertex_count() * 2, Default::default());
+        let mut nearest: DetHashMap<(u32, u32), (f32, u32, [f32; 3])> = DetHashMap::with_capacity_and_hasher(vc * 2, Default::default());
         for (t, tri) in old.tris.chunks_exact(3).enumerate() {
             for k in 0..3 {
                 let v = new_of[tri[k] as usize];
                 if v == NONE || tri[..k].iter().any(|&earlier| new_of[earlier as usize] == v) {
                     continue;
                 }
-                let (distance, weights) = old.closest(t, geom.vertex_pos(v));
+                let pos = geom.vertex_pos(v);
+                let (distance, weights) = old.closest(t, pos);
                 let best = nearest.entry((v, chart_of_tri[t])).or_insert((f32::INFINITY, NONE, [0.0; 3]));
                 if distance < best.0 {
                     *best = (distance, t as u32, weights);
                 }
-                let stands = old.positions.get(self.verts[v as usize] as usize) == Some(&geom.vertex_pos(v));
+                let stands = old.positions.get(verts[v as usize] as usize) == Some(&pos);
                 if !stands {
-                    let best = moved.entry(v).or_insert((f32::INFINITY, NONE, [0.0; 3]));
-                    if distance < best.0 {
-                        *best = (distance, t as u32, weights);
+                    if let Some(best) = moved.get_mut(v as usize) {
+                        if distance < best.0 {
+                            *best = (distance, t as u32, weights);
+                        }
                     }
                 }
             }
         }
-        let moved: Vec<(u32, [(u32, f32); 3], usize)> = moved
-            .into_iter()
-            .map(|(v, (_, t, weights))| {
-                let mut buf = [(0u32, 0.0f32); 3];
-                let mut len = 0;
-                for k in 0..3 {
-                    if weights[k] > 0.0 {
-                        buf[len] = (old.tris[t as usize * 3 + k], weights[k]);
-                        len += 1;
-                    }
+        for (v, &(_, t, weights)) in moved.iter().enumerate() {
+            if t == NONE {
+                continue;
+            }
+            let mut buf = [(0u32, 0.0f32); 3];
+            let mut len = 0;
+            for k in 0..3 {
+                if weights[k] > 0.0 {
+                    buf[len] = (old.tris[t as usize * 3 + k], weights[k]);
+                    len += 1;
                 }
-                (v, buf, len)
-            })
-            .collect();
-        for (v, buf, len) in moved {
-            self.set_vert_slice(v, &buf[..len]);
+            }
+            let parts = &buf[..len];
+            let source = match parts {
+                [] => NONE,
+                [(old_v, _)] => *old_v,
+                _ => {
+                    blend_parts.extend_from_slice(parts);
+                    blend_starts.push(blend_parts.len() as u32);
+                    (blend_starts.len() as u32 - 2) | BLEND
+                }
+            };
+            if verts.len() <= v {
+                verts.resize(v + 1, NONE);
+            }
+            verts[v] = source;
         }
         Some(WeldedCorners { chart_of_tri, places: nearest.into_iter().map(|(key, (_, t, weights))| (key, (t, weights))).collect() })
     }
@@ -622,17 +636,37 @@ impl OldCorners {
         for f in 0..slots {
             face_starts[f + 1] += face_starts[f];
         }
+        let tc = geom.tri_count();
         let mut next = face_starts.clone();
-        let mut face_tris = vec![0u32; geom.tri_count()];
-        for t in 0..geom.tri_count() {
+        let mut face_tris = Vec::with_capacity(tc);
+        // SAFETY: `u32` is `Copy`; every slot `0..tc` is written once in the loop below.
+        unsafe { face_tris.set_len(tc) };
+        for t in 0..tc {
             let place = &mut next[face_of(t)];
             face_tris[*place as usize] = t as u32;
             *place += 1;
         }
+        let vc = geom.vertex_count();
+        let positions = if vc >= 16_384 {
+            let mut out: Vec<[f32; 3]> = Vec::with_capacity(vc);
+            // SAFETY: `[f32; 3]` is `Copy`; every slot `0..vc` is written in disjoint ranges below.
+            unsafe { out.set_len(vc) };
+            let dst_p = out.as_mut_ptr() as usize;
+            let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+            parallel_for(vc, 8192, |s, e| unsafe {
+                let dst = dst_p as *mut [f32; 3];
+                for v in s..e {
+                    *dst.add(v) = [px[v], py[v], pz[v]];
+                }
+            });
+            out
+        } else {
+            (0..vc).map(|v| geom.vertex_pos(v as u32)).collect()
+        };
         Some(Self {
             columns,
-            positions: (0..geom.vertex_count()).map(|v| geom.vertex_pos(v as u32)).collect(),
-            tris: geom.tri_indices.clone(),
+            positions,
+            tris: crate::geometry::copy_on_all_cores(&geom.tri_indices),
             face_starts,
             face_tris,
         })
@@ -682,6 +716,54 @@ impl OldCorners {
     /// Calls `visit` with both vertices of every edge that triangles share, and the corners where
     /// that edge starts in two of them.
     fn each_shared_edge(&self, mut visit: impl FnMut(u32, u32, u32, u32)) {
+        let vc = self.positions.len();
+        let corners = (self.tris.len() / 3) * 3;
+        if corners >= 1024 && vc > 0 {
+            let mut ends = vec![0u32; vc + 1];
+            let mut in_bounds = true;
+            for tri in self.tris[..corners].chunks_exact(3) {
+                let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
+                let (a0, a1, a2) = (v0.min(v1) as usize, v1.min(v2) as usize, v2.min(v0) as usize);
+                if a0 >= vc || a1 >= vc || a2 >= vc {
+                    in_bounds = false;
+                    break;
+                }
+                ends[a0 + 1] += 1;
+                ends[a1 + 1] += 1;
+                ends[a2 + 1] += 1;
+            }
+            if in_bounds {
+                for v in 1..=vc {
+                    ends[v] += ends[v - 1];
+                }
+                let mut uses: Vec<(u32, u32)> = Vec::with_capacity(corners);
+                // SAFETY: `(u32, u32)` is `Copy`; every slot `0..corners` is written once below.
+                unsafe { uses.set_len(corners) };
+                for (t, tri) in self.tris[..corners].chunks_exact(3).enumerate() {
+                    let base = (t * 3) as u32;
+                    let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
+                    for (edge_idx, (u, v)) in [(v0, v1), (v1, v2), (v2, v0)].into_iter().enumerate() {
+                        let (a, b) = pair(u, v);
+                        let at = &mut ends[a as usize];
+                        uses[*at as usize] = (b, base + edge_idx as u32);
+                        *at += 1;
+                    }
+                }
+                let mut start = 0usize;
+                for (a, &end) in ends[..vc].iter().enumerate() {
+                    let end = end as usize;
+                    let around = &mut uses[start..end];
+                    around.sort_unstable();
+                    for two in around.windows(2) {
+                        if two[0].0 == two[1].0 {
+                            visit(a as u32, two[0].0, two[0].1, two[1].1);
+                        }
+                    }
+                    start = end;
+                }
+                return;
+            }
+        }
         let mut sides: Vec<(u32, u32, u32)> = Vec::with_capacity(self.tris.len());
         for (t, tri) in self.tris.chunks_exact(3).enumerate() {
             let base = (t * 3) as u32;

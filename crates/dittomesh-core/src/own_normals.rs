@@ -157,7 +157,9 @@ impl<T> Places<T> {
 
 /// The unit normal of every triangle corner, and zeros for corners without one of their own.
 fn normals_of(geom: &GeometryStore, codes: &[u32]) -> Vec<V3> {
-    let mut out = vec![[0.0f32; 3]; codes.len()];
+    let mut out: Vec<V3> = Vec::with_capacity(codes.len());
+    // SAFETY: `V3` is `Copy`; every corner `0..codes.len()` belongs to one vertex in `cov` and is written below.
+    unsafe { out.set_len(codes.len()) };
     let places = Places(out.as_mut_ptr());
     let cov = CornersOfVertices::of(geom);
     cov.each_chunk(|first, last| {
@@ -167,7 +169,11 @@ fn normals_of(geom: &GeometryStore, codes: &[u32]) -> Vec<V3> {
             let mut max_group = 0usize;
             for &corner in corners {
                 let code = codes[corner as usize];
-                let Some(normal) = weighted_normal(code, around(geom, corner as usize)) else { continue };
+                let Some(normal) = weighted_normal(code, around(geom, corner as usize)) else {
+                    // SAFETY: every corner belongs to one vertex.
+                    unsafe { places.put(corner, [0.0; 3]) };
+                    continue;
+                };
                 let group = (code >> (2 * HALF_BITS)) as usize;
                 match group {
                     // SAFETY: every corner belongs to one vertex.
@@ -203,7 +209,9 @@ fn normals_of(geom: &GeometryStore, codes: &[u32]) -> Vec<V3> {
 
 /// The numbers for the normals of all triangle corners. A corner with a zero normal gets none.
 fn codes_for(geom: &GeometryStore, normals: &[V3]) -> Vec<u32> {
-    let mut codes = vec![0u32; normals.len()];
+    let mut codes: Vec<u32> = Vec::with_capacity(normals.len());
+    // SAFETY: `u32` is `Copy`; every corner `0..normals.len()` belongs to one vertex in `cov` and is written below.
+    unsafe { codes.set_len(normals.len()) };
     let places = Places(codes.as_mut_ptr());
     let cov = CornersOfVertices::of(geom);
     cov.each_chunk(|first, last| {
@@ -216,7 +224,11 @@ fn codes_for(geom: &GeometryStore, normals: &[V3]) -> Vec<u32> {
             found.clear();
             own.clear();
             for &corner in corners {
-                let (Some(normal), Some((axes, _))) = (unit(normals[corner as usize]), axes(around(geom, corner as usize))) else { continue };
+                let (Some(normal), Some((axes, _))) = (unit(normals[corner as usize]), axes(around(geom, corner as usize))) else {
+                    // SAFETY: every corner belongs to one vertex.
+                    unsafe { places.put(corner, 0) };
+                    continue;
+                };
                 let at = found.iter().position(|(other, _)| dot(*other, normal) > SAME).unwrap_or(found.len());
                 if at == found.len() {
                     found.push((normal, 0));
@@ -350,23 +362,23 @@ impl Before {
             }
         }
         // Corners that shared a normal still do, unless they no longer share the vertex.
-        let kept: Vec<usize> = (0..from.len()).filter(|&corner| from[corner] != NONE).collect();
-        let mut sums: DetHashMap<(u32, u32, u32), V3> = det_map_with_capacity(kept.len());
         let key = |corner: usize| {
             let source = from[corner] as usize;
             let group = self.codes[source] >> (2 * HALF_BITS);
             (geom.tri_indices[corner], self.tris[source], if group == 0 { GROUPS as u32 + source as u32 } else { group })
         };
+        let kept: Vec<(usize, (u32, u32, u32))> = (0..from.len()).filter(|&corner| from[corner] != NONE).map(|corner| (corner, key(corner))).collect();
+        let mut sums: DetHashMap<(u32, u32, u32), V3> = det_map_with_capacity(kept.len());
         let own = |corner: usize| {
             let twice_area = || axes(around(geom, corner)).map(|(_, area)| self.normals[from[corner] as usize].map(|n| n * area));
             weighted_normal(moved[corner], around(geom, corner)).or_else(twice_area).unwrap_or_default()
         };
-        for &corner in &kept {
-            sums.entry(key(corner)).or_default().iter_mut().zip(own(corner)).for_each(|(sum, n)| *sum += n);
+        for &(corner, k) in &kept {
+            sums.entry(k).or_default().iter_mut().zip(own(corner)).for_each(|(sum, n)| *sum += n);
         }
         let mut normals = vec![[0.0; 3]; from.len()];
-        for corner in kept {
-            normals[corner] = unit(sums[&key(corner)]).unwrap_or_default();
+        for (corner, k) in kept {
+            normals[corner] = unit(sums[&k]).unwrap_or_default();
         }
         write(geom, attrs, &normals);
     }
