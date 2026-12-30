@@ -8043,6 +8043,33 @@ pub unsafe extern "C" fn dm_scene_raycast(
 })
 }
 
+/// The visible meshes that a ray meets, at most `max`, front to back: their ids into `out_ids`, and how far along the ray each
+/// begins into `out_t`. Returns how many there are.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_scene_raycast_all(
+    scene: *mut DmScene,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+    t_max: f32,
+    out_ids: *mut u64,
+    out_t: *mut f32,
+    max: u32,
+) -> u32 {
+    catch_ffi_panic("dm_scene_raycast_all", 0, || {
+    if scene.is_null() || out_ids.is_null() || out_t.is_null() { return 0; }
+    let hits = dittomesh_core::raycast_scene_all(unsafe { &mut (*scene).inner }, [ox, oy, oz], [dx, dy, dz], t_max);
+    let count = hits.len().min(max as usize);
+    for (i, hit) in hits[..count].iter().enumerate() {
+        unsafe {
+            *out_ids.add(i) = hit.mesh_id;
+            *out_t.add(i) = hit.hit.t;
+        }
+    }
+    count as u32
+})
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dm_mesh_sync_edit_overlay(
     scene: *mut DmScene,
@@ -8859,6 +8886,35 @@ pub unsafe extern "C" fn dm_mesh_pick_edge_ndc(
     vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
     dittomesh_core::pick_edge_ndc(mesh, &vp, ndc_x, ndc_y, max_ndc_dist)
         .map_or(DM_NO_HIT, |(e, _)| e)
+})
+}
+
+/// All vertices, edges or faces under a place of the view, at most `max`, into `out_indices`: what shows there first, then what
+/// the mesh covers, front to back. `reach` is in NDC as measured up and down, and `aspect` the view's width by its height.
+/// Returns how many there are.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dm_mesh_elements_under_ndc(
+    scene: *mut DmScene,
+    mesh_id: u64,
+    view_proj16: *const f32,
+    domain: u32,
+    ndc_x: f32,
+    ndc_y: f32,
+    reach: f32,
+    aspect: f32,
+    out_indices: *mut u32,
+    max: u32,
+) -> u32 {
+    catch_ffi_panic("dm_mesh_elements_under_ndc", 0, || {
+    if scene.is_null() || view_proj16.is_null() || out_indices.is_null() { return 0; }
+    let Some(mesh) = (unsafe { (*scene).inner.get_mut(mesh_id) }) else { return 0; };
+    let mut vp = [0.0f32; 16];
+    vp.copy_from_slice(unsafe { slice::from_raw_parts(view_proj16, 16) });
+    let domain = dittomesh_core::SelectionDomain::from_u32(domain);
+    let found = dittomesh_core::elements_under_ndc(mesh, &vp, domain, [ndc_x, ndc_y], reach, aspect, max as usize);
+    unsafe { std::ptr::copy_nonoverlapping(found.as_ptr(), out_indices, found.len()) };
+    found.len() as u32
 })
 }
 

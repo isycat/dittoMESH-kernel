@@ -237,28 +237,27 @@ pub fn fix_saddles(runs: &mut [SlabRuns]) -> usize {
                 }
             }
             // Faces across X: nodes (j, k), (j + 1, k), (j, k + 1), (j + 1, k + 1) at one i.
-            let mut js: Vec<i32> = Vec::with_capacity((r.rows_j.len() + up.rows_j.len()) * 2);
-            for &j in r.rows_j.iter().chain(up.rows_j.iter()) {
-                js.push(j - 1);
-                js.push(j);
-            }
-            js.sort_unstable();
-            js.dedup();
+            // A saddle requires `(a && d) || (b && c)` to be non-empty, so `j` must appear in `r` or `up`.
             let (mut ir, mut iu) = (0usize, 0usize);
-            for &j in &js {
-                while ir < r.rows_j.len() && r.rows_j[ir] < j {
+            while ir < r.rows_j.len() || iu < up.rows_j.len() {
+                let jr = if ir < r.rows_j.len() { r.rows_j[ir] } else { i32::MAX };
+                let ju = if iu < up.rows_j.len() { up.rows_j[iu] } else { i32::MAX };
+                let j = jr.min(ju);
+                let a: &[i32] = if jr == j { &r.tr_e[r.row(ir)] } else { &[] };
+                let b_idx = if jr == j { ir + 1 } else { ir };
+                let b: &[i32] = if b_idx < r.rows_j.len() && r.rows_j[b_idx] == j + 1 { &r.tr_e[r.row(b_idx)] } else { &[] };
+                let c: &[i32] = if ju == j { &up.tr_e[up.row(iu)] } else { &[] };
+                let d_idx = if ju == j { iu + 1 } else { iu };
+                let d: &[i32] = if d_idx < up.rows_j.len() && up.rows_j[d_idx] == j + 1 { &up.tr_e[up.row(d_idx)] } else { &[] };
+                if (!a.is_empty() && !d.is_empty()) || (!b.is_empty() && !c.is_empty()) {
+                    saddle_across_x(a, b, c, d, s as u32, j, &mut out);
+                }
+                if jr == j {
                     ir += 1;
                 }
-                while iu < up.rows_j.len() && up.rows_j[iu] < j {
+                if ju == j {
                     iu += 1;
                 }
-                let a: &[i32] = if ir < r.rows_j.len() && r.rows_j[ir] == j { &r.tr_e[r.row(ir)] } else { &[] };
-                let b_idx = if ir < r.rows_j.len() && r.rows_j[ir] == j { ir + 1 } else { ir };
-                let b: &[i32] = if b_idx < r.rows_j.len() && r.rows_j[b_idx] == j + 1 { &r.tr_e[r.row(b_idx)] } else { &[] };
-                let c: &[i32] = if iu < up.rows_j.len() && up.rows_j[iu] == j { &up.tr_e[up.row(iu)] } else { &[] };
-                let d_idx = if iu < up.rows_j.len() && up.rows_j[iu] == j { iu + 1 } else { iu };
-                let d: &[i32] = if d_idx < up.rows_j.len() && up.rows_j[d_idx] == j + 1 { &up.tr_e[up.row(d_idx)] } else { &[] };
-                saddle_across_x(a, b, c, d, s as u32, j, &mut out);
             }
             out
         });

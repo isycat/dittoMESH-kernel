@@ -1258,13 +1258,42 @@ fn solve_slim_island_with_options(
                         if done[0] { 0.0 } else { (rho_new[0] / rho[0]) * (alpha[0] / omega[0]) },
                         if done[1] { 0.0 } else { (rho_new[1] / rho[1]) * (alpha[1] / omega[1]) },
                     ];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            if !done[0] {
-                                p[i][0] = r[i][0] + beta[0] * (p[i][0] - omega[0] * v[i][0]);
+                    if use_par_mvc {
+                        let io_p = is_outer.as_ptr() as usize;
+                        let r_p = r.as_ptr() as usize;
+                        let v_p = v.as_ptr() as usize;
+                        let p_p = p.as_mut_ptr() as usize;
+                        let (d0, d1) = (done[0], done[1]);
+                        let (b0, b1) = (beta[0], beta[1]);
+                        let (o0, o1) = (omega[0], omega[1]);
+                        crate::pool::parallel_for(nl, MVC_CHUNK, |beg, end| unsafe {
+                            let io = io_p as *const bool;
+                            let rp = r_p as *const [f64; 2];
+                            let vp = v_p as *const [f64; 2];
+                            let pp = p_p as *mut [f64; 2];
+                            for i in beg..end {
+                                if !*io.add(i) {
+                                    let pv = &mut *pp.add(i);
+                                    let rv = *rp.add(i);
+                                    let vv = *vp.add(i);
+                                    if !d0 {
+                                        pv[0] = rv[0] + b0 * (pv[0] - o0 * vv[0]);
+                                    }
+                                    if !d1 {
+                                        pv[1] = rv[1] + b1 * (pv[1] - o1 * vv[1]);
+                                    }
+                                }
                             }
-                            if !done[1] {
-                                p[i][1] = r[i][1] + beta[1] * (p[i][1] - omega[1] * v[i][1]);
+                        });
+                    } else {
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                if !done[0] {
+                                    p[i][0] = r[i][0] + beta[0] * (p[i][0] - omega[0] * v[i][0]);
+                                }
+                                if !done[1] {
+                                    p[i][1] = r[i][1] + beta[1] * (p[i][1] - omega[1] * v[i][1]);
+                                }
                             }
                         }
                     }
@@ -1283,17 +1312,61 @@ fn solve_slim_island_with_options(
                         break;
                     }
                     let mut s2 = [0.0f64; 2];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            if !done[0] {
-                                let si = r[i][0] - alpha[0] * v[i][0];
-                                s_vec[i][0] = si;
-                                s2[0] += si * si;
+                    if use_par_mvc {
+                        let io_p = is_outer.as_ptr() as usize;
+                        let r_p = r.as_ptr() as usize;
+                        let v_p = v.as_ptr() as usize;
+                        let sv_p = s_vec.as_mut_ptr() as usize;
+                        let s4_p = mvc_sums4.as_mut_ptr() as usize;
+                        let (d0, d1) = (done[0], done[1]);
+                        let (a0, a1) = (alpha[0], alpha[1]);
+                        crate::pool::parallel_for(n_mvc_chunks, 1, |cb, ce| unsafe {
+                            let io = io_p as *const bool;
+                            let rp = r_p as *const [f64; 2];
+                            let vp = v_p as *const [f64; 2];
+                            let sp = sv_p as *mut [f64; 2];
+                            let s4 = s4_p as *mut [f64; 4];
+                            for ch in cb..ce {
+                                let beg = ch * MVC_CHUNK;
+                                let end = (beg + MVC_CHUNK).min(nl);
+                                let (mut acc0, mut acc1) = (0.0f64, 0.0f64);
+                                for i in beg..end {
+                                    if !*io.add(i) {
+                                        let sv = &mut *sp.add(i);
+                                        let rv = *rp.add(i);
+                                        let vv = *vp.add(i);
+                                        if !d0 {
+                                            let si = rv[0] - a0 * vv[0];
+                                            sv[0] = si;
+                                            acc0 += si * si;
+                                        }
+                                        if !d1 {
+                                            let si = rv[1] - a1 * vv[1];
+                                            sv[1] = si;
+                                            acc1 += si * si;
+                                        }
+                                    }
+                                }
+                                *s4.add(ch) = [acc0, acc1, 0.0, 0.0];
                             }
-                            if !done[1] {
-                                let si = r[i][1] - alpha[1] * v[i][1];
-                                s_vec[i][1] = si;
-                                s2[1] += si * si;
+                        });
+                        for &[c0, c1, _, _] in &mvc_sums4 {
+                            s2[0] += c0;
+                            s2[1] += c1;
+                        }
+                    } else {
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                if !done[0] {
+                                    let si = r[i][0] - alpha[0] * v[i][0];
+                                    s_vec[i][0] = si;
+                                    s2[0] += si * si;
+                                }
+                                if !done[1] {
+                                    let si = r[i][1] - alpha[1] * v[i][1];
+                                    s_vec[i][1] = si;
+                                    s2[1] += si * si;
+                                }
                             }
                         }
                     }
@@ -1327,21 +1400,84 @@ fn solve_slim_island_with_options(
                     }
                     let mut r2 = [0.0f64; 2];
                     let mut next_rho = [0.0f64; 2];
-                    for i in 0..nl {
-                        if !is_outer[i] {
-                            if !done[0] {
-                                x[i][0] += alpha[0] * y[i][0] + omega[0] * z[i][0];
-                                let ri = s_vec[i][0] - omega[0] * t_vec[i][0];
-                                r[i][0] = ri;
-                                r2[0] += ri * ri;
-                                next_rho[0] += r_hat[i][0] * ri;
+                    if use_par_mvc {
+                        let io_p = is_outer.as_ptr() as usize;
+                        let y_p = y.as_ptr() as usize;
+                        let z_p = z.as_ptr() as usize;
+                        let sv_p = s_vec.as_ptr() as usize;
+                        let tv_p = t_vec.as_ptr() as usize;
+                        let rh_p = r_hat.as_ptr() as usize;
+                        let x_p = x.as_mut_ptr() as usize;
+                        let r_p = r.as_mut_ptr() as usize;
+                        let s4_p = mvc_sums4.as_mut_ptr() as usize;
+                        let (d0, d1) = (done[0], done[1]);
+                        let (a0, a1) = (alpha[0], alpha[1]);
+                        let (o0, o1) = (omega[0], omega[1]);
+                        crate::pool::parallel_for(n_mvc_chunks, 1, |cb, ce| unsafe {
+                            let io = io_p as *const bool;
+                            let yp = y_p as *const [f64; 2];
+                            let zp = z_p as *const [f64; 2];
+                            let sp = sv_p as *const [f64; 2];
+                            let tp = tv_p as *const [f64; 2];
+                            let rhp = rh_p as *const [f64; 2];
+                            let xp = x_p as *mut [f64; 2];
+                            let rp = r_p as *mut [f64; 2];
+                            let s4 = s4_p as *mut [f64; 4];
+                            for ch in cb..ce {
+                                let beg = ch * MVC_CHUNK;
+                                let end = (beg + MVC_CHUNK).min(nl);
+                                let (mut r2_0, mut r2_1, mut nr0, mut nr1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                                for i in beg..end {
+                                    if !*io.add(i) {
+                                        let xv = &mut *xp.add(i);
+                                        let rv = &mut *rp.add(i);
+                                        let yv = *yp.add(i);
+                                        let zv = *zp.add(i);
+                                        let sv = *sp.add(i);
+                                        let tv = *tp.add(i);
+                                        let rh = *rhp.add(i);
+                                        if !d0 {
+                                            xv[0] += a0 * yv[0] + o0 * zv[0];
+                                            let ri = sv[0] - o0 * tv[0];
+                                            rv[0] = ri;
+                                            r2_0 += ri * ri;
+                                            nr0 += rh[0] * ri;
+                                        }
+                                        if !d1 {
+                                            xv[1] += a1 * yv[1] + o1 * zv[1];
+                                            let ri = sv[1] - o1 * tv[1];
+                                            rv[1] = ri;
+                                            r2_1 += ri * ri;
+                                            nr1 += rh[1] * ri;
+                                        }
+                                    }
+                                }
+                                *s4.add(ch) = [r2_0, r2_1, nr0, nr1];
                             }
-                            if !done[1] {
-                                x[i][1] += alpha[1] * y[i][1] + omega[1] * z[i][1];
-                                let ri = s_vec[i][1] - omega[1] * t_vec[i][1];
-                                r[i][1] = ri;
-                                r2[1] += ri * ri;
-                                next_rho[1] += r_hat[i][1] * ri;
+                        });
+                        for &[c0, c1, c2, c3] in &mvc_sums4 {
+                            r2[0] += c0;
+                            r2[1] += c1;
+                            next_rho[0] += c2;
+                            next_rho[1] += c3;
+                        }
+                    } else {
+                        for i in 0..nl {
+                            if !is_outer[i] {
+                                if !done[0] {
+                                    x[i][0] += alpha[0] * y[i][0] + omega[0] * z[i][0];
+                                    let ri = s_vec[i][0] - omega[0] * t_vec[i][0];
+                                    r[i][0] = ri;
+                                    r2[0] += ri * ri;
+                                    next_rho[0] += r_hat[i][0] * ri;
+                                }
+                                if !done[1] {
+                                    x[i][1] += alpha[1] * y[i][1] + omega[1] * z[i][1];
+                                    let ri = s_vec[i][1] - omega[1] * t_vec[i][1];
+                                    r[i][1] = ri;
+                                    r2[1] += ri * ri;
+                                    next_rho[1] += r_hat[i][1] * ri;
+                                }
                             }
                         }
                     }

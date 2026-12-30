@@ -1213,20 +1213,44 @@ fn apply_scatter_on_surface(
     }
 
     // Area-weighted CDF over host triangles for uniform surface scattering!
-    let mut cdf = Vec::with_capacity(host_tc);
+    let mut cdf = vec![0.0f32; host_tc];
     let mut total_area = 0.0f32;
-    for t in 0..host_tc {
-        let tb = t * 3;
-        let a = mesh.geom.tri_indices[tb] as usize;
-        let b = mesh.geom.tri_indices[tb + 1] as usize;
-        let c = mesh.geom.tri_indices[tb + 2] as usize;
-        let e1 = [mesh.geom.px[b] - mesh.geom.px[a], mesh.geom.py[b] - mesh.geom.py[a], mesh.geom.pz[b] - mesh.geom.pz[a]];
-        let e2 = [mesh.geom.px[c] - mesh.geom.px[a], mesh.geom.py[c] - mesh.geom.py[a], mesh.geom.pz[c] - mesh.geom.pz[a]];
-        let cx = e1[1] * e2[2] - e1[2] * e2[1];
-        let cy = e1[2] * e2[0] - e1[0] * e2[2];
-        let cz = e1[0] * e2[1] - e1[1] * e2[0];
-        total_area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-        cdf.push(total_area);
+    if host_tc >= 16_384 {
+        let cdf_p = cdf.as_mut_ptr() as usize;
+        let g = &mesh.geom;
+        crate::pool::parallel_for(host_tc, 4096, |start, end| unsafe {
+            let out = cdf_p as *mut f32;
+            for t in start..end {
+                let tb = t * 3;
+                let a = g.tri_indices[tb] as usize;
+                let b = g.tri_indices[tb + 1] as usize;
+                let c = g.tri_indices[tb + 2] as usize;
+                let e1 = [g.px[b] - g.px[a], g.py[b] - g.py[a], g.pz[b] - g.pz[a]];
+                let e2 = [g.px[c] - g.px[a], g.py[c] - g.py[a], g.pz[c] - g.pz[a]];
+                let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                *out.add(t) = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+            }
+        });
+        for v in &mut cdf {
+            total_area += *v;
+            *v = total_area;
+        }
+    } else {
+        for (t, slot) in cdf.iter_mut().enumerate() {
+            let tb = t * 3;
+            let a = mesh.geom.tri_indices[tb] as usize;
+            let b = mesh.geom.tri_indices[tb + 1] as usize;
+            let c = mesh.geom.tri_indices[tb + 2] as usize;
+            let e1 = [mesh.geom.px[b] - mesh.geom.px[a], mesh.geom.py[b] - mesh.geom.py[a], mesh.geom.pz[b] - mesh.geom.pz[a]];
+            let e2 = [mesh.geom.px[c] - mesh.geom.px[a], mesh.geom.py[c] - mesh.geom.py[a], mesh.geom.pz[c] - mesh.geom.pz[a]];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            total_area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
+            *slot = total_area;
+        }
     }
     if total_area <= 1e-12 {
         return;

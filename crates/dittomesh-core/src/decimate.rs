@@ -29,11 +29,17 @@ struct Quadric {
 
 impl Quadric {
     #[inline]
-    fn add_plane(&mut self, a: f32, b: f32, c: f32, d: f32, w: f32) {
-        self.a00 += a * a * w; self.a01 += a * b * w; self.a02 += a * c * w; self.a03 += a * d * w;
-        self.a11 += b * b * w; self.a12 += b * c * w; self.a13 += b * d * w;
-        self.a22 += c * c * w; self.a23 += c * d * w;
-        self.a33 += d * d * w;
+    fn from_plane(a: f32, b: f32, c: f32, d: f32, w: f32) -> Self {
+        let aw = a * w;
+        let bw = b * w;
+        let cw = c * w;
+        let dw = d * w;
+        Self {
+            a00: a * aw, a01: a * bw, a02: a * cw, a03: a * dw,
+            a11: b * bw, a12: b * cw, a13: b * dw,
+            a22: c * cw, a23: c * dw,
+            a33: d * dw,
+        }
     }
 
     #[inline]
@@ -67,15 +73,13 @@ impl Quadric {
 
     #[inline]
     fn optimal_point(&self, p0: [f32; 3], p1: [f32; 3]) -> ([f32; 3], f32) {
-        let det = self.a00 * (self.a11 * self.a22 - self.a12 * self.a12)
-            - self.a01 * (self.a01 * self.a22 - self.a12 * self.a02)
-            + self.a02 * (self.a01 * self.a12 - self.a11 * self.a02);
+        let c00 = self.a11 * self.a22 - self.a12 * self.a12;
+        let c01 = -(self.a01 * self.a22 - self.a12 * self.a02);
+        let c02 = self.a01 * self.a12 - self.a11 * self.a02;
+        let det = self.a00 * c00 + self.a01 * c01 + self.a02 * c02;
 
         if det.abs() > 1e-6 {
             let inv = 1.0 / det;
-            let c00 = self.a11 * self.a22 - self.a12 * self.a12;
-            let c01 = -(self.a01 * self.a22 - self.a12 * self.a02);
-            let c02 = self.a01 * self.a12 - self.a11 * self.a02;
             let c11 = self.a00 * self.a22 - self.a02 * self.a02;
             let c12 = -(self.a00 * self.a12 - self.a01 * self.a02);
             let c22 = self.a00 * self.a11 - self.a01 * self.a01;
@@ -224,9 +228,10 @@ pub fn decimate_qem(
             let inv = 1.0 / area2;
             let (na, nb, nc) = (nx * inv, ny * inv, nz * inv);
             let d = -(na * px[a] + nb * py[a] + nc * pz[a]);
-            quadrics[a].add_plane(na, nb, nc, d, area2);
-            quadrics[b].add_plane(na, nb, nc, d, area2);
-            quadrics[c].add_plane(na, nb, nc, d, area2);
+            let pq = Quadric::from_plane(na, nb, nc, d, area2);
+            quadrics[a].add_assign(pq);
+            quadrics[b].add_assign(pq);
+            quadrics[c].add_assign(pq);
         }
 
         if preserve_boundaries {
@@ -264,8 +269,9 @@ pub fn decimate_qem(
             let n = across.map(|x| x / length);
             let d = -(n[0] * px[u] + n[1] * py[u] + n[2] * pz[u]);
             let weight = along.iter().map(|x| x * x).sum::<f32>() * OUTLINE_WEIGHT;
-            quadrics[u].add_plane(n[0], n[1], n[2], d, weight);
-            quadrics[v].add_plane(n[0], n[1], n[2], d, weight);
+            let pq = Quadric::from_plane(n[0], n[1], n[2], d, weight);
+            quadrics[u].add_assign(pq);
+            quadrics[v].add_assign(pq);
         }
     };
     for [u, v, s, t] in carry.borders(geom, attrs) {
@@ -301,9 +307,10 @@ pub fn decimate_qem(
 
     // 2. Batched independent-set QEM passes (converges in ~4-10 passes, zero heap churn!).
     let mut locked = vec![0u32; vc];
-    let mut remap = vec![0u32; vc];
+    let mut remap: Vec<u32> = (0..vc as u32).collect();
     let mut pass_stamp = 0u32;
     let mut edges: Vec<EdgeCollapse> = Vec::with_capacity(orig_tc * 2);
+    let mut sorted_edges: Vec<EdgeCollapse> = Vec::new();
     let mut next_indices: Vec<u32> = Vec::with_capacity(indices.len());
 
     let mut edge_places: Vec<u32> = Vec::new();
@@ -402,12 +409,78 @@ pub fn decimate_qem(
             }
         });
 
-        // Sort lowest-error collapses first.
-        edges.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+        // Sort lowest-error collapses first (parallel bucket-radix + per-bucket sort for large edge sets).
+        if edges.len() >= 32_768 {
+            const B: usize = 256;
+            let ec = edges.len();
+            let blocks = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).clamp(1, 32);
+            let bsize = ec.div_ceil(blocks);
+            let mut hists = vec![[0u32; B]; blocks];
+            let edges_ro = edges.as_ptr() as usize;
+            let hists_p = hists.as_mut_ptr() as usize;
+            parallel_for(blocks, 1, |bb, be| unsafe {
+                let ep = edges_ro as *const EdgeCollapse;
+                for bl in bb..be {
+                    let h = &mut *(hists_p as *mut [u32; B]).add(bl);
+                    let s = bl * bsize;
+                    let e = (s + bsize).min(ec);
+                    for i in s..e {
+                        // All QEM costs are finite non-negative f32 (`eval` clamps `.max(0.0)`), so
+                        // `to_bits() >> 24` preserves monotonic order across buckets.
+                        h[((*ep.add(i)).cost.to_bits() >> 24) as usize] += 1;
+                    }
+                }
+            });
+            let mut starts = [0usize; B + 1];
+            let mut run = 0usize;
+            for b in 0..B {
+                starts[b] = run;
+                for h in &mut hists {
+                    let c = h[b] as usize;
+                    h[b] = run as u32;
+                    run += c;
+                }
+            }
+            starts[B] = run;
+            if sorted_edges.len() < ec {
+                sorted_edges.resize(ec, EdgeCollapse::default());
+            }
+            let dst_p = sorted_edges.as_mut_ptr() as usize;
+            parallel_for(blocks, 1, |bb, be| unsafe {
+                let ep = edges_ro as *const EdgeCollapse;
+                let dp = dst_p as *mut EdgeCollapse;
+                for bl in bb..be {
+                    let h = &mut *(hists_p as *mut [u32; B]).add(bl);
+                    let s = bl * bsize;
+                    let e = (s + bsize).min(ec);
+                    for i in s..e {
+                        let item = *ep.add(i);
+                        let bk = (item.cost.to_bits() >> 24) as usize;
+                        let pos = h[bk] as usize;
+                        *dp.add(pos) = item;
+                        h[bk] += 1;
+                    }
+                }
+            });
+            parallel_for(B, 4, |bb, be| unsafe {
+                for bk in bb..be {
+                    let s = starts[bk];
+                    let e = starts[bk + 1];
+                    if e > s + 1 {
+                        let sl = std::slice::from_raw_parts_mut((dst_p as *mut EdgeCollapse).add(s), e - s);
+                        sl.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+                    }
+                }
+            });
+            std::mem::swap(&mut edges, &mut sorted_edges);
+            edges.truncate(ec);
+        } else {
+            edges.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+        }
 
-        // Reset identity remap for this pass.
-        for (i, r) in remap.iter_mut().enumerate() {
-            *r = i as u32;
+        // Reset identity remap in O(moves) for vertices modified in the previous pass.
+        for m in &moves {
+            remap[m.gone as usize] = m.gone;
         }
 
         // Greedily accept a maximal vertex-disjoint batch of collapses (each collapse removes ~2 triangles!).

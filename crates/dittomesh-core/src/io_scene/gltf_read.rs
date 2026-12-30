@@ -592,11 +592,48 @@ impl Parts {
             self.uvs.put(first, uvs.chunks_exact(2).map(|uv| [uv[0], 1.0 - uv[1]])); // V up
         }
         // glTF colours are linear, those of a mesh sRGB.
-        let srgb = |c: &[f32]| [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), c.get(3).copied().unwrap_or(1.0)];
+        let convert_colors = |colors: &[f32], stride: usize| -> Vec<[f32; 4]> {
+            let n = colors.len() / stride;
+            let mut out: Vec<[f32; 4]> = Vec::with_capacity(n);
+            if n >= 8192 {
+                // SAFETY: `[f32; 4]` is `Copy` and every index `0..n` is written below.
+                unsafe { out.set_len(n) };
+                let dst = out.as_mut_ptr() as usize;
+                crate::pool::parallel_for(n, 2048, |beg, end| unsafe {
+                    let dp = dst as *mut [f32; 4];
+                    if stride == 4 {
+                        for i in beg..end {
+                            let o = i * 4;
+                            *dp.add(i) = [
+                                linear_to_srgb(colors[o]),
+                                linear_to_srgb(colors[o + 1]),
+                                linear_to_srgb(colors[o + 2]),
+                                colors[o + 3],
+                            ];
+                        }
+                    } else {
+                        for i in beg..end {
+                            let o = i * 3;
+                            *dp.add(i) = [
+                                linear_to_srgb(colors[o]),
+                                linear_to_srgb(colors[o + 1]),
+                                linear_to_srgb(colors[o + 2]),
+                                1.0,
+                            ];
+                        }
+                    }
+                });
+            } else if stride == 4 {
+                out.extend(colors.chunks_exact(4).map(|c| [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), c[3]]));
+            } else {
+                out.extend(colors.chunks_exact(3).map(|c| [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), 1.0]));
+            }
+            out
+        };
         if let Some(colors) = floats("COLOR_0", 4, Whole::Fraction) {
-            self.colors.put(first, colors.chunks_exact(4).map(srgb));
+            self.colors.put(first, convert_colors(&colors, 4));
         } else if let Some(colors) = floats("COLOR_0", 3, Whole::Fraction) {
-            self.colors.put(first, colors.chunks_exact(3).map(srgb));
+            self.colors.put(first, convert_colors(&colors, 3));
         }
         let slot = primitive.get("material").and_then(Json::as_usize).filter(|&m| m < materials);
         self.without_material |= slot.is_none();

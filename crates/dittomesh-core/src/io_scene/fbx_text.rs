@@ -61,22 +61,64 @@ impl<'a> Reader<'a> {
         let body = &self.text[self.at + 1..end];
         self.at = end + 1;
         let values = body.split_once(':').map_or("", |(_, values)| values);
+        let parse_slice = |s: &str, cap: usize| -> Result<Vec<f64>, String> {
+            let bytes = s.as_bytes();
+            let n = bytes.len();
+            let mut out = Vec::with_capacity(cap);
+            let mut i = 0;
+            while i < n {
+                while i < n && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+                    i += 1;
+                }
+                let start = i;
+                while i < n && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i > start {
+                    let v = &s[start..i];
+                    out.push(v.parse::<f64>().map_err(|_| format!("'{v}' is no number"))?);
+                }
+            }
+            Ok(out)
+        };
+        if values.len() < 65_536 {
+            return Ok(FbxProp::ArrF64(parse_slice(values, expected)?));
+        }
         let bytes = values.as_bytes();
         let n = bytes.len();
+        let chunks = (n / 32_768).clamp(1, 32);
+        let step = n / chunks;
+        let mut ranges = Vec::with_capacity(chunks);
+        let mut start = 0usize;
+        for k in 1..chunks {
+            let mut cut = (k * step).max(start);
+            while cut < n && bytes[cut] != b',' && !bytes[cut].is_ascii_whitespace() {
+                cut += 1;
+            }
+            if cut > start && cut < n {
+                ranges.push((start, cut));
+                start = cut;
+            }
+        }
+        if start < n {
+            ranges.push((start, n));
+        }
+        if ranges.len() <= 1 {
+            return Ok(FbxProp::ArrF64(parse_slice(values, expected)?));
+        }
+        let mut parts: Vec<Result<Vec<f64>, String>> = (0..ranges.len()).map(|_| Ok(Vec::new())).collect();
+        let ptr = parts.as_mut_ptr() as usize;
+        let per_cap = expected / ranges.len();
+        crate::pool::parallel_for(ranges.len(), 1, |beg, end| unsafe {
+            let base = ptr as *mut Result<Vec<f64>, String>;
+            for idx in beg..end {
+                let (a, b) = ranges[idx];
+                *base.add(idx) = parse_slice(&values[a..b], per_cap);
+            }
+        });
         let mut out = Vec::with_capacity(expected);
-        let mut i = 0;
-        while i < n {
-            while i < n && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
-                i += 1;
-            }
-            let start = i;
-            while i < n && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i > start {
-                let v = &values[start..i];
-                out.push(v.parse::<f64>().map_err(|_| format!("'{v}' is no number"))?);
-            }
+        for part in parts {
+            out.extend_from_slice(&part?);
         }
         Ok(FbxProp::ArrF64(out))
     }
@@ -245,21 +287,45 @@ fn write_node(out: &mut String, node: &FbxNode, depth: usize) {
     out.push('\n');
 }
 
-fn write_array<T: std::fmt::Display>(out: &mut String, depth: usize, values: &[T]) -> std::fmt::Result {
+fn write_array<T: std::fmt::Display + Sync>(out: &mut String, depth: usize, values: &[T]) -> std::fmt::Result {
     out.reserve(values.len().saturating_mul(10) + depth * 2 + 16);
     write!(out, "*{} {{\n", values.len())?;
     push_indent(out, depth + 1);
     out.push_str("a: ");
-    for (i, value) in values.iter().enumerate() {
-        // Some readers have a limit on the length of a line.
-        if i > 0 {
-            if i & 31 == 0 {
-                out.push_str(",\n");
-            } else {
-                out.push(',');
+    if values.len() >= 16_384 {
+        // Chunk in multiples of 32 so `i & 31 == 0` line wrapping matches sequential output byte-for-byte.
+        let groups = values.len().div_ceil(32);
+        let bytes = crate::pool::map_parts(groups, 256, |range| {
+            let beg = range.start * 32;
+            let end = (range.end * 32).min(values.len());
+            let mut buf = String::with_capacity((end - beg) * 10);
+            for (offset, value) in values[beg..end].iter().enumerate() {
+                let i = beg + offset;
+                if i > 0 {
+                    if i & 31 == 0 {
+                        buf.push_str(",\n");
+                    } else {
+                        buf.push(',');
+                    }
+                }
+                let _ = write!(buf, "{value}");
             }
+            buf.into_bytes()
+        });
+        // SAFETY: every chunk was written into a valid UTF-8 `String` and concatenated in order.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
+    } else {
+        for (i, value) in values.iter().enumerate() {
+            // Some readers have a limit on the length of a line.
+            if i > 0 {
+                if i & 31 == 0 {
+                    out.push_str(",\n");
+                } else {
+                    out.push(',');
+                }
+            }
+            write!(out, "{value}")?;
         }
-        write!(out, "{value}")?;
     }
     out.push('\n');
     push_indent(out, depth);

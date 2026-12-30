@@ -1300,13 +1300,28 @@ fn cover_corners(count: usize, size: (u32, u32), corners: impl Fn(usize) -> [[f6
         // SAFETY: `AtomicU64` has the same size and alignment as `u64`, and `words` is uniquely borrowed here.
         let atomic = unsafe { std::slice::from_raw_parts(words.as_mut_ptr().cast::<AtomicU64>(), words.len()) };
         parallel_for(count, 4096, |from, to| {
+            let mut cur_word = usize::MAX;
+            let mut cur_mask = 0u64;
             for c in (from..to).map(&corners) {
                 if c.iter().flatten().all(|x| x.is_finite()) {
                     raster(c, (w as i32, h as i32), |x, y, _| {
                         let i = y as usize * w + x as usize;
-                        atomic[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
+                        let word = i >> 6;
+                        let bit = 1u64 << (i & 63);
+                        if word == cur_word {
+                            cur_mask |= bit;
+                        } else {
+                            if cur_mask != 0 {
+                                atomic[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
+                            }
+                            cur_word = word;
+                            cur_mask = bit;
+                        }
                     });
                 }
+            }
+            if cur_mask != 0 {
+                atomic[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
             }
         });
     }
@@ -1602,6 +1617,8 @@ impl Remap {
             // SAFETY: `AtomicU64` has the same size and alignment as `u64`, and `words` is uniquely borrowed here.
             let atomic = unsafe { std::slice::from_raw_parts(words.as_mut_ptr().cast::<AtomicU64>(), words.len()) };
             parallel_for(quads.len(), 2048, |from, to| {
+                let mut cur_word = usize::MAX;
+                let mut cur_mask = 0u64;
                 for q in from..to {
                     let (d, origin) = layout.charts[layout.quad_chart[q] as usize];
                     let f = &frames[d as usize];
@@ -1609,9 +1626,22 @@ impl Remap {
                     for t in [[c[0], c[1], c[2]], [c[0], c[2], c[3]]] {
                         raster(t, (w as i32, h as i32), |x, y, _| {
                             let i = y as usize * w + x as usize;
-                            atomic[i >> 6].fetch_or(1 << (i & 63), Ordering::Relaxed);
+                            let word = i >> 6;
+                            let bit = 1u64 << (i & 63);
+                            if word == cur_word {
+                                cur_mask |= bit;
+                            } else {
+                                if cur_mask != 0 {
+                                    atomic[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
+                                }
+                                cur_word = word;
+                                cur_mask = bit;
+                            }
                         });
                     }
+                }
+                if cur_mask != 0 {
+                    atomic[cur_word].fetch_or(cur_mask, Ordering::Relaxed);
                 }
             });
         }
@@ -2297,17 +2327,25 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
         let dst_p = SendPtr(out.as_mut_ptr());
         parallel_for(h_us, 16, |y0, y1| {
             let dst = dst_p;
+            let mut cached_slot = u32::MAX;
+            let mut cached_maps: Option<&PackedPbrMaps> = None;
             for y in y0..y1 {
                 let row = y * w_us;
                 for x in 0..w_us {
                     let px = match source(x, y) {
-                        Some((at, slot)) => match slots.of(slot).filter(|maps| !of(maps).is_empty()) {
-                            Some(maps) => {
-                                let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
-                                texel.iter().fold(0u32, |p, c| p << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
+                        Some((at, slot)) => {
+                            if slot != cached_slot {
+                                cached_slot = slot;
+                                cached_maps = slots.of(slot).filter(|maps| !of(maps).is_empty());
                             }
-                            None => blank,
-                        },
+                            match cached_maps {
+                                Some(maps) => {
+                                    let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
+                                    texel.iter().fold(0u32, |p, c| p << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
+                                }
+                                None => blank,
+                            }
+                        }
                         None => blank,
                     };
                     // SAFETY: each row is written by one worker.
@@ -2325,14 +2363,25 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
         let dst_p = SendPtr(emissive.as_mut_ptr());
         parallel_for(h_us, 16, |y0, y1| {
             let dst = dst_p;
+            let mut cached_slot = u32::MAX;
+            let mut cached_scale = 1.0f32;
             for y in y0..y1 {
                 let row = y * w_us;
                 for x in 0..w_us {
-                    let maps = source(x, y).and_then(|(_, slot)| slots.of(slot));
+                    let scale = match source(x, y) {
+                        Some((_, slot)) => {
+                            if slot != cached_slot {
+                                cached_slot = slot;
+                                cached_scale = slots.of(slot).map_or(1.0, |maps| maps.glow * inv_glow);
+                            }
+                            cached_scale
+                        }
+                        None => 1.0,
+                    };
                     // SAFETY: each row is written by one worker.
                     unsafe {
                         let px = dst.0.add(row + x);
-                        *px = dimmed(*px, maps.map_or(1.0, |maps| maps.glow * inv_glow));
+                        *px = dimmed(*px, scale);
                     }
                 }
             }
@@ -2392,7 +2441,21 @@ impl MaterialLayerStack {
             }
         });
         // A few texels on the border between two materials do not matter.
-        let used = owner.iter().filter(|slot| slot.load(Ordering::Relaxed) != FREE).count() as u64;
+        let used = if owner.len() >= 65_536 {
+            let total = AtomicU64::new(0);
+            parallel_for(owner.len(), 16_384, |beg, end| {
+                let mut local = 0u64;
+                for slot in &owner[beg..end] {
+                    if slot.load(Ordering::Relaxed) != FREE {
+                        local += 1;
+                    }
+                }
+                total.fetch_add(local, Ordering::Relaxed);
+            });
+            total.into_inner()
+        } else {
+            owner.iter().filter(|slot| slot.load(Ordering::Relaxed) != FREE).count() as u64
+        };
         if shared.into_inner() * 1000 > used {
             return false;
         }

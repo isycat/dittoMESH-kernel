@@ -164,10 +164,35 @@ pub fn export_3mf_with_stacks(
         return ThreeMfExportResult { bytes, filament_colors: palette, vertex_count: 0, triangle_count: 0 };
     }
 
-    let mut positions: Vec<[f32; 3]> = (0..vc).map(|v| [g.px[v], g.py[v], g.pz[v]]).collect();
-    let mut tris: Vec<[u32; 3]> = (0..tc)
-        .map(|t| [g.tri_indices[t * 3], g.tri_indices[t * 3 + 1], g.tri_indices[t * 3 + 2]])
-        .collect();
+    let mut positions: Vec<[f32; 3]> = if vc >= 16_384 {
+        let mut out = vec![[0.0; 3]; vc];
+        let out_p = out.as_mut_ptr() as usize;
+        crate::pool::parallel_for(vc, 4096, |start, end| unsafe {
+            let dst = out_p as *mut [f32; 3];
+            for v in start..end {
+                *dst.add(v) = [g.px[v], g.py[v], g.pz[v]];
+            }
+        });
+        out
+    } else {
+        (0..vc).map(|v| [g.px[v], g.py[v], g.pz[v]]).collect()
+    };
+    let mut tris: Vec<[u32; 3]> = if tc >= 16_384 {
+        let mut out = vec![[0; 3]; tc];
+        let out_p = out.as_mut_ptr() as usize;
+        crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
+            let dst = out_p as *mut [u32; 3];
+            for t in start..end {
+                let tb = t * 3;
+                *dst.add(t) = [g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]];
+            }
+        });
+        out
+    } else {
+        (0..tc)
+            .map(|t| [g.tri_indices[t * 3], g.tri_indices[t * 3 + 1], g.tri_indices[t * 3 + 2]])
+            .collect()
+    };
 
     if paint_method == ThreeMfPaintMethod::GeometryOnly {
         let bytes = package_3mf_zip(model_name, &positions, &tris, &[], &[], scale_to_mm, paint_method);
@@ -475,7 +500,20 @@ impl<'a> PaintedColors<'a> {
             let slot = mesh.geom.tri_to_face.get(t).and_then(|&f| of_face.get(f as usize)).copied().unwrap_or(0);
             crate::slot_part::set_for(stacks, slot).map_or(plain, |set| set as u32)
         };
-        let triangles = uvs.chunks_exact(3).enumerate().map(|(t, uv)| TriTexture { set: set_of(t), uv: [uv[0], uv[1], uv[2]] }).collect();
+        let triangles: Vec<TriTexture> = if tc >= 16_384 {
+            let mut out = vec![TriTexture { set: 0, uv: [[0.0; 2]; 3] }; tc];
+            let out_p = out.as_mut_ptr() as usize;
+            crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
+                let dst = out_p as *mut TriTexture;
+                for t in start..end {
+                    let tb = t * 3;
+                    *dst.add(t) = TriTexture { set: set_of(t), uv: [uvs[tb], uvs[tb + 1], uvs[tb + 2]] };
+                }
+            });
+            out
+        } else {
+            uvs.chunks_exact(3).enumerate().map(|(t, uv)| TriTexture { set: set_of(t), uv: [uv[0], uv[1], uv[2]] }).collect()
+        };
         sets.push(TextureColorSampler::PLAIN);
         Some((Self { sets }, triangles))
     }
@@ -571,6 +609,18 @@ impl<'a> TextureColorSampler<'a> {
 fn extract_corner_colors_srgb(mesh: &Mesh, tc: usize) -> Option<Vec<[u8; 3]>> {
     if let Some(cols) = mesh.corner_colors() {
         if cols.len() == tc * 3 {
+            if cols.len() >= 16_384 {
+                let mut out = vec![[0u8; 3]; cols.len()];
+                let out_p = out.as_mut_ptr() as usize;
+                crate::pool::parallel_for(cols.len(), 4096, |start, end| unsafe {
+                    let dst = out_p as *mut [u8; 3];
+                    for i in start..end {
+                        let c = cols[i];
+                        *dst.add(i) = [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])];
+                    }
+                });
+                return Some(out);
+            }
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
         }
     }
@@ -580,6 +630,18 @@ fn extract_corner_colors_srgb(mesh: &Mesh, tc: usize) -> Option<Vec<[u8; 3]>> {
 fn extract_vertex_colors_srgb(mesh: &Mesh, vc: usize) -> Option<Vec<[u8; 3]>> {
     if let Some(AttrColumn::Vec4(cols)) = mesh.attrs.get(AttrDomain::Vertex, semantic::COLOR0) {
         if cols.len() == vc {
+            if cols.len() >= 16_384 {
+                let mut out = vec![[0u8; 3]; cols.len()];
+                let out_p = out.as_mut_ptr() as usize;
+                crate::pool::parallel_for(cols.len(), 4096, |start, end| unsafe {
+                    let dst = out_p as *mut [u8; 3];
+                    for i in start..end {
+                        let c = cols[i];
+                        *dst.add(i) = [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])];
+                    }
+                });
+                return Some(out);
+            }
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
         }
     }

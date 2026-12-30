@@ -4,7 +4,7 @@
 //!   color cache, meta-Huffman entropy images, canonical Huffman prefix codes, and 2D plane-code LZ77.
 //! - **Encoder**: in `webp_encode.rs`.
 
-use crate::material_graph::Tex2D;
+use crate::material_graph::{Tex2D, srgb8_to_linear_lut, u8_to_linear_lut};
 
 pub(crate) const DISTANCE_MAP: [(i32, i32); 120] = [
     (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
@@ -27,21 +27,6 @@ pub(crate) const DISTANCE_MAP: [(i32, i32); 120] = [
 pub(crate) const CODE_LENGTH_ORDER: [usize; 19] = [
     17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
-
-fn srgb_u8_to_lin_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let s = i as f32 / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        })
-    })
-}
-
-fn u8_to_f32_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|i| i as f32 / 255.0))
-}
 
 /// Returns true if `bytes` begins with a WebP RIFF signature (`RIFF....WEBP`).
 pub fn is_webp(bytes: &[u8]) -> bool {
@@ -930,11 +915,11 @@ pub fn decode_webp(bytes: &[u8], decode_srgb: bool) -> Result<Tex2D, String> {
     let mut out_data: Vec<[f32; 4]> = Vec::with_capacity(npix);
     // SAFETY: `[f32; 4]` is Copy; `parallel_for(npix, ...)` writes every pixel `0..npix`.
     unsafe { out_data.set_len(npix); }
-    let lin = u8_to_f32_lut();
+    let lin = u8_to_linear_lut();
     let dst_p = out_data.as_mut_ptr() as usize;
     let px_ref = &pixels;
     if decode_srgb {
-        let srgb = srgb_u8_to_lin_lut();
+        let srgb = srgb8_to_linear_lut();
         crate::pool::parallel_for(npix, 4096, |s, e| unsafe {
             let dst = dst_p as *mut [f32; 4];
             for i in s..e {

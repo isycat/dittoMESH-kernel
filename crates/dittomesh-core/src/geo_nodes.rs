@@ -420,16 +420,38 @@ impl GeoNodeGraph {
                 let src = self.cached_mesh_or_empty(*input, &mut empty)?;
                 let vc = src.geom.vertex_count();
                 let mut pc = PointCloud::default();
-                pc.positions.reserve(vc);
-                pc.normals.reserve(vc);
-                pc.rotations.reserve(vc);
-                pc.scales.reserve(vc);
-                for i in 0..vc {
-                    let n = norm3([src.geom.nx[i], src.geom.ny[i], src.geom.nz[i]]);
-                    pc.positions.push([src.geom.px[i], src.geom.py[i], src.geom.pz[i]]);
-                    pc.normals.push(n);
-                    pc.rotations.push(quat_from_two_vectors([0.0, 1.0, 0.0], n));
-                    pc.scales.push([1.0; 3]);
+                if vc >= 8192 {
+                    pc.positions = vec![[0.0; 3]; vc];
+                    pc.normals = vec![[0.0; 3]; vc];
+                    pc.rotations = vec![[0.0; 4]; vc];
+                    pc.scales = vec![[1.0; 3]; vc];
+                    let pos_p = pc.positions.as_mut_ptr() as usize;
+                    let nrm_p = pc.normals.as_mut_ptr() as usize;
+                    let rot_p = pc.rotations.as_mut_ptr() as usize;
+                    let g = &src.geom;
+                    crate::pool::parallel_for(vc, 4096, |start, end| unsafe {
+                        let pos = pos_p as *mut [f32; 3];
+                        let nrm = nrm_p as *mut [f32; 3];
+                        let rot = rot_p as *mut [f32; 4];
+                        for i in start..end {
+                            let n = norm3([g.nx[i], g.ny[i], g.nz[i]]);
+                            *pos.add(i) = [g.px[i], g.py[i], g.pz[i]];
+                            *nrm.add(i) = n;
+                            *rot.add(i) = quat_from_two_vectors([0.0, 1.0, 0.0], n);
+                        }
+                    });
+                } else {
+                    pc.positions.reserve(vc);
+                    pc.normals.reserve(vc);
+                    pc.rotations.reserve(vc);
+                    pc.scales.reserve(vc);
+                    for i in 0..vc {
+                        let n = norm3([src.geom.nx[i], src.geom.ny[i], src.geom.nz[i]]);
+                        pc.positions.push([src.geom.px[i], src.geom.py[i], src.geom.pz[i]]);
+                        pc.normals.push(n);
+                        pc.rotations.push(quat_from_two_vectors([0.0, 1.0, 0.0], n));
+                        pc.scales.push([1.0; 3]);
+                    }
                 }
                 Ok(GeoValue::Points(pc))
             }
@@ -519,26 +541,37 @@ impl GeoNodeGraph {
                     }
                     GeoValue::Points(pc) => {
                         let mut out = pc.clone();
-                        for i in 0..out.positions.len() {
-                            let p = out.positions[i];
-                            out.positions[i] = [
-                                rs[0][0] * p[0] + rs[0][1] * p[1] + rs[0][2] * p[2] + tx,
-                                rs[1][0] * p[0] + rs[1][1] * p[1] + rs[1][2] * p[2] + ty,
-                                rs[2][0] * p[0] + rs[2][1] * p[1] + rs[2][2] * p[2] + tz,
-                            ];
-                            let n = out.normals[i];
-                            out.normals[i] = norm3([
-                                r[0][0] * n[0] + r[0][1] * n[1] + r[0][2] * n[2],
-                                r[1][0] * n[0] + r[1][1] * n[1] + r[1][2] * n[2],
-                                r[2][0] * n[0] + r[2][1] * n[1] + r[2][2] * n[2],
-                            ]);
-                            out.rotations[i] = quat_norm(quat_mul(q, out.rotations[i]));
-                            out.scales[i] = [
-                                out.scales[i][0] * scale[0],
-                                out.scales[i][1] * scale[1],
-                                out.scales[i][2] * scale[2],
-                            ];
-                        }
+                        let n_pts = out.positions.len();
+                        let pos_p = out.positions.as_mut_ptr() as usize;
+                        let nrm_p = out.normals.as_mut_ptr() as usize;
+                        let rot_p = out.rotations.as_mut_ptr() as usize;
+                        let scl_p = out.scales.as_mut_ptr() as usize;
+                        let sx = scale[0];
+                        let sy = scale[1];
+                        let sz = scale[2];
+                        crate::pool::parallel_for(n_pts, 4096, |start, end| unsafe {
+                            let pos = pos_p as *mut [f32; 3];
+                            let nrm = nrm_p as *mut [f32; 3];
+                            let rot = rot_p as *mut [f32; 4];
+                            let scl = scl_p as *mut [f32; 3];
+                            for i in start..end {
+                                let p = *pos.add(i);
+                                *pos.add(i) = [
+                                    rs[0][0] * p[0] + rs[0][1] * p[1] + rs[0][2] * p[2] + tx,
+                                    rs[1][0] * p[0] + rs[1][1] * p[1] + rs[1][2] * p[2] + ty,
+                                    rs[2][0] * p[0] + rs[2][1] * p[1] + rs[2][2] * p[2] + tz,
+                                ];
+                                let n = *nrm.add(i);
+                                *nrm.add(i) = norm3([
+                                    r[0][0] * n[0] + r[0][1] * n[1] + r[0][2] * n[2],
+                                    r[1][0] * n[0] + r[1][1] * n[1] + r[1][2] * n[2],
+                                    r[2][0] * n[0] + r[2][1] * n[1] + r[2][2] * n[2],
+                                ]);
+                                *rot.add(i) = quat_norm(quat_mul(q, *rot.add(i)));
+                                let s = *scl.add(i);
+                                *scl.add(i) = [s[0] * sx, s[1] * sy, s[2] * sz];
+                            }
+                        });
                         Ok(GeoValue::Points(out))
                     }
                     GeoValue::Curve { points, cyclic } => {
@@ -913,18 +946,42 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
     if tc == 0 || count == 0 {
         return pc;
     }
-    let mut cdf = Vec::with_capacity(tc);
+    let mut cdf = vec![0.0f64; tc];
     let mut total_area = 0.0f64;
-    for t in 0..tc {
-        let a = src.geom.tri_indices[t * 3] as usize;
-        let b = src.geom.tri_indices[t * 3 + 1] as usize;
-        let c = src.geom.tri_indices[t * 3 + 2] as usize;
-        let pa = [src.geom.px[a], src.geom.py[a], src.geom.pz[a]];
-        let pb = [src.geom.px[b], src.geom.py[b], src.geom.pz[b]];
-        let pc_v = [src.geom.px[c], src.geom.py[c], src.geom.pz[c]];
-        let cr = cross3(sub3(pb, pa), sub3(pc_v, pa));
-        total_area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt() as f64;
-        cdf.push(total_area);
+    if tc >= 16_384 {
+        let cdf_p = cdf.as_mut_ptr() as usize;
+        let g = &src.geom;
+        crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
+            let out = cdf_p as *mut f64;
+            for t in start..end {
+                let tb = t * 3;
+                let a = g.tri_indices[tb] as usize;
+                let b = g.tri_indices[tb + 1] as usize;
+                let c = g.tri_indices[tb + 2] as usize;
+                let pa = [g.px[a], g.py[a], g.pz[a]];
+                let pb = [g.px[b], g.py[b], g.pz[b]];
+                let pc_v = [g.px[c], g.py[c], g.pz[c]];
+                let cr = cross3(sub3(pb, pa), sub3(pc_v, pa));
+                *out.add(t) = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt() as f64;
+            }
+        });
+        for v in &mut cdf {
+            total_area += *v;
+            *v = total_area;
+        }
+    } else {
+        for (t, slot) in cdf.iter_mut().enumerate() {
+            let tb = t * 3;
+            let a = src.geom.tri_indices[tb] as usize;
+            let b = src.geom.tri_indices[tb + 1] as usize;
+            let c = src.geom.tri_indices[tb + 2] as usize;
+            let pa = [src.geom.px[a], src.geom.py[a], src.geom.pz[a]];
+            let pb = [src.geom.px[b], src.geom.py[b], src.geom.pz[b]];
+            let pc_v = [src.geom.px[c], src.geom.py[c], src.geom.pz[c]];
+            let cr = cross3(sub3(pb, pa), sub3(pc_v, pa));
+            total_area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt() as f64;
+            *slot = total_area;
+        }
     }
     if total_area <= 1e-12 {
         return pc;

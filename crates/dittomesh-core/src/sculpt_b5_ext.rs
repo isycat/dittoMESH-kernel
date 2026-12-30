@@ -651,37 +651,123 @@ pub fn compute_sculpt_pivot(
         }
         SculptPivotMode::UnmaskedCenter => {
             let (mut sx, mut sy, mut sz, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0u64);
-            for v in 0..vc {
-                if attrs.vert_hide.get(v) {
-                    continue;
+            if vc >= 16_384 {
+                const BLOCK: usize = 8192;
+                let nb = vc.div_ceil(BLOCK);
+                let mut partials = vec![(0.0f64, 0.0f64, 0.0f64, 0u64); nb];
+                let pp = partials.as_mut_ptr() as usize;
+                let hide = &attrs.vert_hide;
+                parallel_for(nb, 1, |bb, be| unsafe {
+                    let dst = pp as *mut (f64, f64, f64, u64);
+                    for b in bb..be {
+                        let s = b * BLOCK;
+                        let e = (s + BLOCK).min(vc);
+                        let (mut lsx, mut lsy, mut lsz, mut lcnt) = (0.0f64, 0.0f64, 0.0f64, 0u64);
+                        for v in s..e {
+                            if hide.get(v) {
+                                continue;
+                            }
+                            let m = mask.map_or(0.0, |ms| ms.get(v).copied().unwrap_or(0.0));
+                            if m < 0.5 {
+                                lsx += geom.px[v] as f64;
+                                lsy += geom.py[v] as f64;
+                                lsz += geom.pz[v] as f64;
+                                lcnt += 1;
+                            }
+                        }
+                        *dst.add(b) = (lsx, lsy, lsz, lcnt);
+                    }
+                });
+                for (lsx, lsy, lsz, lcnt) in partials {
+                    sx += lsx;
+                    sy += lsy;
+                    sz += lsz;
+                    cnt += lcnt;
                 }
-                let m = mask.map_or(0.0, |ms| ms.get(v).copied().unwrap_or(0.0));
-                if m < 0.5 {
-                    sx += geom.px[v] as f64;
-                    sy += geom.py[v] as f64;
-                    sz += geom.pz[v] as f64;
-                    cnt += 1;
+            } else {
+                for v in 0..vc {
+                    if attrs.vert_hide.get(v) {
+                        continue;
+                    }
+                    let m = mask.map_or(0.0, |ms| ms.get(v).copied().unwrap_or(0.0));
+                    if m < 0.5 {
+                        sx += geom.px[v] as f64;
+                        sy += geom.py[v] as f64;
+                        sz += geom.pz[v] as f64;
+                        cnt += 1;
+                    }
                 }
             }
             if cnt == 0 { [0.0; 3] } else { [(sx / cnt as f64) as f32, (sy / cnt as f64) as f32, (sz / cnt as f64) as f32] }
         }
         SculptPivotMode::MaskBorder => {
             let (mut sx, mut sy, mut sz, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0u64);
-            for t in 0..geom.tri_count() {
-                let tb = t * 3;
-                let vs = [geom.tri_indices[tb] as usize, geom.tri_indices[tb + 1] as usize, geom.tri_indices[tb + 2] as usize];
-                let mut any_m = false;
-                let mut any_u = false;
-                for &v in &vs {
-                    let m = mask.map_or(0.0, |ms| ms.get(v).copied().unwrap_or(0.0));
-                    if m >= 0.5 { any_m = true; } else { any_u = true; }
-                }
-                if any_m && any_u {
-                    for &v in &vs {
-                        sx += geom.px[v] as f64;
-                        sy += geom.py[v] as f64;
-                        sz += geom.pz[v] as f64;
-                        cnt += 1;
+            let tc = geom.tri_count();
+            if let Some(ms) = mask {
+                if tc >= 16_384 {
+                    const BLOCK: usize = 8192;
+                    let nb = tc.div_ceil(BLOCK);
+                    let mut partials = vec![(0.0f64, 0.0f64, 0.0f64, 0u64); nb];
+                    let pp = partials.as_mut_ptr() as usize;
+                    parallel_for(nb, 1, |bb, be| unsafe {
+                        let dst = pp as *mut (f64, f64, f64, u64);
+                        for b in bb..be {
+                            let s = b * BLOCK;
+                            let e = (s + BLOCK).min(tc);
+                            let (mut lsx, mut lsy, mut lsz, mut lcnt) = (0.0f64, 0.0f64, 0.0f64, 0u64);
+                            for t in s..e {
+                                let tb = t * 3;
+                                let vs = [
+                                    geom.tri_indices[tb] as usize,
+                                    geom.tri_indices[tb + 1] as usize,
+                                    geom.tri_indices[tb + 2] as usize,
+                                ];
+                                let mut any_m = false;
+                                let mut any_u = false;
+                                for &v in &vs {
+                                    let m = ms.get(v).copied().unwrap_or(0.0);
+                                    if m >= 0.5 { any_m = true; } else { any_u = true; }
+                                }
+                                if any_m && any_u {
+                                    for &v in &vs {
+                                        lsx += geom.px[v] as f64;
+                                        lsy += geom.py[v] as f64;
+                                        lsz += geom.pz[v] as f64;
+                                        lcnt += 1;
+                                    }
+                                }
+                            }
+                            *dst.add(b) = (lsx, lsy, lsz, lcnt);
+                        }
+                    });
+                    for (lsx, lsy, lsz, lcnt) in partials {
+                        sx += lsx;
+                        sy += lsy;
+                        sz += lsz;
+                        cnt += lcnt;
+                    }
+                } else {
+                    for t in 0..tc {
+                        let tb = t * 3;
+                        let vs = [
+                            geom.tri_indices[tb] as usize,
+                            geom.tri_indices[tb + 1] as usize,
+                            geom.tri_indices[tb + 2] as usize,
+                        ];
+                        let mut any_m = false;
+                        let mut any_u = false;
+                        for &v in &vs {
+                            let m = ms.get(v).copied().unwrap_or(0.0);
+                            if m >= 0.5 { any_m = true; } else { any_u = true; }
+                        }
+                        if any_m && any_u {
+                            for &v in &vs {
+                                sx += geom.px[v] as f64;
+                                sy += geom.py[v] as f64;
+                                sz += geom.pz[v] as f64;
+                                cnt += 1;
+                            }
+                        }
                     }
                 }
             }

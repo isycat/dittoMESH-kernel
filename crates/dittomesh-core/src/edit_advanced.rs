@@ -260,16 +260,20 @@ pub fn dissolve_selected_edges(
     let positions: Vec<[f32; 3]> = (0..geom.vertex_count())
         .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
         .collect();
-    let mut keep_polys: Vec<Vec<u32>> = Vec::with_capacity(topo.live_face_count());
-    let mut keep_smooth: Vec<u32> = Vec::with_capacity(topo.live_face_count());
-    let mut from: Vec<u32> = Vec::with_capacity(topo.live_face_count());
+    let live_fc = topo.live_face_count();
+    let mut offsets: Vec<u32> = Vec::with_capacity(live_fc + 1);
+    offsets.push(0u32);
+    let mut corners: Vec<u32> = Vec::with_capacity(live_fc * 4);
+    let mut keep_smooth: Vec<u32> = Vec::with_capacity(live_fc);
+    let mut from: Vec<u32> = Vec::with_capacity(live_fc);
     for f in topo.face_alive.iter_ones() {
         if deleted.get(f as usize) {
             continue;
         }
         topo.face_vertices(f, &mut ring);
         if ring.len() >= 3 {
-            keep_polys.push(ring.clone());
+            corners.extend_from_slice(&ring);
+            offsets.push(corners.len() as u32);
             from.push(f);
             if let Some(ref fs) = old_face_smooth {
                 keep_smooth.push(fs.get(f as usize).copied().unwrap_or(1));
@@ -278,13 +282,17 @@ pub fn dissolve_selected_edges(
     }
     carry.faces_from(from);
     for (poly, joined) in new_polys {
-        carry.face_joining(keep_polys.len() as u32, joined);
-        keep_polys.push(poly);
+        if poly.len() < 3 {
+            continue;
+        }
+        carry.face_joining((offsets.len() - 1) as u32, joined);
+        corners.extend_from_slice(&poly);
+        offsets.push(corners.len() as u32);
     }
     if old_face_smooth.is_some() {
         keep_smooth.extend(new_poly_smooth);
     }
-    let res = crate::edit_b5::compact_and_rebuild(geom, topo, attrs, pbvh, dirty, positions, keep_polys, carry);
+    let res = crate::edit_b5::compact_and_rebuild_flat(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry);
     if old_face_smooth.is_some() {
         keep_smooth.resize(topo.total_face_slots(), 1);
         attrs.set_column(

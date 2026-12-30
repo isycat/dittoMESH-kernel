@@ -2,7 +2,7 @@
 //! painted plane, fill texture and baked map reduced, so it blends in a fraction of the time.
 
 use super::*;
-use crate::material_graph::{linear_to_srgb_lut, srgb_to_linear};
+use crate::material_graph::{linear_to_srgb_sqrt_lut, linear_to_srgb_with_lut, srgb8_to_linear_lut};
 use crate::tiled_tex::TILE_TEXELS;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -309,7 +309,6 @@ impl<'a> Reduce<'a> {
 
 /// Averages blocks of texels. With `color`, those of the base color by the light they stand for.
 fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps {
-    static SRGB_TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     let (w, h) = (maps.width / factor, maps.height / factor);
     let src_w = maps.width as usize;
     let f = factor as usize;
@@ -329,30 +328,65 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
         let texels = out.as_mut_ptr() as usize;
         let span_w = out_w * f;
         if color {
-            let to_linear = SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+            let to_linear = srgb8_to_linear_lut();
+            let srgb_lut = linear_to_srgb_sqrt_lut();
             parallel_for(h as usize, 8, |from, to| {
                 for y in from..to {
                     let base_row = y * f * src_w;
                     // SAFETY: each row `y` is exclusively owned in `from..to`, and `out` outlives the loop.
                     let dst_row = unsafe { std::slice::from_raw_parts_mut((texels as *mut u32).add(y * out_w), out_w) };
-                    for (x, dst) in dst_row.iter_mut().enumerate() {
-                        let x_off = x * f;
-                        let mut sums = [0.0f32; 4];
-                        for sy in 0..f {
-                            let row_start = base_row + sy * src_w + x_off;
-                            for &px in &map[row_start..row_start + f] {
-                                sums[0] += to_linear[(px >> 24) as usize];
-                                sums[1] += to_linear[((px >> 16) & 0xFF) as usize];
-                                sums[2] += to_linear[((px >> 8) & 0xFF) as usize];
-                                sums[3] += to_linear[(px & 0xFF) as usize];
+                    if f == 2 {
+                        let r0 = &map[base_row..base_row + span_w];
+                        let r1 = &map[base_row + src_w..base_row + src_w + span_w];
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let i = x * 2;
+                            let (p0, p1, p2, p3) = (r0[i], r0[i + 1], r1[i], r1[i + 1]);
+                            if p0 == p1 && p0 == p2 && p0 == p3 {
+                                *dst = p0;
+                                continue;
                             }
+                            let s0 = to_linear[(p0 >> 24) as usize]
+                                + to_linear[(p1 >> 24) as usize]
+                                + to_linear[(p2 >> 24) as usize]
+                                + to_linear[(p3 >> 24) as usize];
+                            let s1 = to_linear[((p0 >> 16) & 0xFF) as usize]
+                                + to_linear[((p1 >> 16) & 0xFF) as usize]
+                                + to_linear[((p2 >> 16) & 0xFF) as usize]
+                                + to_linear[((p3 >> 16) & 0xFF) as usize];
+                            let s2 = to_linear[((p0 >> 8) & 0xFF) as usize]
+                                + to_linear[((p1 >> 8) & 0xFF) as usize]
+                                + to_linear[((p2 >> 8) & 0xFF) as usize]
+                                + to_linear[((p3 >> 8) & 0xFF) as usize];
+                            let s3 = to_linear[(p0 & 0xFF) as usize]
+                                + to_linear[(p1 & 0xFF) as usize]
+                                + to_linear[(p2 & 0xFF) as usize]
+                                + to_linear[(p3 & 0xFF) as usize];
+                            let c0 = (linear_to_srgb_with_lut(s0 * 0.25, srgb_lut) * 255.0 + 0.5) as u32;
+                            let c1 = (linear_to_srgb_with_lut(s1 * 0.25, srgb_lut) * 255.0 + 0.5) as u32;
+                            let c2 = (linear_to_srgb_with_lut(s2 * 0.25, srgb_lut) * 255.0 + 0.5) as u32;
+                            let c3 = (linear_to_srgb_with_lut(s3 * 0.25, srgb_lut) * 255.0 + 0.5) as u32;
+                            *dst = (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
                         }
-                        let mut px = 0u32;
-                        for sum in sums {
-                            let value = linear_to_srgb_lut(sum * inv_count);
-                            px = (px << 8) | (value * 255.0 + 0.5) as u32;
+                    } else {
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            let x_off = x * f;
+                            let mut sums = [0.0f32; 4];
+                            for sy in 0..f {
+                                let row_start = base_row + sy * src_w + x_off;
+                                for &px in &map[row_start..row_start + f] {
+                                    sums[0] += to_linear[(px >> 24) as usize];
+                                    sums[1] += to_linear[((px >> 16) & 0xFF) as usize];
+                                    sums[2] += to_linear[((px >> 8) & 0xFF) as usize];
+                                    sums[3] += to_linear[(px & 0xFF) as usize];
+                                }
+                            }
+                            let mut px = 0u32;
+                            for sum in sums {
+                                let value = linear_to_srgb_with_lut(sum * inv_count, srgb_lut);
+                                px = (px << 8) | (value * 255.0 + 0.5) as u32;
+                            }
+                            *dst = px;
                         }
-                        *dst = px;
                     }
                 }
             });

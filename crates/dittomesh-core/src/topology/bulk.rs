@@ -169,13 +169,35 @@ pub(super) fn from_polygons(vert_count: usize, face_offsets: &[u32], face_verts:
         let [next, prev, first_with] = [&mut he_radial_next, &mut he_radial_prev, &mut first_with_edge].map(|list| Slots::of(list));
         parallel_for(BUCKETS, 8, |from, to| {
             for run in sorted[starts[from]..starts[to]].chunk_by(|a, b| a.0 == b.0) {
-                for (i, &(_, h)) in run.iter().enumerate() {
-                    let h = h as usize;
+                let len = run.len();
+                let h0 = run[0].1;
+                if len == 2 {
+                    let h1 = run[1].1;
                     // SAFETY: every half-edge has one edge, and every edge one bucket.
                     unsafe {
-                        next.set(h, run[(i + 1) % run.len()].1);
-                        prev.set(h, run[(i + run.len() - 1) % run.len()].1);
-                        first_with.set(h, run[0].1);
+                        next.set(h0 as usize, h1);
+                        prev.set(h0 as usize, h1);
+                        first_with.set(h0 as usize, h0);
+                        next.set(h1 as usize, h0);
+                        prev.set(h1 as usize, h0);
+                        first_with.set(h1 as usize, h0);
+                    }
+                } else if len == 1 {
+                    // SAFETY: every half-edge has one edge, and every edge one bucket.
+                    unsafe {
+                        next.set(h0 as usize, h0);
+                        prev.set(h0 as usize, h0);
+                        first_with.set(h0 as usize, h0);
+                    }
+                } else {
+                    for (i, &(_, h)) in run.iter().enumerate() {
+                        let h = h as usize;
+                        // SAFETY: every half-edge has one edge, and every edge one bucket.
+                        unsafe {
+                            next.set(h, run[if i + 1 == len { 0 } else { i + 1 }].1);
+                            prev.set(h, run[if i == 0 { len - 1 } else { i - 1 }].1);
+                            first_with.set(h, h0);
+                        }
                     }
                 }
             }

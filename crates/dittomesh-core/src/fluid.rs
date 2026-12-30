@@ -631,30 +631,53 @@ impl SmokeGrid3D {
                 verts.push(pos);
             }
         }
-        let mut offsets = vec![0u32];
-        let mut flat = Vec::new();
-        let mut push_q = |a: u32, b: u32, c: u32, d: u32, flip: bool| {
-            if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX { return; }
-            if flip { flat.extend_from_slice(&[a, d, c, b]); } else { flat.extend_from_slice(&[a, b, c, d]); }
-            offsets.push(flat.len() as u32);
-        };
-        for z in 1..(nz - 1) {
-            let z_base = z * slice_len;
-            for y in 1..(ny - 1) {
-                let row = z_base + y * nx;
-                for x in 1..(nx - 1) {
-                    let i = row + x;
-                    let v0 = self.density[i] > iso_threshold;
-                    if v0 != (self.density[i + 1] > iso_threshold) {
-                        push_q(cell_v[i - nx - slice_len], cell_v[i - slice_len], cell_v[i], cell_v[i - nx], !v0);
+        let z_slabs = nz.saturating_sub(2);
+        let mut slab_quads: Vec<Vec<[u32; 4]>> = vec![Vec::new(); z_slabs];
+        let sq_p = slab_quads.as_mut_ptr() as usize;
+        let cell_v_ref = cell_v.as_slice();
+        let density = self.density.as_slice();
+        parallel_for(z_slabs, 1, |sbeg, send| unsafe {
+            let sq = sq_p as *mut Vec<[u32; 4]>;
+            for s in sbeg..send {
+                let z = s + 1;
+                let z_base = z * slice_len;
+                let out = &mut *sq.add(s);
+                let mut push_q = |a: u32, b: u32, c: u32, d: u32, flip: bool| {
+                    if a == u32::MAX || b == u32::MAX || c == u32::MAX || d == u32::MAX {
+                        return;
                     }
-                    if v0 != (self.density[i + nx] > iso_threshold) {
-                        push_q(cell_v[i - 1 - slice_len], cell_v[i - 1], cell_v[i], cell_v[i - slice_len], !v0);
+                    if flip {
+                        out.push([a, d, c, b]);
+                    } else {
+                        out.push([a, b, c, d]);
                     }
-                    if v0 != (self.density[i + slice_len] > iso_threshold) {
-                        push_q(cell_v[i - 1 - nx], cell_v[i - nx], cell_v[i], cell_v[i - 1], !v0);
+                };
+                for y in 1..(ny - 1) {
+                    let row = z_base + y * nx;
+                    for x in 1..(nx - 1) {
+                        let i = row + x;
+                        let v0 = density[i] > iso_threshold;
+                        if v0 != (density[i + 1] > iso_threshold) {
+                            push_q(cell_v_ref[i - nx - slice_len], cell_v_ref[i - slice_len], cell_v_ref[i], cell_v_ref[i - nx], !v0);
+                        }
+                        if v0 != (density[i + nx] > iso_threshold) {
+                            push_q(cell_v_ref[i - 1 - slice_len], cell_v_ref[i - 1], cell_v_ref[i], cell_v_ref[i - slice_len], !v0);
+                        }
+                        if v0 != (density[i + slice_len] > iso_threshold) {
+                            push_q(cell_v_ref[i - 1 - nx], cell_v_ref[i - nx], cell_v_ref[i], cell_v_ref[i - 1], !v0);
+                        }
                     }
                 }
+            }
+        });
+        let total_quads: usize = slab_quads.iter().map(Vec::len).sum();
+        let mut offsets = Vec::with_capacity(total_quads + 1);
+        offsets.push(0u32);
+        let mut flat = Vec::with_capacity(total_quads * 4);
+        for slab in slab_quads {
+            for q in slab {
+                flat.extend_from_slice(&q);
+                offsets.push(flat.len() as u32);
             }
         }
         let mut m = Mesh::from_polygons("SmokeSurface", &verts, &offsets, &flat);

@@ -252,7 +252,7 @@ impl VertEdgeCsr {
 }
 
 #[inline]
-fn edge_face_count(topo: &HalfEdgeMesh, e: usize) -> u32 {
+fn edge_face_count_capped(topo: &HalfEdgeMesh, e: usize, cap: u32) -> u32 {
     if e >= topo.edge_he.len() || !topo.edge_alive.get(e) {
         return 0;
     }
@@ -262,16 +262,26 @@ fn edge_face_count(topo: &HalfEdgeMesh, e: usize) -> u32 {
     }
     let mut cnt = 0u32;
     let mut cur = start;
+    let mut guard = 0u32;
     loop {
         if topo.he_face[cur as usize] != NONE {
             cnt += 1;
+            if cnt >= cap {
+                return cnt;
+            }
         }
         cur = topo.he_radial_next[cur as usize];
-        if cur == start || cur == NONE || cnt > 64 {
+        guard += 1;
+        if cur == start || cur == NONE || guard > 64 {
             break;
         }
     }
     cnt
+}
+
+#[inline]
+fn edge_face_count(topo: &HalfEdgeMesh, e: usize) -> u32 {
+    edge_face_count_capped(topo, e, 65)
 }
 
 #[inline]
@@ -372,7 +382,7 @@ fn face_normal_centroid_area(geom: &GeometryStore, topo: &HalfEdgeMesh, face: us
 }
 
 #[inline]
-fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> ([f32; 3], [f32; 3], f32, f32) {
+fn face_area_only(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> f32 {
     let mut verts = [0u32; 16];
     let mut n = 0usize;
     for_each_face_he(topo, face, |he| {
@@ -382,23 +392,8 @@ fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize
         }
     });
     if n < 3 {
-        return ([0.0, 1.0, 0.0], [0.0; 3], 0.0, 0.0);
+        return 0.0;
     }
-    let (mut cx, mut cy, mut cz) = (0.0f32, 0.0f32, 0.0f32);
-    let mut perim = 0.0f32;
-    for i in 0..n {
-        let a = verts[i] as usize;
-        let b = verts[if i + 1 == n { 0 } else { i + 1 }] as usize;
-        cx += geom.px[a];
-        cy += geom.py[a];
-        cz += geom.pz[a];
-        let dx = geom.px[b] - geom.px[a];
-        let dy = geom.py[b] - geom.py[a];
-        let dz = geom.pz[b] - geom.pz[a];
-        perim += (dx * dx + dy * dy + dz * dz).sqrt();
-    }
-    let inv_n = 1.0 / n as f32;
-    let centroid = [cx * inv_n, cy * inv_n, cz * inv_n];
     let a0 = verts[0] as usize;
     let (px0, py0, pz0) = (geom.px[a0], geom.py[a0], geom.pz[a0]);
     let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
@@ -411,14 +406,32 @@ fn face_normal_area_perim(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize
         ny += e1[2] * e2[0] - e1[0] * e2[2];
         nz += e1[0] * e2[1] - e1[1] * e2[0];
     }
-    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-    let normal = if len > 1e-12 {
-        let inv = 1.0 / len;
-        [nx * inv, ny * inv, nz * inv]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    (normal, centroid, 0.5 * len, perim)
+    0.5 * (nx * nx + ny * ny + nz * nz).sqrt()
+}
+
+#[inline]
+fn face_perimeter_only(geom: &GeometryStore, topo: &HalfEdgeMesh, face: usize) -> f32 {
+    let mut verts = [0u32; 16];
+    let mut n = 0usize;
+    for_each_face_he(topo, face, |he| {
+        if n < 16 {
+            verts[n] = topo.he_origin[he as usize];
+            n += 1;
+        }
+    });
+    if n < 3 {
+        return 0.0;
+    }
+    let mut perim = 0.0f32;
+    for i in 0..n {
+        let a = verts[i] as usize;
+        let b = verts[if i + 1 == n { 0 } else { i + 1 }] as usize;
+        let dx = geom.px[b] - geom.px[a];
+        let dy = geom.py[b] - geom.py[a];
+        let dz = geom.pz[b] - geom.pz[a];
+        perim += (dx * dx + dy * dy + dz * dz).sqrt();
+    }
+    perim
 }
 
 #[inline]
@@ -491,12 +504,62 @@ fn edge_two_faces(topo: &HalfEdgeMesh, e: usize) -> Option<(usize, usize)> {
     (f0 != NONE && f1 != NONE).then_some((f0 as usize, f1 as usize))
 }
 
+#[inline]
+fn edge_exact_two_faces(topo: &HalfEdgeMesh, e: usize) -> Option<(usize, usize)> {
+    if e >= topo.edge_he.len() || !topo.edge_alive.get(e) {
+        return None;
+    }
+    let start = topo.edge_he[e];
+    if start == NONE {
+        return None;
+    }
+    let mut f0 = NONE;
+    let mut f1 = NONE;
+    let mut total_faces = 0u32;
+    let mut cur = start;
+    let mut guard = 0u32;
+    loop {
+        let fid = topo.he_face[cur as usize];
+        if fid != NONE {
+            total_faces += 1;
+            if total_faces > 2 {
+                return None;
+            }
+            if topo.face_alive.get(fid as usize) {
+                if f0 == NONE {
+                    f0 = fid;
+                } else if f1 == NONE && fid != f0 {
+                    f1 = fid;
+                }
+            }
+        }
+        cur = topo.he_radial_next[cur as usize];
+        guard += 1;
+        if cur == start || cur == NONE || guard > 64 {
+            break;
+        }
+    }
+    (total_faces == 2 && f0 != NONE && f1 != NONE).then_some((f0 as usize, f1 as usize))
+}
+
 fn precompute_face_normals(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Vec<[f32; 3]> {
     let fc = topo.face_first_he.len();
     let mut normals = vec![[0.0f32, 1.0, 0.0]; fc];
-    for (f, dst) in normals.iter_mut().enumerate() {
-        if topo.face_alive.get(f) {
-            *dst = face_normal_only(geom, topo, f);
+    if fc >= 4096 {
+        let dst_p = normals.as_mut_ptr() as usize;
+        crate::pool::parallel_for(fc, 2048, |beg, end| unsafe {
+            let dst = dst_p as *mut [f32; 3];
+            for f in beg..end {
+                if topo.face_alive.get(f) {
+                    *dst.add(f) = face_normal_only(geom, topo, f);
+                }
+            }
+        });
+    } else {
+        for (f, dst) in normals.iter_mut().enumerate() {
+            if topo.face_alive.get(f) {
+                *dst = face_normal_only(geom, topo, f);
+            }
         }
     }
     normals
@@ -1103,16 +1166,22 @@ pub fn select_linked_flat_faces(
             for_each_edge_face(topo, e, |nf| {
                 let nfu = nf as usize;
                 if visited[nfu] { return; }
-                let (nn, nc, _) = face_normal_centroid_area(geom, topo, nfu);
-                let dot = nn[0] * ref_n[0] + nn[1] * ref_n[1] + nn[2] * ref_n[2];
-                if dot < cos_lim { return; }
-                if coplanar_only {
+                let nn = if coplanar_only {
+                    let (nn, nc, _) = face_normal_centroid_area(geom, topo, nfu);
+                    let dot = nn[0] * ref_n[0] + nn[1] * ref_n[1] + nn[2] * ref_n[2];
+                    if dot < cos_lim { return; }
                     let plane_d = ((nc[0] - seed_c[0]) * seed_n[0]
                         + (nc[1] - seed_c[1]) * seed_n[1]
                         + (nc[2] - seed_c[2]) * seed_n[2])
                         .abs();
                     if plane_d > 1e-3 { return; }
-                }
+                    nn
+                } else {
+                    let nn = face_normal_only(geom, topo, nfu);
+                    let dot = nn[0] * ref_n[0] + nn[1] * ref_n[1] + nn[2] * ref_n[2];
+                    if dot < cos_lim { return; }
+                    nn
+                };
                 visited[nfu] = true;
                 attrs.face_select.set(nfu, true);
                 q.push((nf, nn));
@@ -2126,10 +2195,10 @@ pub fn select_similar(
             let dir_lim = (1.0 - tol).clamp(0.0, 1.0);
             match kind {
                 SelectSimilarKind::EdgeLength => {
-                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&se| edge_dir_len(geom, topo, se as usize).1));
+                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&se| edge_len(geom, topo, se as usize)));
                     for e in 0..ec {
                         if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_dir_len(geom, topo, e).1) { attrs.edge_select.set(e, true); }
+                        if matcher.matches(edge_len(geom, topo, e)) { attrs.edge_select.set(e, true); }
                     }
                 }
                 SelectSimilarKind::EdgeDirection => {
@@ -2274,17 +2343,17 @@ pub fn select_similar(
                     }
                 }
                 SelectSimilarKind::FaceArea => {
-                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_normal_centroid_area(geom, topo, sf as usize).2));
+                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_area_only(geom, topo, sf as usize)));
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_normal_centroid_area(geom, topo, f).2) { attrs.face_select.set(f, true); }
+                        if matcher.matches(face_area_only(geom, topo, f)) { attrs.face_select.set(f, true); }
                     }
                 }
                 SelectSimilarKind::FacePerimeter => {
-                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_normal_area_perim(geom, topo, sf as usize).3));
+                    let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_perimeter_only(geom, topo, sf as usize)));
                     for f in 0..fc {
                         if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_normal_area_perim(geom, topo, f).3) { attrs.face_select.set(f, true); }
+                        if matcher.matches(face_perimeter_only(geom, topo, f)) { attrs.face_select.set(f, true); }
                     }
                 }
                 SelectSimilarKind::FaceCoplanar => {
@@ -2323,11 +2392,8 @@ pub fn select_by_trait(
         SelectTraitKind::NonManifold => {
             attrs.edge_select.clear_all();
             for e in 0..ec {
-                if topo.edge_alive.get(e) {
-                    let c = edge_face_count(topo, e);
-                    if c == 0 || c == 1 || c > 2 {
-                        attrs.edge_select.set(e, true);
-                    }
+                if topo.edge_alive.get(e) && edge_face_count_capped(topo, e, 3) != 2 {
+                    attrs.edge_select.set(e, true);
                 }
             }
             attrs.edge_select.count_ones() as u32
@@ -2335,7 +2401,7 @@ pub fn select_by_trait(
         SelectTraitKind::BoundaryRim => {
             attrs.edge_select.clear_all();
             for e in 0..ec {
-                if topo.edge_alive.get(e) && edge_face_count(topo, e) == 1 {
+                if topo.edge_alive.get(e) && edge_face_count_capped(topo, e, 2) == 1 {
                     attrs.edge_select.set(e, true);
                 }
             }
@@ -2354,12 +2420,20 @@ pub fn select_by_trait(
             attrs.face_select.clear_all();
             for f in 0..fc {
                 if !topo.face_alive.get(f) { continue; }
+                let start = topo.face_first_he[f];
+                if start == NONE { continue; }
                 let mut all_ge3 = true;
-                for_each_face_he(topo, f, |he| {
-                    if edge_face_count(topo, topo.he_edge[he as usize] as usize) < 3 {
+                let mut cur = start;
+                let mut guard = 0u32;
+                loop {
+                    if edge_face_count_capped(topo, topo.he_edge[cur as usize] as usize, 3) < 3 {
                         all_ge3 = false;
+                        break;
                     }
-                });
+                    cur = topo.he_next[cur as usize];
+                    guard += 1;
+                    if cur == start || cur == NONE || guard > 256 { break; }
+                }
                 if all_ge3 {
                     attrs.face_select.set(f, true);
                 }
@@ -2386,10 +2460,7 @@ pub fn select_by_trait(
             let face_normals = precompute_face_normals(geom, topo);
             attrs.edge_select.clear_all();
             for e in 0..ec {
-                if topo.edge_alive.get(e)
-                    && edge_face_count(topo, e) == 2
-                    && let Some((f0, f1)) = edge_two_faces(topo, e)
-                {
+                if let Some((f0, f1)) = edge_exact_two_faces(topo, e) {
                     let n0 = face_normals[f0];
                     let n1 = face_normals[f1];
                     let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);

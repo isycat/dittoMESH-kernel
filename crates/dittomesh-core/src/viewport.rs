@@ -121,12 +121,37 @@ impl EditTransformSession {
             return 0;
         }
         let vc = mesh.geom.vertex_count();
-        for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
-            let i = v as usize;
-            if i >= vc { continue; }
-            mesh.geom.px[i] = delta_mat4[0] * rp[0] + delta_mat4[4] * rp[1] + delta_mat4[8] * rp[2] + delta_mat4[12];
-            mesh.geom.py[i] = delta_mat4[1] * rp[0] + delta_mat4[5] * rp[1] + delta_mat4[9] * rp[2] + delta_mat4[13];
-            mesh.geom.pz[i] = delta_mat4[2] * rp[0] + delta_mat4[6] * rp[1] + delta_mat4[10] * rp[2] + delta_mat4[14];
+        let m = *delta_mat4;
+        if self.verts.len() >= 16_384 {
+            let px_p = SharedMut(mesh.geom.px.as_mut_ptr());
+            let py_p = SharedMut(mesh.geom.py.as_mut_ptr());
+            let pz_p = SharedMut(mesh.geom.pz.as_mut_ptr());
+            let verts = &self.verts;
+            let rest = &self.rest_positions;
+            parallel_for(verts.len(), 4096, |s, e| {
+                let (px_p, py_p, pz_p) = (&px_p, &py_p, &pz_p);
+                for k in s..e {
+                    let i = verts[k] as usize;
+                    if i >= vc {
+                        continue;
+                    }
+                    let rp = rest[k];
+                    // SAFETY: `self.verts` contains unique vertex indices.
+                    unsafe {
+                        *px_p.0.add(i) = m[0] * rp[0] + m[4] * rp[1] + m[8] * rp[2] + m[12];
+                        *py_p.0.add(i) = m[1] * rp[0] + m[5] * rp[1] + m[9] * rp[2] + m[13];
+                        *pz_p.0.add(i) = m[2] * rp[0] + m[6] * rp[1] + m[10] * rp[2] + m[14];
+                    }
+                }
+            });
+        } else {
+            for (&v, &rp) in self.verts.iter().zip(self.rest_positions.iter()) {
+                let i = v as usize;
+                if i >= vc { continue; }
+                mesh.geom.px[i] = m[0] * rp[0] + m[4] * rp[1] + m[8] * rp[2] + m[12];
+                mesh.geom.py[i] = m[1] * rp[0] + m[5] * rp[1] + m[9] * rp[2] + m[13];
+                mesh.geom.pz[i] = m[2] * rp[0] + m[6] * rp[1] + m[10] * rp[2] + m[14];
+            }
         }
         self.whole = (self.verts.len() == vc).then_some(*delta_mat4);
         mesh.pbvh.invalidate();
@@ -264,8 +289,27 @@ impl EditOverlayCache {
                 }
                 self.read_from_triangles = triangles;
             }
-            for (flags, edge) in self.edge_flags.iter_mut().zip(self.edge_pairs.chunks_exact(2)) {
-                *flags = *flags & EDGE_FLAG_BOUNDARY | if uv_cuts.contains(edge[0], edge[1]) { EDGE_FLAG_UV_CUT } else { 0 };
+            if uv_cuts.is_empty() {
+                for flags in &mut self.edge_flags {
+                    *flags &= EDGE_FLAG_BOUNDARY;
+                }
+            } else if self.edge_flags.len() >= 16_384 {
+                let flags_p = SharedMut(self.edge_flags.as_mut_ptr());
+                let pairs = &self.edge_pairs;
+                parallel_for(self.edge_flags.len(), 8192, |s, e| {
+                    let flags_p = &flags_p;
+                    for i in s..e {
+                        // SAFETY: disjoint range per chunk.
+                        let f = unsafe { &mut *flags_p.0.add(i) };
+                        let a = pairs[i * 2];
+                        let b = pairs[i * 2 + 1];
+                        *f = (*f & EDGE_FLAG_BOUNDARY) | if uv_cuts.contains(a, b) { EDGE_FLAG_UV_CUT } else { 0 };
+                    }
+                });
+            } else {
+                for (flags, edge) in self.edge_flags.iter_mut().zip(self.edge_pairs.chunks_exact(2)) {
+                    *flags = (*flags & EDGE_FLAG_BOUNDARY) | if uv_cuts.contains(edge[0], edge[1]) { EDGE_FLAG_UV_CUT } else { 0 };
+                }
             }
         }
         self.cached_topo_gen = tgen;
@@ -1723,18 +1767,34 @@ fn compute_auto_smooth_corner_normals(
     }
     // Triangles sharing a single quad or n-gon face (`face_tri_counts[f] > 1`) use the face's unified Newell normal
     // so quads and dissolved n-gons shade cleanly as one planar face instead of creased internal diagonals.
-    for t in 0..if face_accum_n.is_empty() { 0 } else { tc } {
-        if let Some(&fid) = tri_to_face.get(t) {
-            let f = fid as usize;
+    if !face_accum_n.is_empty() {
+        for f in 0..faces {
             if face_tri_counts[f] > 1 {
                 let fn_acc = face_accum_n[f];
                 let flen = (fn_acc[0] * fn_acc[0] + fn_acc[1] * fn_acc[1] + fn_acc[2] * fn_acc[2]).sqrt();
                 if flen > 1e-12 {
                     let inv = 1.0 / flen;
-                    tri_unit[t] = [fn_acc[0] * inv, fn_acc[1] * inv, fn_acc[2] * inv];
+                    face_accum_n[f] = [fn_acc[0] * inv, fn_acc[1] * inv, fn_acc[2] * inv];
+                } else {
+                    face_tri_counts[f] = 0;
                 }
             }
         }
+        let unit_p = SharedMut(tri_unit.as_mut_ptr());
+        let ftc = &face_tri_counts;
+        let fnorm = &face_accum_n;
+        parallel_for(tc, 8192, |first, last| {
+            let unit_p = &unit_p;
+            for t in first..last {
+                if let Some(&fid) = tri_to_face.get(t) {
+                    let f = fid as usize;
+                    if ftc[f] > 1 {
+                        // SAFETY: disjoint range per chunk.
+                        unsafe { *unit_p.0.add(t) = fnorm[f] };
+                    }
+                }
+            }
+        });
     }
 
     let mut owned_around;
@@ -2128,6 +2188,157 @@ fn project_vertices_clip_w(geom: &crate::geometry::GeometryStore, mvp: &[f32; 16
     out
 }
 
+/// Where a view asks what lies under it: its matrix through a mesh's own, a place and how far from it still counts, in NDC.
+/// The view is `aspect` times as wide as high, or 1 to measure across as up and down.
+struct PickView {
+    mvp: [f32; 16],
+    inverse: Option<[f32; 16]>,
+    at: [f32; 2],
+    reach: f32,
+    aspect: f32,
+}
+
+impl PickView {
+    fn of(mesh: &Mesh, view_proj: &[f32; 16], at: [f32; 2], reach: f32, aspect: f32) -> Option<Self> {
+        let finite = view_proj.iter().chain(&at).chain([&reach, &aspect]).all(|v| v.is_finite());
+        if !finite || reach <= 0.0 || aspect <= 0.0 {
+            return None;
+        }
+        let mvp = mul_mat4(view_proj, &mesh.transform);
+        Some(Self { mvp, inverse: invert_mat4(&mvp), at, reach, aspect })
+    }
+
+    /// The squared distance of a projected point, or None out of reach.
+    #[inline]
+    fn miss2(&self, x: f32, y: f32) -> Option<f32> {
+        let dx = (x - self.at[0]) * self.aspect;
+        let dy = y - self.at[1];
+        let d2 = dx * dx + dy * dy;
+        (d2 <= self.reach * self.reach).then_some(d2)
+    }
+
+    /// Whether the mesh covers `pos`, which shows at `ndc`, with a triangle that `spares` doesn't let pass.
+    fn covers(&self, mesh: &Mesh, ndc: [f32; 2], pos: [f32; 3], slack: impl Fn(f32) -> f32, spares: impl Fn([usize; 3]) -> bool) -> bool {
+        let Some(inv) = self.inverse.as_ref().filter(|_| mesh.ray_bvh.is_valid()) else { return false; };
+        let eye = project_point(inv, [ndc[0], ndc[1], -1.0]);
+        let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let eps = slack(dist);
+        if dist <= eps {
+            return false;
+        }
+        let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
+        mesh.raycast_shown(eye, dir, dist - eps).is_some_and(|hit| {
+            let ti = hit.tri_index as usize * 3;
+            !spares(std::array::from_fn(|k| mesh.geom.tri_indices[ti + k] as usize))
+        })
+    }
+}
+
+/// A vertex or edge within reach. The lowest score is the best pick: the nearest, and of two as near the one in front.
+#[derive(Clone, Copy)]
+struct PickCand {
+    id: u32,
+    score: f32,
+    miss: f32,
+    depth: f32,
+    /// Where its nearest point shows, and how far along an edge that is, with what perspective makes of both ends.
+    ndc: [f32; 2],
+    t: f32,
+    wa: f32,
+    wb: f32,
+}
+
+/// Runs `test` over `0..count`, on all cores where that pays, and gives what it found, the best first.
+fn collect_cands(count: usize, test: impl Fn(usize, &mut Vec<PickCand>) + Sync) -> Vec<PickCand> {
+    let mut found = Vec::new();
+    if count >= 8192 {
+        let shared = std::sync::Mutex::new(Vec::new());
+        parallel_for(count, 4096, |s, e| {
+            let mut local = Vec::new();
+            for i in s..e {
+                test(i, &mut local);
+            }
+            if !local.is_empty() {
+                shared.lock().unwrap().extend_from_slice(&local);
+            }
+        });
+        found = shared.into_inner().unwrap();
+    } else {
+        for i in 0..count {
+            test(i, &mut found);
+        }
+    }
+    found.sort_unstable_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
+    found
+}
+
+fn vertex_cands(mesh: &Mesh, view: &PickView) -> Vec<PickCand> {
+    let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
+    collect_cands(mesh.geom.vertex_count(), |v, out| {
+        let Some(p) = project_clip(&view.mvp, [px[v], py[v], pz[v]]) else { return; };
+        let Some(d2) = view.miss2(p[0], p[1]) else { return; };
+        let miss = d2.sqrt();
+        out.push(PickCand { id: v as u32, score: miss + p[2] * 0.005, miss, depth: p[2], ndc: [p[0], p[1]], t: 0.0, wa: 1.0, wb: 1.0 });
+    })
+}
+
+fn vertex_is_covered(mesh: &Mesh, view: &PickView, c: &PickCand) -> bool {
+    let v = c.id as usize;
+    let pos = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+    view.covers(mesh, c.ndc, pos, |_| 1e-3, |tri| tri.contains(&v))
+}
+
+fn edge_cands(mesh: &Mesh, view: &PickView) -> Vec<PickCand> {
+    let Some(hm) = mesh.topo.as_ref() else { return Vec::new(); };
+    let ec = hm.edge_alive.len();
+    let (min_x, max_x) = (view.at[0] - view.reach / view.aspect, view.at[0] + view.reach / view.aspect);
+    let (min_y, max_y) = (view.at[1] - view.reach, view.at[1] + view.reach);
+    let geom = &mesh.geom;
+    let proj = (ec >= 4096).then(|| project_vertices_clip_w(geom, &view.mvp));
+    let end = |v: usize| match &proj {
+        Some(all) => Some(all[v]).filter(|p| p[3] != 0.0),
+        None => project_clip_w(&view.mvp, [geom.px[v], geom.py[v], geom.pz[v]]),
+    };
+    collect_cands(ec, |ei, out| {
+        if !hm.edge_alive.get(ei) {
+            return;
+        }
+        let Some(a) = end(hm.edge_v0[ei] as usize) else { return; };
+        let Some(b) = end(hm.edge_v1[ei] as usize) else { return; };
+        if a[0].max(b[0]) < min_x || a[0].min(b[0]) > max_x || a[1].max(b[1]) < min_y || a[1].min(b[1]) > max_y {
+            return;
+        }
+        // Across the view, lengths are `aspect` times what NDC says.
+        let abx = (b[0] - a[0]) * view.aspect;
+        let aby = b[1] - a[1];
+        let ab2 = abx * abx + aby * aby;
+        let t = if ab2 > 1e-12 {
+            (((view.at[0] - a[0]) * view.aspect * abx + (view.at[1] - a[1]) * aby) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ndc = [a[0] + (b[0] - a[0]) * t, a[1] + aby * t];
+        let Some(d2) = view.miss2(ndc[0], ndc[1]) else { return; };
+        let depth = a[2] + (b[2] - a[2]) * t;
+        let miss = d2.sqrt();
+        out.push(PickCand { id: ei as u32, score: miss + depth * 0.005, miss, depth, ndc, t, wa: a[3], wb: b[3] });
+    })
+}
+
+fn edge_is_covered(mesh: &Mesh, view: &PickView, c: &PickCand) -> bool {
+    let Some(hm) = mesh.topo.as_ref() else { return false; };
+    let geom = &mesh.geom;
+    let (v0, v1) = (hm.edge_v0[c.id as usize] as usize, hm.edge_v1[c.id as usize] as usize);
+    let pa = [geom.px[v0], geom.py[v0], geom.pz[v0]];
+    let pb = [geom.px[v1], geom.py[v1], geom.pz[v1]];
+    let (inv_wa, inv_wb) = (1.0 / c.wa, 1.0 / c.wb);
+    let denom = (1.0 - c.t) * inv_wa + c.t * inv_wb;
+    let t = if denom > 1e-12 { ((c.t * inv_wb) / denom).clamp(0.0, 1.0) } else { c.t };
+    let pos = std::array::from_fn(|k| pa[k] + (pb[k] - pa[k]) * t);
+    view.covers(mesh, c.ndc, pos, |dist| (dist * 2e-3).max(1e-3), |tri| tri.contains(&v0) && tri.contains(&v1))
+}
+
 /// Picks the closest projected mesh vertex to `(ndc_x, ndc_y)` within `max_ndc_dist`.
 /// Returns `(vertex_index, ndc_distance)`.
 pub fn pick_vertex_ndc(
@@ -2137,75 +2348,8 @@ pub fn pick_vertex_ndc(
     ndc_y: f32,
     max_ndc_dist: f32,
 ) -> Option<(u32, f32)> {
-    if !view_proj.iter().all(|v| v.is_finite()) || !ndc_x.is_finite() || !ndc_y.is_finite() || max_ndc_dist <= 0.0 {
-        return None;
-    }
-    let vc = mesh.geom.vertex_count();
-    if vc == 0 {
-        return None;
-    }
-    let mvp = mul_mat4(view_proj, &mesh.transform);
-    let inv_mvp = invert_mat4(&mvp);
-    let max_d2 = max_ndc_dist * max_ndc_dist;
-    let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
-    let collect_range = |s: usize, e: usize, out: &mut Vec<(u32, f32, f32, [f32; 2])>| {
-        for v in s..e {
-            let Some(p) = project_clip(&mvp, [px[v], py[v], pz[v]]) else {
-                continue;
-            };
-            let dx = p[0] - ndc_x;
-            let dy = p[1] - ndc_y;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= max_d2 {
-                let ndc_dist = d2.sqrt();
-                let score = ndc_dist + p[2] * 0.005;
-                out.push((v as u32, score, ndc_dist, [p[0], p[1]]));
-            }
-        }
-    };
-    let mut candidates: Vec<(u32, f32, f32, [f32; 2])> = Vec::new();
-    if vc >= 8192 {
-        let shared = std::sync::Mutex::new(Vec::new());
-        parallel_for(vc, 4096, |s, e| {
-            let mut local = Vec::new();
-            collect_range(s, e, &mut local);
-            if !local.is_empty() {
-                shared.lock().unwrap().extend_from_slice(&local);
-            }
-        });
-        candidates = shared.into_inner().unwrap();
-    } else {
-        collect_range(0, vc, &mut candidates);
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let has_occ = inv_mvp.is_some() && mesh.ray_bvh.is_valid();
-    for (v, _score, ndc_dist, pxy) in candidates {
-        if has_occ {
-            let inv = inv_mvp.as_ref().unwrap();
-            let vu = v as usize;
-            let pos = [px[vu], py[vu], pz[vu]];
-            let eye = project_point(inv, [pxy[0], pxy[1], -1.0]);
-            let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
-            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            if dist > 1e-4 {
-                let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                if let Some(hit) = mesh.raycast_shown(eye, dir, dist - 1e-3) {
-                    let ti = hit.tri_index as usize;
-                    let h0 = mesh.geom.tri_indices[ti * 3] as usize;
-                    let h1 = mesh.geom.tri_indices[ti * 3 + 1] as usize;
-                    let h2 = mesh.geom.tri_indices[ti * 3 + 2] as usize;
-                    if h0 != vu && h1 != vu && h2 != vu {
-                        continue;
-                    }
-                }
-            }
-        }
-        return Some((v, ndc_dist));
-    }
-    None
+    let view = PickView::of(mesh, view_proj, [ndc_x, ndc_y], max_ndc_dist, 1.0)?;
+    vertex_cands(mesh, &view).iter().find(|c| !vertex_is_covered(mesh, &view, c)).map(|c| (c.id, c.miss))
 }
 
 /// Picks the closest visible (non-occluded) projected mesh edge to `(ndc_x, ndc_y)` within `max_ndc_dist`.
@@ -2217,138 +2361,81 @@ pub fn pick_edge_ndc(
     ndc_y: f32,
     max_ndc_dist: f32,
 ) -> Option<(u32, f32)> {
-    if !view_proj.iter().all(|v| v.is_finite()) || !ndc_x.is_finite() || !ndc_y.is_finite() || max_ndc_dist <= 0.0 {
-        return None;
+    let view = PickView::of(mesh, view_proj, [ndc_x, ndc_y], max_ndc_dist, 1.0)?;
+    mesh.ensure_topology();
+    mesh.ensure_ray_bvh();
+    edge_cands(mesh, &view).iter().find(|c| !edge_is_covered(mesh, &view, c)).map(|c| (c.id, c.miss))
+}
+
+/// All vertices, edges or faces of a mesh under the place `at` of a view, at most `max`: what shows there first, the nearest
+/// before the others, then what the mesh covers, front to back. Vertices and edges count within `reach` (NDC, measured up and
+/// down, with a view `aspect` times as wide as high). Faces are those that a line from the eye goes through, front to back.
+///
+/// Where more lies there than `max`, what shows and what is covered get half each, and what one leaves goes to the other.
+pub fn elements_under_ndc(
+    mesh: &mut Mesh,
+    view_proj: &[f32; 16],
+    domain: SelectionDomain,
+    at: [f32; 2],
+    reach: f32,
+    aspect: f32,
+    max: usize,
+) -> Vec<u32> {
+    let Some(view) = PickView::of(mesh, view_proj, at, reach, aspect).filter(|_| max > 0) else { return Vec::new(); };
+    if mesh.geom.tri_count() == 0 && domain != SelectionDomain::Vertex {
+        return Vec::new();
     }
     mesh.ensure_topology();
     mesh.ensure_ray_bvh();
-    let Some(hm) = mesh.topo.as_ref() else { return None; };
-    let ec = hm.edge_alive.len();
-    if ec == 0 {
-        return None;
-    }
-    let mvp = mul_mat4(view_proj, &mesh.transform);
-    let inv_mvp = invert_mat4(&mvp);
-    let max_d2 = max_ndc_dist * max_ndc_dist;
-    let min_x = ndc_x - max_ndc_dist;
-    let max_x = ndc_x + max_ndc_dist;
-    let min_y = ndc_y - max_ndc_dist;
-    let max_y = ndc_y + max_ndc_dist;
-
-    struct EdgeCand {
-        e: u32,
-        score: f32,
-        ndc_dist: f32,
-        px: f32,
-        py: f32,
-        t: f32,
-        wa: f32,
-        wb: f32,
-    }
-
-    let proj = (ec >= 4096).then(|| project_vertices_clip_w(&mesh.geom, &mvp));
-    let geom = &mesh.geom;
-    let test_edge = |ei: usize, out: &mut Vec<EdgeCand>| {
-        let v0 = hm.edge_v0[ei] as usize;
-        let v1 = hm.edge_v1[ei] as usize;
-        let (a, b) = if let Some(ref pv) = proj {
-            let a = pv[v0];
-            let b = pv[v1];
-            if a[3] == 0.0 || b[3] == 0.0 {
-                return;
-            }
-            (a, b)
-        } else {
-            let Some(a) = project_clip_w(&mvp, [geom.px[v0], geom.py[v0], geom.pz[v0]]) else { return; };
-            let Some(b) = project_clip_w(&mvp, [geom.px[v1], geom.py[v1], geom.pz[v1]]) else { return; };
-            (a, b)
-        };
-        if a[0].max(b[0]) < min_x || a[0].min(b[0]) > max_x || a[1].max(b[1]) < min_y || a[1].min(b[1]) > max_y {
-            return;
-        }
-        let abx = b[0] - a[0];
-        let aby = b[1] - a[1];
-        let ab2 = abx * abx + aby * aby;
-        let t = if ab2 > 1e-12 {
-            (((ndc_x - a[0]) * abx + (ndc_y - a[1]) * aby) / ab2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let px = a[0] + abx * t;
-        let py = a[1] + aby * t;
-        let d2 = (px - ndc_x) * (px - ndc_x) + (py - ndc_y) * (py - ndc_y);
-        if d2 <= max_d2 {
-            let pz = a[2] + (b[2] - a[2]) * t;
-            let ndc_dist = d2.sqrt();
-            let score = ndc_dist + pz * 0.005;
-            out.push(EdgeCand { e: ei as u32, score, ndc_dist, px, py, t, wa: a[3], wb: b[3] });
-        }
+    type Covered = fn(&Mesh, &PickView, &PickCand) -> bool;
+    let (cands, is_covered): (Vec<PickCand>, Covered) = match domain {
+        SelectionDomain::Vertex => (vertex_cands(mesh, &view), vertex_is_covered),
+        SelectionDomain::Edge => (edge_cands(mesh, &view), edge_is_covered),
+        SelectionDomain::Face => return faces_under(mesh, &view, max),
     };
+    let (mut shown, mut covered) = (Vec::new(), Vec::new());
+    for c in cands {
+        let kind = if is_covered(mesh, &view, &c) { &mut covered } else { &mut shown };
+        if kind.len() < max {
+            kind.push(c);
+        }
+        if shown.len() >= max && covered.len() >= max {
+            break;
+        }
+    }
+    let kept_shown = shown.len().min((max - max / 2).max(max.saturating_sub(covered.len())));
+    covered.truncate(max - kept_shown);
+    covered.sort_by(|a, b| a.depth.total_cmp(&b.depth));
+    shown[..kept_shown].iter().chain(&covered).map(|c| c.id).collect()
+}
 
-    let mut candidates: Vec<EdgeCand> = Vec::new();
-    if ec >= 8192 {
-        let shared = std::sync::Mutex::new(Vec::new());
-        parallel_for(ec, 4096, |s, e| {
-            let mut local = Vec::new();
-            for ei in s..e {
-                if hm.edge_alive.get(ei) {
-                    test_edge(ei, &mut local);
-                }
-            }
-            if !local.is_empty() {
-                shared.lock().unwrap().extend(local);
-            }
-        });
-        candidates = shared.into_inner().unwrap();
-    } else {
-        for e in hm.edge_alive.iter_ones() {
-            test_edge(e as usize, &mut candidates);
-        }
+fn faces_under(mesh: &Mesh, view: &PickView, max: usize) -> Vec<u32> {
+    let Some(inv) = view.inverse.as_ref() else { return Vec::new(); };
+    let eye = project_point(inv, [view.at[0], view.at[1], -1.0]);
+    let far = project_point(inv, [view.at[0], view.at[1], 1.0]);
+    let d = [far[0] - eye[0], far[1] - eye[1], far[2] - eye[2]];
+    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !length.is_finite() || length <= 0.0 {
+        return Vec::new();
     }
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates.sort_unstable_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.e.cmp(&b.e)));
-    let has_occ = inv_mvp.is_some() && mesh.ray_bvh.is_valid();
-    for c in candidates {
-        if has_occ {
-            let inv = inv_mvp.as_ref().unwrap();
-            let ei = c.e as usize;
-            let v0 = hm.edge_v0[ei] as usize;
-            let v1 = hm.edge_v1[ei] as usize;
-            let pa = [geom.px[v0], geom.py[v0], geom.pz[v0]];
-            let pb = [geom.px[v1], geom.py[v1], geom.pz[v1]];
-            let inv_wa = 1.0 / c.wa;
-            let inv_wb = 1.0 / c.wb;
-            let denom = (1.0 - c.t) * inv_wa + c.t * inv_wb;
-            let t_3d = if denom > 1e-12 { ((c.t * inv_wb) / denom).clamp(0.0, 1.0) } else { c.t };
-            let pos = [
-                pa[0] + (pb[0] - pa[0]) * t_3d,
-                pa[1] + (pb[1] - pa[1]) * t_3d,
-                pa[2] + (pb[2] - pa[2]) * t_3d,
-            ];
-            let eye = project_point(inv, [c.px, c.py, -1.0]);
-            let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
-            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-            let eps = (dist * 2e-3).max(1e-3);
-            if dist > eps {
-                let dir = [d[0] / dist, d[1] / dist, d[2] / dist];
-                if let Some(hit) = mesh.raycast_shown(eye, dir, dist - eps) {
-                    let ti = hit.tri_index as usize;
-                    let h0 = geom.tri_indices[ti * 3] as usize;
-                    let h1 = geom.tri_indices[ti * 3 + 1] as usize;
-                    let h2 = geom.tri_indices[ti * 3 + 2] as usize;
-                    let has_v0 = h0 == v0 || h1 == v0 || h2 == v0;
-                    let has_v1 = h0 == v1 || h1 == v1 || h2 == v1;
-                    if !(has_v0 && has_v1) {
-                        continue;
-                    }
-                }
+    let dir = [d[0] / length, d[1] / length, d[2] / length];
+    let size = mesh.geom.aabb.extent().into_iter().fold(0.0f32, f32::max);
+    let mut faces: Vec<u32> = Vec::new();
+    let mut from = 0.0f32;
+    // A face made of many triangles is met more than once, so the rounds are bounded by themselves.
+    for _ in 0..max * 4 {
+        let start = [eye[0] + dir[0] * from, eye[1] + dir[1] * from, eye[2] + dir[2] * from];
+        let Some(hit) = mesh.raycast_shown(start, dir, length - from) else { break; };
+        if !faces.contains(&hit.face_index) {
+            faces.push(hit.face_index);
+            if faces.len() == max {
+                break;
             }
         }
-        return Some((c.e, c.ndc_dist));
+        // Just past it, by more than the numbers can lose at this distance.
+        from += hit.t + (size * 1e-6).max((from + hit.t) * 1e-6);
     }
-    None
+    faces
 }
 
 /// Multi-object scene raycast result in world space.
@@ -2364,50 +2451,66 @@ pub fn raycast_scene(scene: &mut Scene, origin: [f32; 3], dir: [f32; 3], t_max: 
     if !origin.iter().all(|v| v.is_finite()) || !dir.iter().all(|v| v.is_finite()) || !t_max.is_finite() || t_max <= 0.0 {
         return None;
     }
-    let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if dl < 1e-12 {
-        return None;
-    }
-    let dir_n = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+    let dir_n = unit_dir(dir)?;
     let mut best: Option<SceneRayHit> = None;
     let mut best_t = t_max;
-
     for (&id, mesh) in &mut scene.meshes {
-        if !mesh.visible || mesh.geom.tri_count() == 0 {
-            continue;
-        }
-        let is_id = mesh.transform == Mesh::IDENTITY_MAT4;
-        if is_id {
-            if let Some(hit) = mesh.raycast(origin, dir_n, best_t) {
-                if hit.t < best_t {
-                    best_t = hit.t;
-                    best = Some(SceneRayHit { mesh_id: id, hit });
-                }
-            }
-        } else {
-            let Some(inv_m) = invert_mat4(&mesh.transform) else { continue; };
-            let local_o = mul_mat4_point(&inv_m, origin);
-            let local_d_raw = mul_mat4_vec(&inv_m, dir_n);
-            let ld = (local_d_raw[0] * local_d_raw[0] + local_d_raw[1] * local_d_raw[1] + local_d_raw[2] * local_d_raw[2]).sqrt();
-            if ld < 1e-12 { continue; }
-            let local_d = [local_d_raw[0] / ld, local_d_raw[1] / ld, local_d_raw[2] / ld];
-            if let Some(mut hit) = mesh.raycast(local_o, local_d, best_t * ld) {
-                let world_p = mul_mat4_point(&mesh.transform, hit.position);
-                let world_t = (world_p[0] - origin[0]) * dir_n[0]
-                    + (world_p[1] - origin[1]) * dir_n[1]
-                    + (world_p[2] - origin[2]) * dir_n[2];
-                if world_t > 0.0 && world_t < best_t {
-                    let wn = mul_mat4_normal(&inv_m, hit.normal);
-                    hit.t = world_t;
-                    hit.position = world_p;
-                    hit.normal = wn;
-                    best_t = world_t;
-                    best = Some(SceneRayHit { mesh_id: id, hit });
-                }
-            }
+        if let Some(hit) = raycast_in_scene(mesh, origin, dir_n, best_t) {
+            best_t = hit.t;
+            best = Some(SceneRayHit { mesh_id: id, hit });
         }
     }
     best
+}
+
+/// Where a ray first meets each visible mesh of `scene`, front to back.
+pub fn raycast_scene_all(scene: &mut Scene, origin: [f32; 3], dir: [f32; 3], t_max: f32) -> Vec<SceneRayHit> {
+    if !origin.iter().all(|v| v.is_finite()) || !dir.iter().all(|v| v.is_finite()) || !t_max.is_finite() || t_max <= 0.0 {
+        return Vec::new();
+    }
+    let Some(dir_n) = unit_dir(dir) else { return Vec::new(); };
+    let mut hits: Vec<SceneRayHit> = scene
+        .meshes
+        .iter_mut()
+        .filter_map(|(&id, mesh)| raycast_in_scene(mesh, origin, dir_n, t_max).map(|hit| SceneRayHit { mesh_id: id, hit }))
+        .collect();
+    hits.sort_by(|a, b| a.hit.t.total_cmp(&b.hit.t).then_with(|| a.mesh_id.cmp(&b.mesh_id)));
+    hits
+}
+
+fn unit_dir(dir: [f32; 3]) -> Option<[f32; 3]> {
+    let length = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    (length >= 1e-12).then(|| dir.map(|v| v / length))
+}
+
+/// Where a ray of the world first meets a visible mesh nearer than `best_t`, in the world.
+fn raycast_in_scene(mesh: &mut Mesh, origin: [f32; 3], dir_n: [f32; 3], best_t: f32) -> Option<RayHit> {
+    if !mesh.visible || mesh.geom.tri_count() == 0 {
+        return None;
+    }
+    if mesh.transform == Mesh::IDENTITY_MAT4 {
+        return mesh.raycast(origin, dir_n, best_t).filter(|hit| hit.t < best_t);
+    }
+    let inv_m = invert_mat4(&mesh.transform)?;
+    let local_o = mul_mat4_point(&inv_m, origin);
+    let local_d_raw = mul_mat4_vec(&inv_m, dir_n);
+    let ld = (local_d_raw[0] * local_d_raw[0] + local_d_raw[1] * local_d_raw[1] + local_d_raw[2] * local_d_raw[2]).sqrt();
+    if ld < 1e-12 {
+        return None;
+    }
+    let local_d = local_d_raw.map(|v| v / ld);
+    let mut hit = mesh.raycast(local_o, local_d, best_t * ld)?;
+    let world_p = mul_mat4_point(&mesh.transform, hit.position);
+    let world_t = (world_p[0] - origin[0]) * dir_n[0]
+        + (world_p[1] - origin[1]) * dir_n[1]
+        + (world_p[2] - origin[2]) * dir_n[2];
+    if world_t <= 0.0 || world_t >= best_t {
+        return None;
+    }
+    hit.t = world_t;
+    hit.position = world_p;
+    hit.normal = mul_mat4_normal(&inv_m, hit.normal);
+    Some(hit)
 }
 
 /// Exact 2D NDC selection geometry supporting analytic point, segment, and polygon intersection
@@ -3473,6 +3576,71 @@ mod surface_cache_tests {
             picked_back_v.is_none(),
             "Obscured back vertex must never be picked through the solid front face! got {picked_back_v:?}"
         );
+    }
+
+    /// Straight down on a cube of 2, a little beside its middle: x and y of the view are those of the cube.
+    const FROM_ABOVE: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+    #[test]
+    fn all_elements_under_a_place_come_with_the_covered_ones_last() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        let z = |mesh: &Mesh, v: u32| mesh.geom.pz[v as usize];
+        let corners = elements_under_ndc(&mut mesh, &FROM_ABOVE, SelectionDomain::Vertex, [1.0, 1.0], 0.05, 1.0, 24);
+        let clicked = pick_vertex_ndc(&mesh, &FROM_ABOVE, 1.0, 1.0, 0.05).expect("a corner").0;
+        assert_eq!(corners.first(), Some(&clicked));
+        assert_eq!(corners.iter().map(|&v| z(&mesh, v)).collect::<Vec<_>>(), [1.0, -1.0]);
+        assert!(elements_under_ndc(&mut mesh, &FROM_ABOVE, SelectionDomain::Vertex, [0.5, 0.5], 0.05, 1.0, 24).is_empty());
+
+        let edges = elements_under_ndc(&mut mesh, &FROM_ABOVE, SelectionDomain::Edge, [0.98, 0.0], 0.05, 1.0, 24);
+        let clicked = pick_edge_ndc(&mut mesh, &FROM_ABOVE, 0.98, 0.0, 0.05).expect("an edge").0;
+        assert_eq!(edges.first(), Some(&clicked));
+        let hm = mesh.topo.as_ref().unwrap();
+        assert_eq!(edges.iter().map(|&e| z(&mesh, hm.edge_v0[e as usize])).collect::<Vec<_>>(), [1.0, -1.0]);
+
+        let faces = elements_under_ndc(&mut mesh, &FROM_ABOVE, SelectionDomain::Face, [0.1, 0.2], 0.05, 1.0, 24);
+        assert_eq!(faces.len(), 2, "the near side and the far one");
+        let near = mesh.raycast([0.1, 0.2, 5.0], [0.0, 0.0, -1.0], 100.0).unwrap().face_index;
+        assert_eq!(faces[0], near);
+    }
+
+    #[test]
+    fn reach_is_as_far_across_as_up_and_down() {
+        let mut mesh = crate::primitives::make_cube(2.0);
+        let mut corners = |at| elements_under_ndc(&mut mesh, &FROM_ABOVE, SelectionDomain::Vertex, at, 0.1, 2.0, 24).len();
+        assert_eq!(corners([1.0, 1.08]), 2);
+        assert_eq!(corners([1.04, 1.0]), 2);
+        assert_eq!(corners([1.08, 1.0]), 0);
+    }
+
+    #[test]
+    fn a_dense_mesh_still_lists_what_it_covers() {
+        let mut mesh = crate::primitives::make_uv_sphere(1.0, 256, 256);
+        for domain in [SelectionDomain::Vertex, SelectionDomain::Edge] {
+            let found = elements_under_ndc(&mut mesh, &FROM_ABOVE, domain, [0.3, 0.2], 0.1, 1.0, 12);
+            assert_eq!(found.len(), 12);
+            let hm = mesh.topo.as_ref().unwrap();
+            let above = |&id: &u32| {
+                let v = if domain == SelectionDomain::Vertex { id } else { hm.edge_v0[id as usize] };
+                mesh.geom.pz[v as usize] > 0.0
+            };
+            assert!(found[..6].iter().all(above) && !found[6..].iter().any(above), "{domain:?}");
+        }
+    }
+
+    #[test]
+    fn a_ray_finds_every_mesh_front_to_back_but_the_hidden_ones() {
+        let mut scene = Scene::new();
+        let mut at = |z: f32, visible: bool| {
+            let mut mesh = crate::primitives::make_cube(1.0);
+            mesh.transform[14] = z;
+            mesh.visible = visible;
+            scene.add_mesh(mesh)
+        };
+        let (far, near, _, middle) = (at(-4.0, true), at(4.0, true), at(2.0, false), at(0.0, true));
+        let hits = raycast_scene_all(&mut scene, [0.0, 0.0, 9.0], [0.0, 0.0, -1.0], 100.0);
+        assert_eq!(hits.iter().map(|h| h.mesh_id).collect::<Vec<_>>(), [near, middle, far]);
+        assert_eq!(raycast_scene(&mut scene, [0.0, 0.0, 9.0], [0.0, 0.0, -1.0], 100.0).unwrap().mesh_id, near);
+        assert!(raycast_scene_all(&mut scene, [5.0, 0.0, 9.0], [0.0, 0.0, -1.0], 100.0).is_empty());
     }
 
     #[test]

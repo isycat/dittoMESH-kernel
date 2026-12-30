@@ -15,7 +15,7 @@ use crate::carry::Carry;
 use crate::det_hash::{DetHashMap, DetHashSet};
 use crate::dirty::DirtyTracker;
 use crate::edit::EditResult;
-use crate::edit_b5::{extract_polys, rebuild_from_polys};
+use crate::edit_b5::{extract_polys_flat, rebuild_from_flat_polys};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
 use crate::pool::parallel_for;
@@ -724,9 +724,12 @@ pub fn offset_edge_loop_slide(
     }
 
     let t = factor.clamp(0.05, 0.95);
-    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut positions: Vec<[f32; 3]> = (0..geom.vertex_count())
+        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
+        .collect();
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let live_fc = topo.live_face_count();
+    let mut from = Vec::with_capacity(live_fc * 2);
     let mut split_cache: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     let mut get_split = |positions: &mut Vec<[f32; 3]>, from: u32, to: u32| -> u32 {
         *split_cache.entry((from, to)).or_insert_with(|| {
@@ -739,14 +742,20 @@ pub fn offset_edge_loop_slide(
         })
     };
 
-    let mut new_polys = Vec::with_capacity(polys.len() * 2);
-    for (poly, f) in polys.into_iter().zip(faces) {
-        let n = poly.len();
-        if n == 4 {
+    let mut offsets = Vec::with_capacity(live_fc * 2 + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(live_fc * 8);
+    let mut ring = Vec::with_capacity(8);
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() < 3 {
+            continue;
+        }
+        if ring.len() == 4 {
             let mut hit_side = None;
             for s in 0..4 {
-                let a = poly[s];
-                let b = poly[(s + 1) & 3];
+                let a = ring[s];
+                let b = ring[(s + 1) & 3];
                 let key = if a < b { (a, b) } else { (b, a) };
                 if sel_edges.contains(&key) {
                     hit_side = Some(s);
@@ -754,24 +763,27 @@ pub fn offset_edge_loop_slide(
                 }
             }
             if let Some(s) = hit_side {
-                let a = poly[s];
-                let b = poly[(s + 1) & 3];
-                let c = poly[(s + 2) & 3];
-                let d = poly[(s + 3) & 3];
+                let a = ring[s];
+                let b = ring[(s + 1) & 3];
+                let c = ring[(s + 2) & 3];
+                let d = ring[(s + 3) & 3];
                 let ma = get_split(&mut positions, a, d);
                 let mb = get_split(&mut positions, b, c);
-                new_polys.push(vec![a, b, mb, ma]);
-                new_polys.push(vec![ma, mb, c, d]);
+                corners.extend_from_slice(&[a, b, mb, ma]);
+                offsets.push(corners.len() as u32);
+                corners.extend_from_slice(&[ma, mb, c, d]);
+                offsets.push(corners.len() as u32);
                 from.extend([f, f]);
                 continue;
             }
         }
-        new_polys.push(poly);
+        corners.extend_from_slice(&ring);
+        offsets.push(corners.len() as u32);
         from.push(f);
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, new_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry)
 }
 
 // ============================================================================
@@ -792,30 +804,34 @@ pub fn edit_solidify_faces(
         u.push(UndoEntry::snapshot("Solidify Faces", geom, Some(topo), attrs));
     }
 
-    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let (mut positions, offsets, corners, faces) = extract_polys_flat(geom, topo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let mut from = Vec::with_capacity(faces.len() * 2);
     let has_sel = attrs.face_select.count_ones() > 0;
-    let mut target_faces = Vec::new();
-    let mut other_faces = Vec::new();
-    for (poly, f) in polys.into_iter().zip(faces) {
+    let mut target_faces: Vec<(usize, u32)> = Vec::with_capacity(faces.len());
+    let mut out_offsets = Vec::with_capacity(faces.len() * 2 + 1);
+    out_offsets.push(0u32);
+    let mut out_corners = Vec::with_capacity(corners.len() * 2);
+    for (idx, &f) in faces.iter().enumerate() {
         if !has_sel || attrs.face_select.get(f as usize) {
-            target_faces.push((poly, f));
+            target_faces.push((idx, f));
         } else {
-            other_faces.push(poly);
+            out_corners.extend_from_slice(&corners[offsets[idx] as usize..offsets[idx + 1] as usize]);
+            out_offsets.push(out_corners.len() as u32);
             from.push(f);
         }
     }
     if target_faces.is_empty() {
         carry.faces_from(from);
-        return rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, other_faces, carry);
+        return rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry);
     }
 
     // Collect boundary edges of target region & duplicate target vertices (dense O(1) remap, zero vertex hashing).
     let orig_vc = positions.len();
     let mut edge_cnt: DetHashMap<(u32, u32), u32> = crate::det_hash::det_map_with_capacity(target_faces.len() * 2);
     let mut dup_map = vec![u32::MAX; orig_vc];
-    for (poly, _) in &target_faces {
+    for &(idx, _) in &target_faces {
+        let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
         for i in 0..poly.len() {
             let a = poly[i];
             let b = poly[(i + 1) % poly.len()];
@@ -835,41 +851,44 @@ pub fn edit_solidify_faces(
         }
     }
 
-    let mut out_polys = other_faces;
-    out_polys.reserve(target_faces.len() * 2);
-    for (poly, f) in &target_faces {
+    for (idx, f) in target_faces {
+        let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
+        let n = poly.len();
         // Original face (reversed if thickness > 0 so normals point outward)
-        let mut orig = poly.clone();
         if thickness > 0.0 {
-            orig.reverse();
+            out_corners.extend(poly.iter().rev().copied());
+        } else {
+            out_corners.extend_from_slice(poly);
         }
-        out_polys.push(orig);
-        let mut shifted: Vec<u32> = poly.iter().map(|&v| dup_map[v as usize]).collect();
+        out_offsets.push(out_corners.len() as u32);
+        // Shifted face (reversed if thickness <= 0)
         if thickness <= 0.0 {
-            shifted.reverse();
+            out_corners.extend(poly.iter().rev().map(|&v| dup_map[v as usize]));
+        } else {
+            out_corners.extend(poly.iter().map(|&v| dup_map[v as usize]));
         }
-        out_polys.push(shifted);
-
+        out_offsets.push(out_corners.len() as u32);
         // Rim quads on boundary edges
-        for i in 0..poly.len() {
+        for i in 0..n {
             let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
+            let b = poly[(i + 1) % n];
             let key = if a < b { (a, b) } else { (b, a) };
             if edge_cnt.get(&key).copied().unwrap_or(0) == 1 {
                 let a2 = dup_map[a as usize];
                 let b2 = dup_map[b as usize];
                 if thickness > 0.0 {
-                    out_polys.push(vec![a, b, b2, a2]);
+                    out_corners.extend_from_slice(&[a, b, b2, a2]);
                 } else {
-                    out_polys.push(vec![a, a2, b2, b]);
+                    out_corners.extend_from_slice(&[a, a2, b2, b]);
                 }
+                out_offsets.push(out_corners.len() as u32);
             }
         }
-        from.resize(out_polys.len(), *f);
+        from.resize(out_offsets.len() - 1, f);
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry)
 }
 
 /// Blender Edit Mode **Wireframe Faces**: replaces selected (or all) faces with hollow beveled frames
@@ -888,24 +907,42 @@ pub fn edit_wireframe_faces(
         u.push(UndoEntry::snapshot("Wireframe Faces", geom, Some(topo), attrs));
     }
 
-    let (mut positions, polys, faces) = extract_polys(geom, topo);
+    let mut positions: Vec<[f32; 3]> = (0..geom.vertex_count())
+        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
+        .collect();
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut from = Vec::with_capacity(faces.len());
+    let live_fc = topo.live_face_count();
     let has_sel = attrs.face_select.count_ones() > 0;
-    let mut out_polys = Vec::new();
+    let has_depth = depth.abs() > 1e-6;
+    let est_faces = live_fc * if has_depth { 16 } else { 4 };
+    let mut from = Vec::with_capacity(est_faces);
+    let mut offsets = Vec::with_capacity(est_faces + 1);
+    offsets.push(0u32);
+    let mut corners = Vec::with_capacity(est_faces * 4);
     let inset_t = thickness.clamp(0.02, 0.45);
     let half_d = depth * 0.5;
+    let mut ring = Vec::with_capacity(8);
+    let mut outer_top = Vec::with_capacity(8);
+    let mut inner_top = Vec::with_capacity(8);
+    let mut outer_bot = Vec::with_capacity(8);
+    let mut inner_bot = Vec::with_capacity(8);
+    let mut inner_weights: Vec<(u32, f32)> = Vec::with_capacity(8);
 
-    for (poly, f) in polys.into_iter().zip(faces) {
+    for f in topo.face_alive.iter_ones() {
+        topo.face_vertices(f, &mut ring);
+        if ring.len() < 3 {
+            continue;
+        }
         if has_sel && !attrs.face_select.get(f as usize) {
-            out_polys.push(poly);
+            corners.extend_from_slice(&ring);
+            offsets.push(corners.len() as u32);
             from.push(f);
             continue;
         }
-        let n = poly.len();
-        let fnm = poly_normal(&positions, &poly);
+        let n = ring.len();
+        let fnm = poly_normal(&positions, &ring);
         let (mut cx, mut cy, mut cz) = (0.0f32, 0.0f32, 0.0f32);
-        for &v in &poly {
+        for &v in &ring {
             cx += positions[v as usize][0];
             cy += positions[v as usize][1];
             cz += positions[v as usize][2];
@@ -913,12 +950,12 @@ pub fn edit_wireframe_faces(
         let inv = 1.0 / n as f32;
         let c = [cx * inv, cy * inv, cz * inv];
 
-        let mut outer_top = Vec::with_capacity(n);
-        let mut inner_top = Vec::with_capacity(n);
-        let mut outer_bot = Vec::with_capacity(n);
-        let mut inner_bot = Vec::with_capacity(n);
+        outer_top.clear();
+        inner_top.clear();
+        outer_bot.clear();
+        inner_bot.clear();
 
-        for &v in &poly {
+        for &v in &ring {
             let p = positions[v as usize];
             let inp = [p[0] + (c[0] - p[0]) * inset_t, p[1] + (c[1] - p[1]) * inset_t, p[2] + (c[2] - p[2]) * inset_t];
             let ot = positions.len() as u32;
@@ -929,8 +966,9 @@ pub fn edit_wireframe_faces(
             positions.push([p[0] - fnm[0] * half_d, p[1] - fnm[1] * half_d, p[2] - fnm[2] * half_d]);
             let ib = positions.len() as u32;
             positions.push([inp[0] - fnm[0] * half_d, inp[1] - fnm[1] * half_d, inp[2] - fnm[2] * half_d]);
-            let inner: Vec<(u32, f32)> = poly.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })).collect();
-            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner), (ob, &[(v, 1.0)]), (ib, &inner)] {
+            inner_weights.clear();
+            inner_weights.extend(ring.iter().map(|&o| (o, inset_t * inv + if o == v { 1.0 - inset_t } else { 0.0 })));
+            for (id, parts) in [(ot, &[(v, 1.0)][..]), (it, &inner_weights), (ob, &[(v, 1.0)]), (ib, &inner_weights)] {
                 carry.vert(id, parts);
             }
             outer_top.push(ot);
@@ -942,21 +980,25 @@ pub fn edit_wireframe_faces(
         for i in 0..n {
             let j = (i + 1) % n;
             // Top frame face
-            out_polys.push(vec![outer_top[i], outer_top[j], inner_top[j], inner_top[i]]);
-            if depth.abs() > 1e-6 {
+            corners.extend_from_slice(&[outer_top[i], outer_top[j], inner_top[j], inner_top[i]]);
+            offsets.push(corners.len() as u32);
+            if has_depth {
                 // Bottom frame face
-                out_polys.push(vec![outer_bot[j], outer_bot[i], inner_bot[i], inner_bot[j]]);
+                corners.extend_from_slice(&[outer_bot[j], outer_bot[i], inner_bot[i], inner_bot[j]]);
+                offsets.push(corners.len() as u32);
                 // Inner cutout wall
-                out_polys.push(vec![inner_top[i], inner_top[j], inner_bot[j], inner_bot[i]]);
+                corners.extend_from_slice(&[inner_top[i], inner_top[j], inner_bot[j], inner_bot[i]]);
+                offsets.push(corners.len() as u32);
                 // Outer rim wall
-                out_polys.push(vec![outer_top[j], outer_top[i], outer_bot[i], outer_bot[j]]);
+                corners.extend_from_slice(&[outer_top[j], outer_top[i], outer_bot[i], outer_bot[j]]);
+                offsets.push(corners.len() as u32);
             }
         }
-        from.resize(out_polys.len(), f);
+        from.resize(offsets.len() - 1, f);
     }
 
     carry.faces_from(from);
-    rebuild_from_polys(geom, topo, attrs, pbvh, dirty, positions, out_polys, carry)
+    rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, offsets, corners, carry)
 }
 
 // ============================================================================

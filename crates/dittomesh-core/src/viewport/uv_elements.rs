@@ -508,10 +508,19 @@ pub(super) fn uv_lines(
     let shown = |c: &usize| flags[*c].load(Relaxed) & HIDDEN == 0;
     let chunks = corners.div_ceil(CORNERS_PER_CHUNK);
     let span = |chunk: usize| chunk * CORNERS_PER_CHUNK..((chunk + 1) * CORNERS_PER_CHUNK).min(corners);
-    let mut starts = Vec::with_capacity(chunks + 1);
-    starts.push(0usize);
+    let mut starts = vec![0usize; chunks + 1];
+    {
+        let cnt_p = super::SharedMut(starts.as_mut_ptr());
+        parallel_for(chunks, 1, |begin, end| {
+            let cnt_p = &cnt_p;
+            for chunk in begin..end {
+                // SAFETY: each chunk owns `starts[chunk + 1]`.
+                unsafe { *cnt_p.0.add(chunk + 1) = span(chunk).filter(shown).count() };
+            }
+        });
+    }
     for chunk in 0..chunks {
-        starts.push(starts[chunk] + span(chunk).filter(shown).count());
+        starts[chunk + 1] += starts[chunk];
     }
     let count = starts[chunks];
     let mut pairs: Vec<f32> = Vec::with_capacity(count * 4);

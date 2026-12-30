@@ -68,12 +68,18 @@ pub fn bisect_plane(
     };
 
     let orig_vc = geom.vertex_count();
+    let live_fc = topo.live_face_count();
     let mut cut_verts: DetHashMap<(u32, u32), u32> = DetHashMap::default();
-    let mut new_faces: Vec<(Vec<u32>, u32)> = Vec::with_capacity(topo.live_face_count() + 64);
+    let mut raw_offsets: Vec<u32> = Vec::with_capacity(live_fc + 65);
+    let mut raw_verts: Vec<u32> = Vec::with_capacity(live_fc * 4 + 256);
+    let mut raw_sources: Vec<u32> = Vec::with_capacity(live_fc + 64);
+    raw_offsets.push(0u32);
     // The edges on the plane of the side that gets the cap: how many faces use each, the direction
     // the last one runs in, and that face, or `NONE` if it lies in the plane as a whole.
     let mut rim: DetHashMap<(u32, u32), (u32, (u32, u32), u32)> = DetHashMap::default();
     let mut ring = Vec::with_capacity(16);
+    let mut pos_poly: Vec<u32> = Vec::with_capacity(16);
+    let mut neg_poly: Vec<u32> = Vec::with_capacity(16);
 
     for f in topo.face_alive.iter_ones() {
         topo.face_vertices(f, &mut ring);
@@ -81,8 +87,8 @@ pub fn bisect_plane(
         if k < 3 {
             continue;
         }
-        let mut pos_poly: Vec<u32> = Vec::with_capacity(k + 2);
-        let mut neg_poly: Vec<u32> = Vec::with_capacity(k + 2);
+        pos_poly.clear();
+        neg_poly.clear();
         let mut in_plane = true;
 
         for i in 0..k {
@@ -138,10 +144,14 @@ pub fn bisect_plane(
         // A face that lies in the plane is on both sides, but there is only one of it.
         let twice = in_plane && !clear_outer && !clear_inner;
         if pos_poly.len() >= 3 && !clear_outer {
-            new_faces.push((pos_poly, f));
+            raw_verts.extend_from_slice(&pos_poly);
+            raw_offsets.push(raw_verts.len() as u32);
+            raw_sources.push(f);
         }
         if neg_poly.len() >= 3 && !clear_inner && !twice {
-            new_faces.push((neg_poly, f));
+            raw_verts.extend_from_slice(&neg_poly);
+            raw_offsets.push(raw_verts.len() as u32);
+            raw_sources.push(f);
         }
     }
 
@@ -149,37 +159,29 @@ pub fn bisect_plane(
     let open: DetHashMap<(u32, u32), u32> =
         rim.into_values().filter(|&(uses, _, f)| uses == 1 && f != NONE).map(|(_, (a, b), f)| ((b, a), f)).collect();
     for cap in crate::edit_b5::stitch_boundary_loops(&open.keys().copied().collect()) {
-        let beside = open[&(cap[0], cap[1])];
-        new_faces.push((cap, beside));
+        if cap.len() >= 3 {
+            let beside = open[&(cap[0], cap[1])];
+            raw_verts.extend_from_slice(&cap);
+            raw_offsets.push(raw_verts.len() as u32);
+            raw_sources.push(beside);
+        }
     }
 
-    // Compact only vertices referenced by surviving faces and build HalfEdgeMesh in bulk parallel.
+    // Compact only vertices referenced by surviving faces in place and build HalfEdgeMesh in bulk parallel.
     let mut remap = vec![NONE; geom.vertex_count()];
-    let mut compact_geom = GeometryStore::with_capacity(geom.vertex_count(), new_faces.len() * 2);
+    let mut compact_geom = GeometryStore::with_capacity(geom.vertex_count(), raw_sources.len() * 2);
     let mut kept = Vec::with_capacity(geom.vertex_count());
-    let total_corners: usize = new_faces.iter().map(|(p, _)| p.len()).sum();
-    let mut face_offsets = Vec::with_capacity(new_faces.len() + 1);
-    let mut face_verts = Vec::with_capacity(total_corners);
-    let mut face_sources = Vec::with_capacity(new_faces.len());
-    face_offsets.push(0u32);
-    for (poly, src_f) in &new_faces {
-        if poly.len() < 3 {
-            continue;
+    for v in &mut raw_verts {
+        let vi = *v as usize;
+        if remap[vi] == NONE {
+            remap[vi] = compact_geom.push_vertex(geom.vertex_pos(*v));
+            kept.push(*v);
         }
-        for &v in poly {
-            let vi = v as usize;
-            if remap[vi] == NONE {
-                remap[vi] = compact_geom.push_vertex(geom.vertex_pos(v));
-                kept.push(v);
-            }
-            face_verts.push(remap[vi]);
-        }
-        face_offsets.push(face_verts.len() as u32);
-        face_sources.push(*src_f);
+        *v = remap[vi];
     }
-    let compact_topo = HalfEdgeMesh::from_polygons(compact_geom.vertex_count(), &face_offsets, &face_verts);
+    let compact_topo = HalfEdgeMesh::from_polygons(compact_geom.vertex_count(), &raw_offsets, &raw_verts);
     carry.keep_verts(&kept);
-    carry.faces_from(face_sources);
+    carry.faces_from(raw_sources);
     *geom = compact_geom;
     *topo = compact_topo;
     finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)

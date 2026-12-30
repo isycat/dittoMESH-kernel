@@ -195,7 +195,7 @@ pub use uv_ext::{UvAlignMode, UvDistortion, UvSculptBrush};
 pub use viewport::{
     EDGE_FLAG_BOUNDARY, EDGE_FLAG_SEAM, EDGE_FLAG_SELECTED, EDGE_FLAG_SHARP, EditOverlayCache,
     EditTransformSession, SceneRayHit, SelectOpMode, SurfaceRenderCache, UvOverlayCache,
-    invert_mat4, pick_edge_ndc, pick_vertex_ndc, raycast_scene, select_in_screen_box,
+    elements_under_ndc, invert_mat4, pick_edge_ndc, pick_vertex_ndc, raycast_scene, raycast_scene_all, select_in_screen_box,
     select_in_screen_circle, select_in_screen_lasso,
 };
 pub use weight_paint::{WeightBlendMode, WeightBrushKind, WeightBrushParams};

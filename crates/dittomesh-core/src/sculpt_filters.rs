@@ -455,19 +455,70 @@ pub fn apply_mesh_filter(
             });
         }
         MeshFilterKind::Sphere => {
-            let mut cx = 0.0f64;
-            let mut cy = 0.0f64;
-            let mut cz = 0.0f64;
-            for v in 0..vc {
-                cx += geom.px[v] as f64;
-                cy += geom.py[v] as f64;
-                cz += geom.pz[v] as f64;
-            }
+            let (cx, cy, cz) = if vc >= 16_384 {
+                const CHUNK: usize = 4096;
+                let n_chunks = vc.div_ceil(CHUNK);
+                let mut partials = vec![[0.0f64; 3]; n_chunks];
+                let p_ptr = partials.as_mut_ptr() as usize;
+                let g = &*geom;
+                parallel_for(n_chunks, 1, |c0, c1| {
+                    for ci in c0..c1 {
+                        let beg = ci * CHUNK;
+                        let end = (beg + CHUNK).min(vc);
+                        let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
+                        for v in beg..end {
+                            sx += g.px[v] as f64;
+                            sy += g.py[v] as f64;
+                            sz += g.pz[v] as f64;
+                        }
+                        unsafe {
+                            *(p_ptr as *mut [f64; 3]).add(ci) = [sx, sy, sz];
+                        }
+                    }
+                });
+                partials.into_iter().fold((0.0f64, 0.0f64, 0.0f64), |acc, p| (acc.0 + p[0], acc.1 + p[1], acc.2 + p[2]))
+            } else {
+                let mut cx = 0.0f64;
+                let mut cy = 0.0f64;
+                let mut cz = 0.0f64;
+                for v in 0..vc {
+                    cx += geom.px[v] as f64;
+                    cy += geom.py[v] as f64;
+                    cz += geom.pz[v] as f64;
+                }
+                (cx, cy, cz)
+            };
             let c = [(cx / vc as f64) as f32, (cy / vc as f64) as f32, (cz / vc as f64) as f32];
-            let mut avg_r = 0.0f64;
-            for v in 0..vc {
-                avg_r += ((geom.px[v] - c[0]).powi(2) + (geom.py[v] - c[1]).powi(2) + (geom.pz[v] - c[2]).powi(2)).sqrt() as f64;
-            }
+            let avg_r = if vc >= 16_384 {
+                const CHUNK: usize = 4096;
+                let n_chunks = vc.div_ceil(CHUNK);
+                let mut partials = vec![0.0f64; n_chunks];
+                let p_ptr = partials.as_mut_ptr() as usize;
+                let g = &*geom;
+                parallel_for(n_chunks, 1, |c0, c1| {
+                    for ci in c0..c1 {
+                        let beg = ci * CHUNK;
+                        let end = (beg + CHUNK).min(vc);
+                        let mut sum = 0.0f64;
+                        for v in beg..end {
+                            let dx = g.px[v] - c[0];
+                            let dy = g.py[v] - c[1];
+                            let dz = g.pz[v] - c[2];
+                            sum += (dx * dx + dy * dy + dz * dz).sqrt() as f64;
+                        }
+                        unsafe {
+                            *(p_ptr as *mut f64).add(ci) = sum;
+                        }
+                    }
+                });
+                partials.into_iter().sum::<f64>()
+            } else {
+                let mut avg_r = 0.0f64;
+                for v in 0..vc {
+                    avg_r += ((geom.px[v] - c[0]).powi(2) + (geom.py[v] - c[1]).powi(2) + (geom.pz[v] - c[2]).powi(2)).sqrt() as f64;
+                }
+                avg_r
+            };
             let target_r = (avg_r / vc as f64) as f32;
             let alpha = strength.clamp(0.0, 1.0);
             let px_p = geom.px.as_mut_ptr() as usize;

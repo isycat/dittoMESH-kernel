@@ -279,15 +279,6 @@ impl Carry {
         }
     }
 
-    /// The faces are renumbered: face `i` is the one that was `order[i]`.
-    pub(crate) fn keep_faces(&mut self, order: &[u32]) {
-        if self.active {
-            self.faces = order.iter().map(|&f| self.faces.get(f as usize).copied().unwrap_or(NONE)).collect();
-            let mut joined = std::mem::take(&mut self.joined);
-            self.joined = order.iter().enumerate().filter_map(|(i, f)| Some((i as u32, joined.remove(f)?))).collect();
-        }
-    }
-
     /// Several old vertices became one: `new_of[old]` is the new vertex, or [`NONE`].
     pub(crate) fn weld(&mut self, new_of: Vec<u32>) {
         if self.active {
@@ -684,12 +675,17 @@ impl OldCorners {
     /// Calls `visit` with both vertices of every edge that triangles share, and the corners where
     /// that edge starts in two of them.
     fn each_shared_edge(&self, mut visit: impl FnMut(u32, u32, u32, u32)) {
-        let mut sides: Vec<(u32, u32, u32)> = (0..self.tris.len() as u32)
-            .map(|c| {
-                let (a, b) = pair(self.tris[c as usize], self.tris[next_corner(c) as usize]);
-                (a, b, c)
-            })
-            .collect();
+        let mut sides: Vec<(u32, u32, u32)> = Vec::with_capacity(self.tris.len());
+        for (t, tri) in self.tris.chunks_exact(3).enumerate() {
+            let base = (t * 3) as u32;
+            let (v0, v1, v2) = (tri[0], tri[1], tri[2]);
+            let (a0, b0) = pair(v0, v1);
+            let (a1, b1) = pair(v1, v2);
+            let (a2, b2) = pair(v2, v0);
+            sides.push((a0, b0, base));
+            sides.push((a1, b1, base + 1));
+            sides.push((a2, b2, base + 2));
+        }
         sides.sort_unstable();
         for two in sides.windows(2) {
             let ((a, b, c), (d, e, f)) = (two[0], two[1]);

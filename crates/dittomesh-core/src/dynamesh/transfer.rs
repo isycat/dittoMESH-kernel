@@ -21,29 +21,55 @@ struct VertexSources {
 /// Gives every vertex an old triangle. One made only by filled nodes or by a cap over a hole has
 /// none of its own and takes that of a neighbour across a quad edge, ring by ring.
 pub(super) fn spread_sources(quads: &[[u32; 4]], tri: &mut [u32], bary: &mut [[f32; 2]]) {
-    if tri.contains(&NO_TRI) {
-        let mut before = vec![0u32; tri.len()];
-        for _ in 0..64 {
-            let mut changed = false;
-            before.copy_from_slice(tri);
-            for q in quads {
-                for s in 0..4 {
-                    let (a, b) = (q[s] as usize, q[(s + 1) & 3] as usize);
-                    if before[a] == NO_TRI && before[b] != NO_TRI && tri[a] == NO_TRI {
-                        tri[a] = before[b];
-                        bary[a] = bary[b];
-                        changed = true;
-                    } else if before[b] == NO_TRI && before[a] != NO_TRI && tri[b] == NO_TRI {
-                        tri[b] = before[a];
-                        bary[b] = bary[a];
-                        changed = true;
-                    }
+    if !tri.contains(&NO_TRI) {
+        return;
+    }
+    let mut active: Vec<usize> = quads
+        .iter()
+        .enumerate()
+        .filter_map(|(qi, q)| q.iter().any(|&v| tri[v as usize] == NO_TRI).then_some(qi))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let mut written = BitSet::new(tri.len());
+    let mut writes: Vec<(usize, u32, [f32; 2])> = Vec::new();
+    let mut next_active: Vec<usize> = Vec::with_capacity(active.len());
+    for _ in 0..64 {
+        writes.clear();
+        next_active.clear();
+        for &qi in &active {
+            let q = quads[qi];
+            let edges = [(q[0], q[1]), (q[1], q[2]), (q[2], q[3]), (q[3], q[0])];
+            for (a_u32, b_u32) in edges {
+                let (a, b) = (a_u32 as usize, b_u32 as usize);
+                if tri[a] == NO_TRI && tri[b] != NO_TRI && !written.get(a) {
+                    written.set(a, true);
+                    writes.push((a, tri[b], bary[b]));
+                } else if tri[b] == NO_TRI && tri[a] != NO_TRI && !written.get(b) {
+                    written.set(b, true);
+                    writes.push((b, tri[a], bary[a]));
                 }
             }
-            if !changed {
-                break;
+            if q.iter().any(|&v| {
+                let vi = v as usize;
+                tri[vi] == NO_TRI && !written.get(vi)
+            }) {
+                next_active.push(qi);
             }
         }
+        if writes.is_empty() {
+            break;
+        }
+        for &(v, t, b) in &writes {
+            tri[v] = t;
+            bary[v] = b;
+            written.set(v, false);
+        }
+        if next_active.is_empty() {
+            break;
+        }
+        std::mem::swap(&mut active, &mut next_active);
     }
 }
 

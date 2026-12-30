@@ -1102,14 +1102,44 @@ impl MaterialGraphRunner {
     }
 
     fn copy_packed(&self, px: usize, base: &mut [u32], aorm: &mut [u32], emissive: &mut [u32], normal: &mut [u32]) {
+        let do_aorm = aorm.len() >= px;
+        let do_emissive = (self.cached_flags & MAT_GRAPH_FLAG_HAS_EMISSIVE) != 0 && emissive.len() >= px;
+        let do_normal = (self.cached_flags & MAT_GRAPH_FLAG_HAS_NORMAL) != 0 && normal.len() >= px;
+        if px >= 262_144 {
+            let b_dst = base.as_mut_ptr() as usize;
+            let a_dst = if do_aorm { aorm.as_mut_ptr() as usize } else { 0 };
+            let e_dst = if do_emissive { emissive.as_mut_ptr() as usize } else { 0 };
+            let n_dst = if do_normal { normal.as_mut_ptr() as usize } else { 0 };
+            let b_src = &self.cached_base;
+            let a_src = &self.cached_aorm;
+            let e_src = &self.cached_emissive;
+            let n_src = &self.cached_normal;
+            crate::pool::parallel_for(px, 65_536, |start, end| {
+                let len = end - start;
+                // SAFETY: each chunk `[start..end)` is disjoint and within `px`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(b_src.as_ptr().add(start), (b_dst as *mut u32).add(start), len);
+                    if a_dst != 0 {
+                        std::ptr::copy_nonoverlapping(a_src.as_ptr().add(start), (a_dst as *mut u32).add(start), len);
+                    }
+                    if e_dst != 0 {
+                        std::ptr::copy_nonoverlapping(e_src.as_ptr().add(start), (e_dst as *mut u32).add(start), len);
+                    }
+                    if n_dst != 0 {
+                        std::ptr::copy_nonoverlapping(n_src.as_ptr().add(start), (n_dst as *mut u32).add(start), len);
+                    }
+                }
+            });
+            return;
+        }
         base[..px].copy_from_slice(&self.cached_base);
-        if aorm.len() >= px {
+        if do_aorm {
             aorm[..px].copy_from_slice(&self.cached_aorm);
         }
-        if (self.cached_flags & MAT_GRAPH_FLAG_HAS_EMISSIVE) != 0 && emissive.len() >= px {
+        if do_emissive {
             emissive[..px].copy_from_slice(&self.cached_emissive);
         }
-        if (self.cached_flags & MAT_GRAPH_FLAG_HAS_NORMAL) != 0 && normal.len() >= px {
+        if do_normal {
             normal[..px].copy_from_slice(&self.cached_normal);
         }
     }

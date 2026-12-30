@@ -86,27 +86,58 @@ fn with_palette(pixels: &[u32], w: usize, h: usize, palette: &[u32]) -> Vec<u8> 
         _ => 0,
     };
     let (each, bits) = (1usize << packed_bits, 8u32 >> packed_bits);
-    let mut numbers = Vec::with_capacity(w.div_ceil(each) * h);
-    let mut last_px = u32::MAX;
-    let mut last_idx = 0u32;
-    let mut lookup = |px: u32| -> u32 {
-        if px != last_px {
-            last_px = px;
-            last_idx = palette.binary_search(&px).unwrap_or(0) as u32;
-        }
-        last_idx
-    };
-    for row in pixels.chunks_exact(w) {
-        for px in row.chunks(each) {
-            let mut packed = 0u32;
-            for (i, &c) in px.iter().enumerate() {
-                packed |= lookup(c) << (i as u32 * bits);
+    let out_w = w.div_ceil(each);
+    let numbers: Vec<u32> = if pixels.len() >= 16_384 && h >= 16 {
+        let mut out_nums: Vec<u32> = Vec::with_capacity(out_w * h);
+        // SAFETY: `u32` is Copy; `parallel_for(h, ...)` below writes every slot in `0..out_w * h`.
+        unsafe { out_nums.set_len(out_w * h); }
+        let dst_p = out_nums.as_mut_ptr() as usize;
+        crate::pool::parallel_for(h, 16, |y_beg, y_end| unsafe {
+            let dst = dst_p as *mut u32;
+            let mut last_px = u32::MAX;
+            let mut last_idx = 0u32;
+            for y in y_beg..y_end {
+                let row = &pixels[y * w..(y + 1) * w];
+                let mut out_at = y * out_w;
+                for px in row.chunks(each) {
+                    let mut packed = 0u32;
+                    for (i, &c) in px.iter().enumerate() {
+                        if c != last_px {
+                            last_px = c;
+                            last_idx = palette.binary_search(&c).unwrap_or(0) as u32;
+                        }
+                        packed |= last_idx << (i as u32 * bits);
+                    }
+                    *dst.add(out_at) = BLACK | packed << 8;
+                    out_at += 1;
+                }
             }
-            numbers.push(BLACK | packed << 8);
+        });
+        out_nums
+    } else {
+        let mut numbers = Vec::with_capacity(out_w * h);
+        let mut last_px = u32::MAX;
+        let mut last_idx = 0u32;
+        let mut lookup = |px: u32| -> u32 {
+            if px != last_px {
+                last_px = px;
+                last_idx = palette.binary_search(&px).unwrap_or(0) as u32;
+            }
+            last_idx
+        };
+        for row in pixels.chunks_exact(w) {
+            for px in row.chunks(each) {
+                let mut packed = 0u32;
+                for (i, &c) in px.iter().enumerate() {
+                    packed |= lookup(c) << (i as u32 * bits);
+                }
+                numbers.push(BLACK | packed << 8);
+            }
         }
-    }
+        numbers
+    };
     out.write_bits(0, 1);
-    write_image(&mut out, &numbers, w.div_ceil(each), true);
+    write_image(&mut out, &numbers, out_w, true);
     out.finish()
 }
 
@@ -143,7 +174,7 @@ fn predicted(pixels: &[u32], w: usize, h: usize) -> Vec<u8> {
     let bits = if w * h > 1 << 20 { 5 } else { 4 };
     let (columns, rows) = (w.div_ceil(1 << bits), h.div_ceil(1 << bits));
     let costs = byte_costs();
-    let strips = parallel_map(rows, |row| predict_strip(pixels, w, row << bits, ((row + 1) << bits).min(h), bits, &costs));
+    let strips = parallel_map(rows, |row| predict_strip(pixels, w, row << bits, ((row + 1) << bits).min(h), bits, costs));
     let mut modes = Vec::with_capacity(columns * rows);
     let mut rest = Vec::with_capacity(pixels.len());
     for (strip_modes, strip) in &strips {
@@ -174,10 +205,13 @@ fn sub_pixels(a: u32, b: u32) -> u32 {
 }
 
 /// About how many bits a difference takes, in eighths: small ones are frequent.
-fn byte_costs() -> [u16; 256] {
-    std::array::from_fn(|v| {
-        let size = f32::from((v as u8 as i8).unsigned_abs());
-        ((1.0 + 2.0 * size).log2() * 8.0) as u16
+fn byte_costs() -> &'static [u16; 256] {
+    static COSTS: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    COSTS.get_or_init(|| {
+        std::array::from_fn(|v| {
+            let size = f32::from((v as u8 as i8).unsigned_abs());
+            ((1.0 + 2.0 * size).log2() * 8.0) as u16
+        })
     })
 }
 
@@ -192,8 +226,8 @@ fn green_helps(pixels: &[u32], w: usize) -> bool {
     let (mut with, mut without) = (0u64, 0u64);
     for row in pixels.chunks_exact(w).step_by(7) {
         for pair in row.windows(2) {
-            without += u64::from(cost_of(sub_pixels(pair[1], pair[0]), &costs));
-            with += u64::from(cost_of(sub_pixels(minus_green(pair[1]), minus_green(pair[0])), &costs));
+            without += u64::from(cost_of(sub_pixels(pair[1], pair[0]), costs));
+            with += u64::from(cost_of(sub_pixels(minus_green(pair[1]), minus_green(pair[0])), costs));
         }
     }
     with <= without

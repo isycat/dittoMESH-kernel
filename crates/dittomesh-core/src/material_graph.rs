@@ -381,6 +381,31 @@ pub struct Texture<const N: usize> {
 
 pub type Tex2D = Texture<4>;
 
+/// Cached 8-bit linear lookup table (`0..=255 -> i / 255.0`).
+pub(crate) fn u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|b| b as f32 * (1.0 / 255.0)))
+}
+
+/// Cached 8-bit sRGB-to-linear lookup table.
+pub(crate) fn srgb8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|b| srgb_to_linear(b as f32 * (1.0 / 255.0))))
+}
+
+/// Cached 16-bit sRGB-to-linear lookup table (`65,536` entries, initialized once).
+pub(crate) fn srgb16_to_linear_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        const INV_65535: f32 = 1.0 / 65535.0;
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = srgb_to_linear(i as f32 * INV_65535);
+        }
+        table.try_into().unwrap()
+    })
+}
+
 impl Tex2D {
     /// The first number of each texel, which is all that a mask uses.
     pub(crate) fn first_channel(&self) -> Texture<1> {
@@ -489,7 +514,7 @@ impl<const N: usize> Texture<N> {
 
     /// Branchless wrap bilinear sample for power-of-two dimensions (`w.is_power_of_two() && h.is_power_of_two()`).
     #[inline(always)]
-    fn sample_wrap_pow2(&self, u: f32, v: f32, w_shift: u32, w_mask: usize, h_mask: usize) -> [f32; N] {
+    pub(crate) fn sample_wrap_pow2(&self, u: f32, v: f32, w_shift: u32, w_mask: usize, h_mask: usize) -> [f32; N] {
         let fu = (u - u.floor()) * self.width as f32 - 0.5;
         let fv = (v - v.floor()) * self.height as f32 - 0.5;
         let x0 = fu.floor() as i32;
@@ -1134,10 +1159,8 @@ impl Tex2D {
         let n = (w as usize) * (h as usize);
         let count = n.min(rgba.len() / 4);
         let mut out = unsafe { Self::new_uninit(w, h) };
-        let lut: [f32; 256] = std::array::from_fn(|b| {
-            let f = b as f32 * (1.0 / 255.0);
-            if srgb { srgb_to_linear(f) } else { f }
-        });
+        let lut = if srgb { srgb8_to_linear_lut() } else { u8_to_linear_lut() };
+        let lin = u8_to_linear_lut();
         let data_p = out.data.as_mut_ptr() as usize;
         parallel_for(count, 4096, |beg, end| unsafe {
             let dst = data_p as *mut [f32; 4];
@@ -1147,7 +1170,7 @@ impl Tex2D {
                     lut[rgba[b] as usize],
                     lut[rgba[b + 1] as usize],
                     lut[rgba[b + 2] as usize],
-                    rgba[b + 3] as f32 * (1.0 / 255.0),
+                    lin[rgba[b + 3] as usize],
                 ];
             }
         });
@@ -1167,14 +1190,7 @@ impl Tex2D {
         let data_p = out.data.as_mut_ptr() as usize;
         const INV_65535: f32 = 1.0 / 65535.0;
         if srgb {
-            static SRGB16_LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
-            let lut = SRGB16_LUT.get_or_init(|| {
-                let mut table = vec![0.0f32; 65536].into_boxed_slice();
-                for (i, slot) in table.iter_mut().enumerate() {
-                    *slot = srgb_to_linear(i as f32 * INV_65535);
-                }
-                table.try_into().unwrap()
-            });
+            let lut = srgb16_to_linear_lut();
             parallel_for(count, 4096, |beg, end| unsafe {
                 let dst = data_p as *mut [f32; 4];
                 for i in beg..end {

@@ -55,17 +55,9 @@ impl Rows {
         }
     }
     #[inline]
-    fn row_at_cursor(&self, cur: &mut usize, j: i32) -> &[i32] {
-        while *cur < self.rows_j.len() && self.rows_j[*cur] < j {
-            *cur += 1;
-        }
-        if *cur < self.rows_j.len() && self.rows_j[*cur] == j {
-            let idx = *cur;
-            let end = self.start.get(idx + 1).map_or(self.tr.len(), |&e| e as usize);
-            &self.tr[self.start[idx] as usize..end]
-        } else {
-            &[]
-        }
+    fn row_slice(&self, idx: usize) -> &[i32] {
+        let end = self.start.get(idx + 1).map_or(self.tr.len(), |&e| e as usize);
+        &self.tr[self.start[idx] as usize..end]
     }
 }
 
@@ -105,12 +97,19 @@ impl Sheet {
     /// After the totals are in: a ray that leaves more often than it enters is inside from the
     /// high end before its first hit.
     fn start(&mut self) {
-        for cell in 0..self.total.len() {
-            if self.total[cell] < 0 {
-                let (r, i) = (cell / self.nx, cell % self.nx);
-                self.bits[1][r * self.words + i / 64] |= 1 << (i % 64);
-                self.set[1][r] += 1;
+        if self.nx == 0 {
+            return;
+        }
+        for (r, row) in self.total.chunks_exact(self.nx).enumerate() {
+            let word_base = r * self.words;
+            let mut row_set = 0u32;
+            for (i, &tot) in row.iter().enumerate() {
+                if tot < 0 {
+                    self.bits[1][word_base + (i >> 6)] |= 1u64 << (i & 63);
+                    row_set += 1;
+                }
             }
+            self.set[1][r] += row_set;
         }
     }
     #[inline]
@@ -257,16 +256,31 @@ fn z_rows(hits: &Hits) -> Vec<Pair> {
 /// with no source triangle: a cap over a hole.
 fn vote_slab(swept: &SlabRuns, x: &Pair, y: &Pair, z: &Pair, hs: &[Hit]) -> (SlabRuns, u32) {
     let lists = [&x[0], &x[1], &y[0], &y[1], &z[0], &z[1]];
-    let mut js: Vec<i32> = lists.iter().flat_map(|l| l.rows_j.iter().copied()).collect();
-    js.sort_unstable();
-    js.dedup();
     let mut out = SlabRuns::default();
     let mut caps = 0u32;
     let mut list_cur = [0usize; 6];
     let mut swept_cur = 0usize;
     let mut hs_cur = 0usize;
-    for j in js {
-        let rows: [&[i32]; 6] = std::array::from_fn(|l| lists[l].row_at_cursor(&mut list_cur[l], j));
+    loop {
+        let mut j = i32::MAX;
+        for l in 0..6 {
+            let cur = list_cur[l];
+            if cur < lists[l].rows_j.len() {
+                j = j.min(lists[l].rows_j[cur]);
+            }
+        }
+        if j == i32::MAX {
+            break;
+        }
+        let rows: [&[i32]; 6] = std::array::from_fn(|l| {
+            let idx = list_cur[l];
+            if idx < lists[l].rows_j.len() && lists[l].rows_j[idx] == j {
+                list_cur[l] = idx + 1;
+                lists[l].row_slice(idx)
+            } else {
+                &[]
+            }
+        });
         let begin = out.tr_e.len();
         let (mut at, mut votes, mut inside) = ([0usize; 6], 0u32, false);
         loop {

@@ -35,27 +35,41 @@ pub(super) fn edge_corners(triangles: &[u32], c: usize) -> (usize, usize) {
 
 pub(super) fn first_uses(triangles: &[u32], vertex_count: usize) -> Vec<u32> {
     // Sorted by lower vertex in one counting pass, which keeps the order of the corners.
+    let n = triangles.len();
+    let tc = n / 3;
     let mut starts = vec![0u32; vertex_count + 1];
-    for c in 0..triangles.len() {
-        starts[triangles[edge_corners(triangles, c).0] as usize + 1] += 1;
+    for t in 0..tc {
+        let base = t * 3;
+        let v0 = triangles[base];
+        let v1 = triangles[base + 1];
+        let v2 = triangles[base + 2];
+        starts[v0.min(v1) as usize + 1] += 1;
+        starts[v1.min(v2) as usize + 1] += 1;
+        starts[v2.min(v0) as usize + 1] += 1;
     }
     for v in 0..vertex_count {
         starts[v + 1] += starts[v];
     }
     let mut next = starts.clone();
-    let n = triangles.len();
     let mut uses: Vec<(u32, u32)> = Vec::with_capacity(n);
-    // SAFETY: `(u32, u32)` is Copy, `starts[vertex_count] == n`, and every index `0..n` is written once below.
-    unsafe { uses.set_len(n) };
-    for c in 0..n {
-        let (low, high) = edge_corners(triangles, c);
-        let at = &mut next[triangles[low] as usize];
-        uses[*at as usize] = (triangles[high], c as u32);
-        *at += 1;
+    // SAFETY: `(u32, u32)` is Copy, `starts[vertex_count] == tc * 3`, and every index `0..tc * 3` is written once below.
+    unsafe { uses.set_len(tc * 3) };
+    for t in 0..tc {
+        let base = t * 3;
+        let v0 = triangles[base];
+        let v1 = triangles[base + 1];
+        let v2 = triangles[base + 2];
+        let edges = [(v0, v1, base as u32), (v1, v2, (base + 1) as u32), (v2, v0, (base + 2) as u32)];
+        for (a, b, c) in edges {
+            let (low, high) = if a < b { (a, b) } else { (b, a) };
+            let at = &mut next[low as usize];
+            uses[*at as usize] = (high, c);
+            *at += 1;
+        }
     }
-    let mut first_use: Vec<u32> = Vec::with_capacity(n);
-    // SAFETY: `u32` is Copy and every corner `c` in `0..n` appears once across `uses` and is written in `parallel_for`.
-    unsafe { first_use.set_len(n) };
+    let mut first_use: Vec<u32> = Vec::with_capacity(tc * 3);
+    // SAFETY: `u32` is Copy and every corner `c` in `0..tc * 3` appears once across `uses` and is written in `parallel_for`.
+    unsafe { first_use.set_len(tc * 3) };
     let out = SharedMut(first_use.as_mut_ptr());
     parallel_for(vertex_count, 4096, |first, last| {
         let out = &out;
@@ -131,6 +145,10 @@ impl UvCutEdges {
         for v in 0..vertex_count {
             self.starts[v + 1] += self.starts[v];
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.starts.is_empty()
     }
 
     pub(super) fn contains(&self, a: u32, b: u32) -> bool {

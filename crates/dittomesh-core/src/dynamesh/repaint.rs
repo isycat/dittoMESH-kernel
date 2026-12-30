@@ -414,15 +414,31 @@ pub(super) fn prepare(geom: &GeometryStore, attrs: &AttributeStore, state: &Pain
     let bits = SendPtr(covered.as_mut_ptr());
     parallel_for(staying.len(), 1024, |from, to| {
         let bits = bits;
+        let mut cur_word = usize::MAX;
+        let mut cur_mask = 0u64;
         for n in from..to {
             let c = staying_chart[n];
             quad_raster(&texels(&old_at(staying[n]), flats[n].0 - 1, flats[n].1), size, |x, y| {
-                // SAFETY: the texel lies in the texture, and `covered` is only written like this here.
-                unsafe { AtomicU64::from_ptr(bits.0.add(y as usize * words + (x >> 6) as usize)) }.fetch_or(1 << (x & 63), Ordering::Relaxed);
+                let word = y as usize * words + (x >> 6) as usize;
+                let bit = 1u64 << (x & 63);
+                if word == cur_word {
+                    cur_mask |= bit;
+                } else {
+                    if cur_mask != 0 {
+                        // SAFETY: the texel lies in the texture, and `covered` is only written like this here.
+                        unsafe { AtomicU64::from_ptr(bits.0.add(cur_word)) }.fetch_or(cur_mask, Ordering::Relaxed);
+                    }
+                    cur_word = word;
+                    cur_mask = bit;
+                }
                 if let Some(owner) = owners.at(x, y) {
                     owner.fetch_max(c + 1, Ordering::Relaxed);
                 }
             });
+        }
+        if cur_mask != 0 {
+            // SAFETY: the texel lies in the texture, and `covered` is only written like this here.
+            unsafe { AtomicU64::from_ptr(bits.0.add(cur_word)) }.fetch_or(cur_mask, Ordering::Relaxed);
         }
     });
     let is_covered = |covered: &[u64], x: i32, y: i32| covered[y as usize * words + (x >> 6) as usize] >> (x & 63) & 1 == 1;

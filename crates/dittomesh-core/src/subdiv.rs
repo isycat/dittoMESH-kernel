@@ -1709,11 +1709,14 @@ fn build_quad_twins(quads: &[u32]) -> Vec<u32> {
     let qc = hc / 4;
     for q in 0..qc {
         let b = q * 4;
-        for s in 0..4 {
+        let v0 = quads[b];
+        let v1 = quads[b + 1];
+        let v2 = quads[b + 2];
+        let v3 = quads[b + 3];
+        let edges = [(v0, v1), (v1, v2), (v2, v3), (v3, v0)];
+        for (s, (ea, eb)) in edges.into_iter().enumerate() {
             let h = (b + s) as u32;
-            let v0 = quads[b + s];
-            let v1 = quads[b + ((s + 1) & 3)];
-            let (lo, hi) = if v0 < v1 { (v0, v1) } else { (v1, v0) };
+            let (lo, hi) = if ea < eb { (ea, eb) } else { (eb, ea) };
             let key = ((lo as u64) << 32) | (hi as u64);
             let mut slot = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize) & mask;
             loop {
@@ -2095,9 +2098,11 @@ pub fn subdivide_simple(
             let tc = geom.tri_count();
             let mut carry = Carry::new(geom, None, attrs);
             let mut from: Vec<u32> = Vec::with_capacity(tc * 4);
-            let mut new_pos: Vec<[f32; 3]> = (0..vc)
-                .map(|i| [geom.px[i], geom.py[i], geom.pz[i]])
-                .collect();
+            let est_vc = vc + (tc * 3) / 2 + 16;
+            let mut next_geom = GeometryStore::with_capacity(est_vc, tc * 12);
+            next_geom.px.extend_from_slice(&geom.px);
+            next_geom.py.extend_from_slice(&geom.py);
+            next_geom.pz.extend_from_slice(&geom.pz);
             let mut edge_mid = EdgeTable::with_capacity(tc * 3 / 2 + 16);
             let mut new_tris: Vec<u32> = Vec::with_capacity(tc * 12);
             let mut new_t2f: Vec<u32> = Vec::with_capacity(tc * 4);
@@ -2110,14 +2115,11 @@ pub fn subdivide_simple(
                     if let Some(id) = edge_mid.get(u, v) {
                         return id;
                     }
-                    let pu = new_pos[u as usize];
-                    let pv = new_pos[v as usize];
-                    let id = new_pos.len() as u32;
-                    new_pos.push([
-                        0.5 * (pu[0] + pv[0]),
-                        0.5 * (pu[1] + pv[1]),
-                        0.5 * (pu[2] + pv[2]),
-                    ]);
+                    let (ui, vi) = (u as usize, v as usize);
+                    let id = next_geom.px.len() as u32;
+                    next_geom.px.push(0.5 * (next_geom.px[ui] + next_geom.px[vi]));
+                    next_geom.py.push(0.5 * (next_geom.py[ui] + next_geom.py[vi]));
+                    next_geom.pz.push(0.5 * (next_geom.pz[ui] + next_geom.pz[vi]));
                     carry.vert_between(id, u, v, 0.5);
                     edge_mid.insert(u, v, id);
                     id
@@ -2131,11 +2133,10 @@ pub fn subdivide_simple(
                 from.extend([geom.tri_to_face.get(t).copied().unwrap_or(t as u32); 4]);
             }
 
-            let nvc = new_pos.len();
-            let mut next_geom = GeometryStore::with_capacity(nvc, new_tris.len());
-            for p in &new_pos {
-                next_geom.push_vertex(*p);
-            }
+            let nvc = next_geom.px.len();
+            next_geom.nx.resize(nvc, 0.0);
+            next_geom.ny.resize(nvc, 1.0);
+            next_geom.nz.resize(nvc, 0.0);
             next_geom.tri_indices = new_tris;
             next_geom.tri_to_face = new_t2f;
             next_geom.recompute_normals_full();

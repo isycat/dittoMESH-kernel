@@ -26,13 +26,32 @@ pub(crate) fn zlib_encode(raw: &[u8]) -> Vec<u8> {
     let count = raw.len().div_ceil(PIECE).max(1);
     let pieces = parallel_map(count, |i| {
         let start = i * PIECE;
-        deflate_piece(raw, start, (start + PIECE).min(raw.len()), i + 1 == count)
+        let end = (start + PIECE).min(raw.len());
+        let sum = adler32(&raw[start..end]);
+        (deflate_piece(raw, start, end, i + 1 == count), sum, end - start)
     });
-    let mut out = Vec::with_capacity(pieces.iter().map(Vec::len).sum::<usize>() + 6);
+    let mut out = Vec::with_capacity(pieces.iter().map(|(p, _, _)| p.len()).sum::<usize>() + 6);
     out.extend_from_slice(&[0x78, 0x01]);
-    pieces.iter().for_each(|piece| out.extend_from_slice(piece));
-    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    let mut checksum = 1u32;
+    for (piece, part_sum, part_len) in &pieces {
+        out.extend_from_slice(piece);
+        checksum = adler32_combine(checksum, *part_sum, *part_len);
+    }
+    out.extend_from_slice(&checksum.to_be_bytes());
     out
+}
+
+#[inline]
+fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
+    const ADLER_MOD: u64 = 65521;
+    let rem = (len2 as u64) % ADLER_MOD;
+    let a1 = u64::from(adler1 & 0xFFFF);
+    let b1 = u64::from(adler1 >> 16);
+    let a2 = u64::from(adler2 & 0xFFFF);
+    let b2 = u64::from(adler2 >> 16);
+    let a = (a1 + a2 + ADLER_MOD - 1) % ADLER_MOD;
+    let b = (b1 + b2 + rem * ((a1 + ADLER_MOD - 1) % ADLER_MOD)) % ADLER_MOD;
+    ((b as u32) << 16) | (a as u32)
 }
 
 pub(crate) fn adler32(data: &[u8]) -> u32 {
@@ -625,6 +644,21 @@ mod tests {
             let space: usize = code.lengths.iter().map(|&bits| 1 << (longest - usize::from(bits))).sum();
             assert!(code.lengths.iter().all(|&bits| (1..=longest).contains(&usize::from(bits))));
             assert_eq!(space, 1 << longest);
+        }
+    }
+
+    #[test]
+    fn parallel_adler32_combine_matches_sequential() {
+        for raw in [Vec::new(), vec![42], noise(1234, 256), noise(PIECE + 17, 256), noise(PIECE * 3 + 5553, 256)] {
+            let expected = adler32(&raw);
+            let mut combined = 1u32;
+            for chunk in raw.chunks(PIECE) {
+                combined = adler32_combine(combined, adler32(chunk), chunk.len());
+            }
+            assert_eq!(combined, expected, "mismatch for len {}", raw.len());
+            let encoded = zlib_encode(&raw);
+            let trailer = u32::from_be_bytes(encoded[encoded.len() - 4..].try_into().unwrap());
+            assert_eq!(trailer, expected, "zlib trailer mismatch for len {}", raw.len());
         }
     }
 }
