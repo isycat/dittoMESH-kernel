@@ -811,13 +811,17 @@ pub fn loop_cut_multi(
     let (ring_edges, _) = crate::edit::quad_ring(topo, start_edge);
 
     let mut positions = extract_positions(geom);
+    let orig_vc = positions.len();
     let mut carry = Carry::new(geom, Some(topo), attrs);
     let live_fc = topo.live_face_count();
     // Create `n_cuts` intermediate vertices along every ring edge, which adjacent quads share. They run
     // from the same side on every edge, so that an offset keeps the loops parallel.
-    let mut edge_cuts: DetHashMap<(u32, u32), Vec<u32>> = det_map_with_capacity(ring_edges.len());
+    let mut is_cut_vert = vec![false; orig_vc];
+    let mut edge_cuts: DetHashMap<(u32, u32), (Vec<u32>, bool)> = det_map_with_capacity(ring_edges.len());
     for (e, a) in ring_edges {
         let b = if topo.edge_v0[e as usize] == a { topo.edge_v1[e as usize] } else { topo.edge_v0[e as usize] };
+        is_cut_vert[a as usize] = true;
+        is_cut_vert[b as usize] = true;
         let pa = positions[a as usize];
         let pb = positions[b as usize];
         let mut pts = Vec::with_capacity(n_cuts as usize);
@@ -831,16 +835,20 @@ pub fn loop_cut_multi(
             carry.vert_between(vid, a, b, t);
             pts.push(vid);
         }
-        edge_cuts.insert((a, b), pts);
+        let (key, reversed) = if a < b { ((a, b), false) } else { ((b, a), true) };
+        edge_cuts.insert(key, (pts, reversed));
     }
 
-    let fill_chain = |a: u32, b: u32, ec: &DetHashMap<(u32, u32), Vec<u32>>, chain: &mut Vec<u32>| {
+    let fill_chain = |a: u32, b: u32, ec: &DetHashMap<(u32, u32), (Vec<u32>, bool)>, chain: &mut Vec<u32>| {
         chain.clear();
         chain.push(a);
-        if let Some(pts) = ec.get(&(a, b)) {
-            chain.extend_from_slice(pts);
-        } else if let Some(pts) = ec.get(&(b, a)) {
-            chain.extend(pts.iter().rev().copied());
+        let (key, ask_rev) = if a < b { ((a, b), false) } else { ((b, a), true) };
+        if let Some((pts, stored_rev)) = ec.get(&key) {
+            if *stored_rev == ask_rev {
+                chain.extend_from_slice(pts);
+            } else {
+                chain.extend(pts.iter().rev().copied());
+            }
         }
         chain.push(b);
     };
@@ -858,8 +866,18 @@ pub fn loop_cut_multi(
         if ring.len() < 3 {
             continue;
         }
-        if ring.len() == 4 {
-            let is_cut = |i: usize| edge_cuts.contains_key(&(ring[i], ring[(i + 1) % 4])) || edge_cuts.contains_key(&(ring[(i + 1) % 4], ring[i]));
+        if ring.len() == 4
+            && is_cut_vert[ring[0] as usize]
+            && is_cut_vert[ring[1] as usize]
+            && is_cut_vert[ring[2] as usize]
+            && is_cut_vert[ring[3] as usize]
+        {
+            let is_cut = |i: usize| {
+                let u = ring[i];
+                let v = ring[(i + 1) & 3];
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_cuts.contains_key(&key)
+            };
             if is_cut(0) && is_cut(2) {
                 fill_chain(ring[0], ring[1], &edge_cuts, &mut chain_a);
                 fill_chain(ring[3], ring[2], &edge_cuts, &mut chain_b);
@@ -1025,24 +1043,26 @@ pub fn extrude_edges(
         }
     }
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut dup: DetHashMap<u32, u32> = det_map_with_capacity(sel_edges.len() * 2);
+    let mut dup = vec![NONE; positions.len()];
     for e in sel_edges {
         let a = topo.edge_v0[e as usize];
         let b = topo.edge_v1[e as usize];
-        let na = *dup.entry(a).or_insert_with(|| {
+        let mut na = dup[a as usize];
+        if na == NONE {
             let p = positions[a as usize];
-            let nv = positions.len() as u32;
+            na = positions.len() as u32;
             positions.push([p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]);
-            carry.vert(nv, &[(a, 1.0)]);
-            nv
-        });
-        let nb = *dup.entry(b).or_insert_with(|| {
+            carry.vert(na, &[(a, 1.0)]);
+            dup[a as usize] = na;
+        }
+        let mut nb = dup[b as usize];
+        if nb == NONE {
             let p = positions[b as usize];
-            let nv = positions.len() as u32;
+            nb = positions.len() as u32;
             positions.push([p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]);
-            carry.vert(nv, &[(b, 1.0)]);
-            nv
-        });
+            carry.vert(nb, &[(b, 1.0)]);
+            dup[b as usize] = nb;
+        }
         corners.extend_from_slice(&[a, b, nb, na]);
         offsets.push(corners.len() as u32);
         from.push(topo.edge_incident_faces(e).0);
@@ -1513,29 +1533,64 @@ pub fn edge_split_selected(
     }
 
     let (mut positions, offsets, mut corners, from) = extract_polys_flat(geom, topo);
+    let orig_vc = positions.len();
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut split_verts: DetHashSet<u32> = det_set_with_capacity(sel_edges.len() * 2);
+    let mut vert_to_split = vec![NONE; orig_vc];
+    let mut split_list: Vec<u32> = Vec::with_capacity(sel_edges.len() * 2);
     for &(a, b) in &sel_edges {
-        split_verts.insert(a);
-        split_verts.insert(b);
+        if vert_to_split[a as usize] == NONE {
+            vert_to_split[a as usize] = split_list.len() as u32;
+            split_list.push(a);
+        }
+        if vert_to_split[b as usize] == NONE {
+            vert_to_split[b as usize] = split_list.len() as u32;
+            split_list.push(b);
+        }
     }
 
-    // Group faces incident to each split vertex into connected fans across NON-split edges!
-    let mut vert_faces: DetHashMap<u32, Vec<usize>> = det_map_with_capacity(split_verts.len());
+    // Flat CSR of faces incident to each split vertex (zero hash maps, zero per-vertex Vec allocs).
+    let n_split = split_list.len();
+    let mut vf_off = vec![0u32; n_split + 1];
     for fi in 0..from.len() {
         let s = offsets[fi] as usize;
         let e = offsets[fi + 1] as usize;
         for &v in &corners[s..e] {
-            if split_verts.contains(&v) {
-                vert_faces.entry(v).or_default().push(fi);
+            let si = vert_to_split[v as usize];
+            if si != NONE {
+                vf_off[si as usize + 1] += 1;
             }
         }
+    }
+    for i in 1..=n_split {
+        vf_off[i] += vf_off[i - 1];
+    }
+    let total_vf = vf_off[n_split] as usize;
+    let mut vf_cur = vf_off[..n_split].to_vec();
+    let mut vf_faces: Vec<usize> = Vec::with_capacity(total_vf);
+    let vf_ptr = vf_faces.as_mut_ptr();
+    for fi in 0..from.len() {
+        let s = offsets[fi] as usize;
+        let e = offsets[fi + 1] as usize;
+        for &v in &corners[s..e] {
+            let si = vert_to_split[v as usize];
+            if si != NONE {
+                let p = vf_cur[si as usize] as usize;
+                vf_cur[si as usize] = (p + 1) as u32;
+                unsafe {
+                    vf_ptr.add(p).write(fi);
+                }
+            }
+        }
+    }
+    unsafe {
+        vf_faces.set_len(total_vf);
     }
 
     let mut visited = Vec::new();
     let mut group = Vec::new();
     let mut q = VecDeque::new();
-    for (&v, faces) in &vert_faces {
+    for (si, &v) in split_list.iter().enumerate() {
+        let faces = &vf_faces[vf_off[si] as usize..vf_off[si + 1] as usize];
         if faces.len() <= 1 {
             continue;
         }
@@ -1624,52 +1679,81 @@ pub fn rip_selected_vertices(
         u.push(UndoEntry::snapshot(if fill { "Rip Fill" } else { "Rip Vertices" }, geom, Some(topo), attrs));
     }
     let (mut positions, mut offsets, mut corners, mut from) = extract_polys_flat(geom, topo);
+    let orig_vc = positions.len();
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    // Index incident polygons for selected vertices in O(F) so ripping is O(F + |sel| * deg) instead of O(|sel| * F).
-    let mut sel_faces: DetHashMap<u32, Vec<usize>> = det_map_with_capacity(sel.len());
-    for &v in &sel {
-        sel_faces.insert(v, Vec::new());
+    // Flat CSR of incident polygons for selected vertices in O(F) (zero hash maps, zero per-vertex Vec allocs).
+    let mut vert_to_sel = vec![NONE; orig_vc];
+    for (si, &v) in sel.iter().enumerate() {
+        if (v as usize) < orig_vc {
+            vert_to_sel[v as usize] = si as u32;
+        }
     }
+    let mut sf_off = vec![0u32; sel.len() + 1];
     for pi in 0..from.len() {
         let s = offsets[pi] as usize;
         let e = offsets[pi + 1] as usize;
         for &v in &corners[s..e] {
-            if let Some(list) = sel_faces.get_mut(&v) {
-                list.push(pi);
+            let si = vert_to_sel[v as usize];
+            if si != NONE {
+                sf_off[si as usize + 1] += 1;
             }
         }
     }
+    for i in 1..=sel.len() {
+        sf_off[i] += sf_off[i - 1];
+    }
+    let total_sf = sf_off[sel.len()] as usize;
+    let mut sf_cur = sf_off[..sel.len()].to_vec();
+    let mut sf_faces: Vec<usize> = Vec::with_capacity(total_sf);
+    let sf_ptr = sf_faces.as_mut_ptr();
+    for pi in 0..from.len() {
+        let s = offsets[pi] as usize;
+        let e = offsets[pi + 1] as usize;
+        for &v in &corners[s..e] {
+            let si = vert_to_sel[v as usize];
+            if si != NONE {
+                let p = sf_cur[si as usize] as usize;
+                sf_cur[si as usize] = (p + 1) as u32;
+                unsafe {
+                    sf_ptr.add(p).write(pi);
+                }
+            }
+        }
+    }
+    unsafe {
+        sf_faces.set_len(total_sf);
+    }
+
     let mut moved_nbs = Vec::new();
-    for v in sel {
+    for (si, v) in sel.into_iter().enumerate() {
         let vp = positions[v as usize];
         let nv = positions.len() as u32;
         positions.push([vp[0] + offset[0], vp[1] + offset[1], vp[2] + offset[2]]);
         carry.vert(nv, &[(v, 1.0)]);
         moved_nbs.clear();
-        if let Some(inc) = sel_faces.get(&v) {
-            for &pi in inc {
-                let s = offsets[pi] as usize;
-                let e = offsets[pi + 1] as usize;
-                let p = &mut corners[s..e];
-                let f = from[pi];
-                if let Some(pos) = p.iter().position(|&x| x == v) {
-                    let mut cx = 0.0;
-                    let mut cy = 0.0;
-                    let mut cz = 0.0;
-                    for &u in p.iter() {
-                        cx += positions[u as usize][0];
-                        cy += positions[u as usize][1];
-                        cz += positions[u as usize][2];
-                    }
-                    let inv = 1.0 / p.len() as f32;
-                    let dot = (cx * inv - vp[0]) * offset[0]
-                        + (cy * inv - vp[1]) * offset[1]
-                        + (cz * inv - vp[2]) * offset[2];
-                    if dot >= 0.0 {
-                        moved_nbs.push((p[(pos + 1) % p.len()], f));
-                        moved_nbs.push((p[(pos + p.len() - 1) % p.len()], f));
-                        p[pos] = nv;
-                    }
+        let inc = &sf_faces[sf_off[si] as usize..sf_off[si + 1] as usize];
+        for &pi in inc {
+            let s = offsets[pi] as usize;
+            let e = offsets[pi + 1] as usize;
+            let p = &mut corners[s..e];
+            let f = from[pi];
+            if let Some(pos) = p.iter().position(|&x| x == v) {
+                let mut cx = 0.0;
+                let mut cy = 0.0;
+                let mut cz = 0.0;
+                for &u in p.iter() {
+                    cx += positions[u as usize][0];
+                    cy += positions[u as usize][1];
+                    cz += positions[u as usize][2];
+                }
+                let inv = 1.0 / p.len() as f32;
+                let dot = (cx * inv - vp[0]) * offset[0]
+                    + (cy * inv - vp[1]) * offset[1]
+                    + (cz * inv - vp[2]) * offset[2];
+                if dot >= 0.0 {
+                    moved_nbs.push((p[(pos + 1) % p.len()], f));
+                    moved_nbs.push((p[(pos + p.len() - 1) % p.len()], f));
+                    p[pos] = nv;
                 }
             }
         }
