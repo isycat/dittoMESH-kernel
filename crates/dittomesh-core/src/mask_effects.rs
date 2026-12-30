@@ -299,7 +299,10 @@ impl MaterialLayerStack {
     /// A baked map resized to `width` by `height`, opaque, or `None` when it has not been baked.
     pub fn baked_map(&self, kind: MeshMapKind, width: u32, height: u32) -> Option<Tex2D> {
         let map = self.mesh_maps.get(&kind)?.to_tex2d();
-        let mut out = if (map.width, map.height) == (width, height) { map } else { resized(&map, width, height) };
+        if (map.width, map.height) != (width, height) {
+            return Some(resized_opaque(&map, width, height));
+        }
+        let mut out = map;
         let n = out.data.len();
         if n >= 16_384 {
             let dst = out.data.as_mut_ptr() as usize;
@@ -316,8 +319,8 @@ impl MaterialLayerStack {
     }
 }
 
-/// Averages the texels under each new one, or repeats the nearest one when the map grows.
-fn resized(map: &Tex2D, width: u32, height: u32) -> Tex2D {
+/// Averages the RGB texels under each new one (or repeats the nearest when growing), writing alpha = 1.0 directly.
+fn resized_opaque(map: &Tex2D, width: u32, height: u32) -> Tex2D {
     let w = width as usize;
     let h = height as usize;
     let sw = map.width as usize;
@@ -340,18 +343,36 @@ fn resized(map: &Tex2D, width: u32, height: u32) -> Tex2D {
             let (rs, re) = span(y as u32, height, map.height);
             let row_cnt = re - rs;
             let dst_row = y * w;
-            for (x, &(cs, ce)) in x_spans.iter().enumerate() {
-                let inv = 1.0 / ((ce - cs) * row_cnt) as f32;
-                let mut sum = [0.0f32; 4];
-                for row in rs..re {
-                    for source in &src[row * sw + cs..row * sw + ce] {
-                        sum[0] += source[0];
-                        sum[1] += source[1];
-                        sum[2] += source[2];
-                        sum[3] += source[3];
+            if row_cnt == 1 {
+                let src_row = &src[rs * sw..rs * sw + sw];
+                for (x, &(cs, ce)) in x_spans.iter().enumerate() {
+                    if ce - cs == 1 {
+                        let s = src_row[cs];
+                        *dst.add(dst_row + x) = [s[0], s[1], s[2], 1.0];
+                    } else {
+                        let inv = 1.0 / (ce - cs) as f32;
+                        let mut sum = [0.0f32; 3];
+                        for source in &src_row[cs..ce] {
+                            sum[0] += source[0];
+                            sum[1] += source[1];
+                            sum[2] += source[2];
+                        }
+                        *dst.add(dst_row + x) = [sum[0] * inv, sum[1] * inv, sum[2] * inv, 1.0];
                     }
                 }
-                *dst.add(dst_row + x) = [sum[0] * inv, sum[1] * inv, sum[2] * inv, sum[3] * inv];
+            } else {
+                for (x, &(cs, ce)) in x_spans.iter().enumerate() {
+                    let inv = 1.0 / ((ce - cs) * row_cnt) as f32;
+                    let mut sum = [0.0f32; 3];
+                    for row in rs..re {
+                        for source in &src[row * sw + cs..row * sw + ce] {
+                            sum[0] += source[0];
+                            sum[1] += source[1];
+                            sum[2] += source[2];
+                        }
+                    }
+                    *dst.add(dst_row + x) = [sum[0] * inv, sum[1] * inv, sum[2] * inv, 1.0];
+                }
             }
         }
     });

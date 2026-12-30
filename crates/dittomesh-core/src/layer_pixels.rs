@@ -165,13 +165,16 @@ impl LayerPixels<'_> {
             }
             return;
         }
-        let place = |at: u32, size: u32, own: u32| {
-            let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
-            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
-        };
-        let (y0, y1, fy) = place(y, h, self.height);
+        let y_at = ((y as f32 + 0.5) * (self.height as f32 / h as f32) - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let (y0, y1, fy) = (y_at as usize, (y_at as usize + 1).min(self.height as usize - 1), y_at.fract());
+        let x_scale = self.width as f32 / w as f32;
+        let x_max = (self.width - 1) as f32;
+        let x_last = self.width as usize - 1;
         for (dx, dst) in out[..tw].iter_mut().enumerate() {
-            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let x_at = (((x0 + dx as u32) as f32 + 0.5) * x_scale - 0.5).clamp(0.0, x_max);
+            let ix0 = x_at as usize;
+            let ix1 = (ix0 + 1).min(x_last);
+            let fx = x_at.fract();
             let c00 = self.texel_with(ix0, y0, lut);
             let c10 = self.texel_with(ix1, y0, lut);
             let c01 = self.texel_with(ix0, y1, lut);
@@ -238,13 +241,16 @@ impl LayerPixels<'_> {
             }
             return;
         }
-        let place = |at: u32, size: u32, own: u32| {
-            let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
-            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
-        };
-        let (y0, y1, fy) = place(y, h, self.height);
+        let y_at = ((y as f32 + 0.5) * (self.height as f32 / h as f32) - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let (y0, y1, fy) = (y_at as usize, (y_at as usize + 1).min(self.height as usize - 1), y_at.fract());
+        let x_scale = self.width as f32 / w as f32;
+        let x_max = (self.width - 1) as f32;
+        let x_last = self.width as usize - 1;
         for (dx, dst) in out[..tw].iter_mut().enumerate() {
-            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let x_at = (((x0 + dx as u32) as f32 + 0.5) * x_scale - 0.5).clamp(0.0, x_max);
+            let ix0 = x_at as usize;
+            let ix1 = (ix0 + 1).min(x_last);
+            let fx = x_at.fract();
             let c00 = self.gray_with(ix0, y0, lut);
             let c10 = self.gray_with(ix1, y0, lut);
             let c01 = self.gray_with(ix0, y1, lut);

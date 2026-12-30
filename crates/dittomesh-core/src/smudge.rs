@@ -96,14 +96,14 @@ impl Finder<'_> {
     }
 
     /// Which texel moves to this one. It is the same one where there is nothing that could.
-    fn source(&self, drag: &Drag, texel: usize, on: &Landing) -> usize {
+    fn source(&self, drag: &Drag, texel: usize, column: i32, row: i32, on: &Landing) -> usize {
         // Those between the islands follow at the end.
         if !self.is_on_island(texel) {
             return texel;
         }
         let (w, h) = self.size();
         if drag.stamp.laying == TipLaying::Texture {
-            return self.on_texture(texel, -drag.way[0] * w as f32, drag.way[1] * h as f32);
+            return self.on_texture(column, row, -drag.way[0] * w as f32, drag.way[1] * h as f32);
         }
         // Back on the surface, along the plane of the triangle.
         let scale = drag.ground.view_width_at(on.place);
@@ -113,7 +113,11 @@ impl Finder<'_> {
         let deep = dot(back, on.normal) / if facing.abs() < LEAST_FACING { LEAST_FACING } else { facing };
         let back = std::array::from_fn(|k| back[k] - eye[k] * deep);
         let (right, down) = (dot(back, on.per_across), -dot(back, on.per_up));
-        let near = if right.abs() <= SHORT && down.abs() <= SHORT { self.on_island(texel, right, down) } else { None };
+        let near = if right.abs() <= SHORT && down.abs() <= SHORT {
+            self.on_island(texel, column, row, right, down)
+        } else {
+            None
+        };
         near.or_else(|| self.seen_from(drag, on.place)).unwrap_or(texel)
     }
 
@@ -121,19 +125,18 @@ impl Finder<'_> {
         across.abs().max(below.abs()) < i32::from(self.gaps.clear[texel])
     }
 
-    fn on_texture(&self, texel: usize, right: f32, down: f32) -> usize {
-        let (across, below, w) = (rounded(right), rounded(down), self.size().0);
-        let found = self.at((texel as i32 % w).saturating_add(across), (texel as i32 / w).saturating_add(below));
+    fn on_texture(&self, column: i32, row: i32, right: f32, down: f32) -> usize {
+        let (across, below) = (rounded(right), rounded(down));
+        let found = self.at(column.saturating_add(across), row.saturating_add(below));
         self.gaps.sources[found] as usize
     }
 
     /// The texel that is so far away, or none if the way there leaves the UV island.
-    fn on_island(&self, texel: usize, right: f32, down: f32) -> Option<usize> {
+    fn on_island(&self, texel: usize, column: i32, row: i32, right: f32, down: f32) -> Option<usize> {
         let (across, below, w) = (rounded(right), rounded(down), self.size().0);
         if self.is_clear(texel, across, below) {
             return Some((texel as i32 + below * w + across) as usize);
         }
-        let (column, row) = (texel as i32 % w, texel as i32 / w);
         let steps = across.abs().max(below.abs());
         let part = |whole: i32, step: i32| rounded(whole as f32 * step as f32 / steps as f32);
         let mut way = (1..steps).map(|step| self.at(column + part(across, step), row + part(below, step)));
@@ -200,6 +203,7 @@ impl<'c, 'a> Dragged<'c, 'a> {
         let Canvas { components, values, coverage } = &mut *self.canvas;
         let of = |texel: u32| texel as usize * *components..(texel as usize + 1) * *components;
         self.taken.clear();
+        self.taken.reserve(moved.len() * (*components + 1));
         for Moved { from, .. } in moved {
             self.taken.extend_from_slice(&values[of(*from)]);
             self.taken.push(coverage[*from as usize]);
@@ -293,8 +297,9 @@ impl Finder<'_> {
         let mut moved = Vec::new();
         let (w, h) = self.surface.size;
         footprint.each(&drag.stamp, tip, culling, |(x, y), amount, landing| {
-            let texel = (h as usize - 1 - y) * w as usize + x;
-            let from = self.source(drag, texel, landing);
+            let row = h as usize - 1 - y;
+            let texel = row * w as usize + x;
+            let from = self.source(drag, texel, x as i32, row as i32, landing);
             if from != texel {
                 moved.push(Moved { texel: texel as u32, from: from as u32, amount });
             }
