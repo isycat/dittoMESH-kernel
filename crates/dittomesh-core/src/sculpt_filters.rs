@@ -206,6 +206,10 @@ pub fn compute_auto_mask(
         parallel_for(vc, 2048, |beg, end| unsafe {
             let dst = out_p as *mut f32;
             for v in beg..end {
+                let cur = *dst.add(v);
+                if cur >= 1.0 {
+                    continue;
+                }
                 let nbs = geom_ref.adjacency.neighbors_of(v as u32);
                 if nbs.is_empty() {
                     continue;
@@ -223,12 +227,13 @@ pub fn compute_auto_mask(
                 let lx = ax * inv - geom_ref.px[v];
                 let ly = ay * inv - geom_ref.py[v];
                 let lz = az * inv - geom_ref.pz[v];
-                let l_len = (lx * lx + ly * ly + lz * lz).sqrt();
-                if l_len > 1e-8 {
-                    let curv = (lx * geom_ref.nx[v] + ly * geom_ref.ny[v] + lz * geom_ref.nz[v]) / l_len;
-                    let cavity_mask = curv.clamp(0.0, 1.0);
-                    let cur = *dst.add(v);
-                    *dst.add(v) = cur.max(cavity_mask);
+                let dot = lx * geom_ref.nx[v] + ly * geom_ref.ny[v] + lz * geom_ref.nz[v];
+                if dot > 0.0 {
+                    let l_len = (lx * lx + ly * ly + lz * lz).sqrt();
+                    if l_len > 1e-8 {
+                        let cavity_mask = (dot / l_len).min(1.0);
+                        *dst.add(v) = cur.max(cavity_mask);
+                    }
                 }
             }
         });
@@ -395,10 +400,12 @@ pub fn compute_auto_mask_for_leaves(
                         let lx = ax * inv - geom_ref.px[v];
                         let ly = ay * inv - geom_ref.py[v];
                         let lz = az * inv - geom_ref.pz[v];
-                        let l_len = (lx * lx + ly * ly + lz * lz).sqrt();
-                        if l_len > 1e-8 {
-                            let curv = (lx * geom_ref.nx[v] + ly * geom_ref.ny[v] + lz * geom_ref.nz[v]) / l_len;
-                            *slot = slot.max(curv.clamp(0.0, 1.0));
+                        let dot = lx * geom_ref.nx[v] + ly * geom_ref.ny[v] + lz * geom_ref.nz[v];
+                        if dot > 0.0 {
+                            let l_len = (lx * lx + ly * ly + lz * lz).sqrt();
+                            if l_len > 1e-8 {
+                                *slot = slot.max((dot / l_len).min(1.0));
+                            }
                         }
                     }
                 }

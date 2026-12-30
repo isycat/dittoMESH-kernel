@@ -339,11 +339,11 @@ fn find_or_push_vertex(
         let mut best_d2 = weld_r2;
         let mut best_v = None;
         let n = geom.vertex_count().min(topo.vert_count);
-        for v in 0..n {
-            if !topo.vert_alive.get(v) {
-                continue;
+        for vu in topo.vert_alive.iter_ones() {
+            let v = vu as usize;
+            if v >= n {
+                break;
             }
-            let vu = v as u32;
             if excluded.contains(&vu) {
                 continue;
             }
@@ -469,11 +469,13 @@ pub fn retopo_extrude_boundary_edge(
 
     // Find closest open boundary edge (radial_count == 1).
     let mut best_edge: Option<(u32, u32, f32)> = None;
-    for e in 0..topo.total_edge_slots() {
-        if !topo.edge_alive.get(e) {
-            continue;
+    let edge_slots = topo.total_edge_slots();
+    for eu in topo.edge_alive.iter_ones() {
+        let e = eu as usize;
+        if e >= edge_slots {
+            break;
         }
-        if topo.edge_radial_count(e as u32) != 1 {
+        if topo.edge_radial_count(eu) != 1 {
             continue;
         }
         let v0 = topo.edge_v0[e];
