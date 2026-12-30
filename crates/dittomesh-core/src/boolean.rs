@@ -472,12 +472,13 @@ fn weld_tris(tris: &[Tri3]) -> (GeometryStore, Vec<[u32; 3]>) {
             let e0 = sub3_f64(pb, pa);
             let e1 = sub3_f64(pc, pb);
             let e2 = sub3_f64(pa, pc);
-            let cross = cross3_f64(e0, sub3_f64(pc, pa));
+            let cross = cross3_f64(e0, [-e2[0], -e2[1], -e2[2]]);
             let area2_sq = dot3_f64(cross, cross);
             let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
             // Drop triangles collapsed into a collinear cap or flipped inside-out by seam welding;
             // their interior vertex lies within MIN_WELDED_ALTITUDE of the long edge and is healed by heal_t_junctions.
-            if area2_sq > max_e2 * MIN_WELDED_ALTITUDE_SQ && dot3_f64(cross, t.normal()) > 0.0 {
+            let t_cross = cross3_f64(sub3_f64(t.b, t.a), sub3_f64(t.c, t.a));
+            if area2_sq > max_e2 * MIN_WELDED_ALTITUDE_SQ && dot3_f64(cross, t_cross) > 0.0 {
                 geom.push_triangle(a, b, c, i as u32);
             }
         }
@@ -765,14 +766,20 @@ fn heal_t_junctions(geom: &mut GeometryStore) {
                 break;
             }
             let mut open_out: DetHashMap<u32, Vec<u32>> = det_map_with_capacity(open.len());
+            let mut on_open = BitSet::new(geom.vertex_count());
             for &(u, v) in &open {
                 open_out.entry(u).or_default().push(v);
+                on_open.set(u as usize, true);
+                on_open.set(v as usize, true);
             }
             let mut changed = false;
             let mut drop_tri = vec![false; geom.tri_count()];
             for t in 0..geom.tri_count() {
                 let tb = t * 3;
                 let tri = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+                if !on_open.get(tri[0] as usize) || !on_open.get(tri[1] as usize) || !on_open.get(tri[2] as usize) {
+                    continue;
+                }
                 let e_open = [
                     open.contains(&(tri[0], tri[1])),
                     open.contains(&(tri[1], tri[2])),

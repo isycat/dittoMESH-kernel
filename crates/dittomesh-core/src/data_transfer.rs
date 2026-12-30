@@ -369,60 +369,62 @@ impl<'a> TriSpatialIndex<'a> {
 
         let mut stack = [(0u32, 0.0f32); 64];
         let mut overflow: Vec<(u32, f32)> = Vec::new();
-        let mut sp = 1usize;
-        stack[0] = (0, root_lb);
+        let mut sp = 0usize;
+        let mut cur = Some((0u32, root_lb));
 
-        while sp > 0 || !overflow.is_empty() {
-            let (idx, lb_d2) = if let Some(entry) = overflow.pop() {
-                entry
-            } else {
-                sp -= 1;
-                stack[sp]
-            };
-            if lb_d2 >= best_d2 {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            if node.count > 0 {
-                let first = node.right_or_first as usize;
-                let end = first + node.count as usize;
-                for lt in &self.leaf_tris[first..end] {
-                    tested += 1;
-                    let (d2, bary) = closest_point_on_triangle(p, lt.pa, lt.pb, lt.pc);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_tri = lt.tri as usize;
-                        best_bary = bary;
+        while let Some((mut idx, mut lb_d2)) = cur {
+            loop {
+                if lb_d2 >= best_d2 {
+                    break;
+                }
+                let node = self.nodes[idx as usize];
+                if node.count > 0 {
+                    let first = node.right_or_first as usize;
+                    let end = first + node.count as usize;
+                    for lt in &self.leaf_tris[first..end] {
+                        tested += 1;
+                        let (d2, bary) = closest_point_on_triangle(p, lt.pa, lt.pb, lt.pc);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_tri = lt.tri as usize;
+                            best_bary = bary;
+                        }
+                    }
+                    break;
+                }
+                let left_idx = idx + 1;
+                let right_idx = node.right_or_first;
+                let dl = aabb_point_dist2(p, self.nodes[left_idx as usize].min, self.nodes[left_idx as usize].max);
+                let dr = aabb_point_dist2(p, self.nodes[right_idx as usize].min, self.nodes[right_idx as usize].max);
+
+                let (near_idx, near_d2, far_idx, far_d2) = if dl <= dr {
+                    (left_idx, dl, right_idx, dr)
+                } else {
+                    (right_idx, dr, left_idx, dl)
+                };
+                if far_d2 < best_d2 {
+                    if sp < stack.len() && overflow.is_empty() {
+                        stack[sp] = (far_idx, far_d2);
+                        sp += 1;
+                    } else {
+                        overflow.push((far_idx, far_d2));
                     }
                 }
-                continue;
+                if near_d2 < best_d2 {
+                    idx = near_idx;
+                    lb_d2 = near_d2;
+                } else {
+                    break;
+                }
             }
-            let left_idx = idx + 1;
-            let right_idx = node.right_or_first;
-            let dl = aabb_point_dist2(p, self.nodes[left_idx as usize].min, self.nodes[left_idx as usize].max);
-            let dr = aabb_point_dist2(p, self.nodes[right_idx as usize].min, self.nodes[right_idx as usize].max);
-
-            let (near_idx, near_d2, far_idx, far_d2) = if dl <= dr {
-                (left_idx, dl, right_idx, dr)
+            cur = if let Some(entry) = overflow.pop() {
+                Some(entry)
+            } else if sp > 0 {
+                sp -= 1;
+                Some(stack[sp])
             } else {
-                (right_idx, dr, left_idx, dl)
+                None
             };
-            if far_d2 < best_d2 {
-                if sp < stack.len() && overflow.is_empty() {
-                    stack[sp] = (far_idx, far_d2);
-                    sp += 1;
-                } else {
-                    overflow.push((far_idx, far_d2));
-                }
-            }
-            if near_d2 < best_d2 {
-                if sp < stack.len() && overflow.is_empty() {
-                    stack[sp] = (near_idx, near_d2);
-                    sp += 1;
-                } else {
-                    overflow.push((near_idx, near_d2));
-                }
-            }
         }
 
         let hit = (best_tri != usize::MAX).then_some(ClosestTriHit { tri: best_tri, bary: best_bary });

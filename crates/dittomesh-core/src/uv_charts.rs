@@ -941,44 +941,47 @@ impl NearestFace {
         }
         let mut best = (f32::INFINITY, 0usize);
         let mut stack = [(0u32, 0.0f32); 128];
-        let mut sp = 1usize;
+        let mut sp = 0usize;
         let mut overflow: Vec<(u32, f32)> = Vec::new();
-        while sp > 0 || !overflow.is_empty() {
-            let (idx, lb_d2) = if let Some(v) = overflow.pop() {
-                v
-            } else {
+        let mut cur = Some((0u32, 0.0f32));
+        while let Some((mut idx, mut lb_d2)) = cur {
+            loop {
+                if lb_d2 >= best.0 {
+                    break;
+                }
+                let node = self.nodes[idx as usize];
+                let way = sub(node.centroid, at);
+                let turned = 1.0 - dot(node.normal, normal);
+                let far = dot(way, way) + turned * turned * self.cell2;
+                if far < best.0 {
+                    best = (far, node.face as usize);
+                }
+                let diff = at[node.axis as usize] - node.centroid[node.axis as usize];
+                let (near, far_child) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+                let diff2 = diff * diff;
+                if far_child != Self::NONE && diff2 < best.0 {
+                    if sp < stack.len() && overflow.is_empty() {
+                        stack[sp] = (far_child, diff2);
+                        sp += 1;
+                    } else {
+                        overflow.push((far_child, diff2));
+                    }
+                }
+                if near != Self::NONE {
+                    idx = near;
+                    lb_d2 = 0.0;
+                } else {
+                    break;
+                }
+            }
+            cur = if let Some(v) = overflow.pop() {
+                Some(v)
+            } else if sp > 0 {
                 sp -= 1;
-                stack[sp]
+                Some(stack[sp])
+            } else {
+                None
             };
-            if lb_d2 >= best.0 {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            let way = sub(node.centroid, at);
-            let turned = 1.0 - dot(node.normal, normal);
-            let far = dot(way, way) + turned * turned * self.cell2;
-            if far < best.0 {
-                best = (far, node.face as usize);
-            }
-            let diff = at[node.axis as usize] - node.centroid[node.axis as usize];
-            let (near, far_child) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
-            let diff2 = diff * diff;
-            if far_child != Self::NONE && diff2 < best.0 {
-                if sp < stack.len() {
-                    stack[sp] = (far_child, diff2);
-                    sp += 1;
-                } else {
-                    overflow.push((far_child, diff2));
-                }
-            }
-            if near != Self::NONE {
-                if sp < stack.len() {
-                    stack[sp] = (near, 0.0);
-                    sp += 1;
-                } else {
-                    overflow.push((near, 0.0));
-                }
-            }
         }
         best.1
     }
