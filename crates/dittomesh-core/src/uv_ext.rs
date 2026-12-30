@@ -223,7 +223,7 @@ pub(crate) fn ensure_island_topological_disk(
                 non_seam_he.push((packed, pa, pb));
             }
         }
-        non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+        uv::parallel_sort_by_u64_hi(&mut non_seam_he, geom.vertex_count(), |&(k, _, _)| k);
 
         let mut interior_edges: Vec<(u32, u32)> = Vec::with_capacity(nt * 2);
         let mut hi = 0usize;
@@ -552,13 +552,13 @@ pub fn uv_unwrap_slim(
     if islands.len() >= 2 {
         crate::pool::parallel_for(islands.len(), 1, |s, e| {
             for idx in s..e {
-                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations);
+                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations, false);
                 write_island(&islands[idx], &solved);
             }
         });
     } else {
         for isl in &islands {
-            let solved = solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations);
+            let solved = solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, true);
             write_island(isl, &solved);
         }
     }
@@ -630,13 +630,14 @@ pub fn uv_unwrap_pelt(
                     tension,
                     true,
                     true,
+                    false,
                 );
                 write_island(&islands[idx], &solved);
             }
         });
     } else {
         for isl in &islands {
-            let solved = solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true);
+            let solved = solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true, true);
             write_island(isl, &solved);
         }
     }
@@ -674,14 +675,15 @@ fn solve_slim_island(
     seam_edges: &DetHashSet<(u32, u32)>,
     uv_pinned: &crate::bitset::BitSet,
     iterations: u32,
+    allow_inner_par: bool,
 ) -> Vec<[f32; 2]> {
-    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false, false)
+    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false, false, allow_inner_par)
 }
 
 /// Unwraps triangles along `seams`, as [`uv_unwrap_slim`] does, without storing anything.
 pub(crate) fn unwrap_for_trial(geom: &GeometryStore, tris: &[u32], seams: &DetHashSet<(u32, u32)>, iterations: u32) -> Vec<[f32; 2]> {
     let island = UvIsland { id: 0, tris: tris.to_vec(), verts: Vec::new(), area_3d: 0.0 };
-    solve_slim_island(geom, &island, seams, &crate::bitset::BitSet::new(0), iterations)
+    solve_slim_island(geom, &island, seams, &crate::bitset::BitSet::new(0), iterations, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -694,6 +696,7 @@ fn solve_slim_island_with_options(
     hoop_tension: f64,
     align_upright: bool,
     use_mvc_pelt: bool,
+    allow_inner_par: bool,
 ) -> Vec<[f32; 2]> {
     fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
@@ -736,7 +739,11 @@ fn solve_slim_island_with_options(
             non_seam_he.push((((key.0 as u64) << 32) | (key.1 as u64), pa, pb));
         }
     }
-    non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+    if allow_inner_par {
+        uv::parallel_sort_by_u64_hi(&mut non_seam_he, geom.vertex_count(), |&(k, _, _)| k);
+    } else {
+        non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+    }
     let mut ei = 0usize;
     while ei < non_seam_he.len() {
         let k = non_seam_he[ei].0;
@@ -838,7 +845,11 @@ fn solve_slim_island_with_options(
 
         // Sort local half-edges ONCE to build BOTH flat CSR sparsity pattern (zero per-vertex Vec allocs)
         // AND deterministic boundary loops in a single pass!
-        local_he.sort_unstable_by_key(|&(k, _, _)| k);
+        if allow_inner_par {
+            uv::parallel_sort_by_u64_hi(&mut local_he, nl, |&(k, _, _)| k);
+        } else {
+            local_he.sort_unstable_by_key(|&(k, _, _)| k);
+        }
         let mut deg = vec![1u32; nl];
         let mut unique_edges: Vec<(u32, u32)> = Vec::with_capacity(local_he.len() / 2 + 16);
         // In vertex order, so that the same mesh always unfolds the same way.
@@ -2741,18 +2752,39 @@ pub fn uv_lightmap_pack(
     let cell_h = 1.0 / rows as f32;
     let pad = (margin * 0.5).min(cell_w * 0.25).min(cell_h * 0.25);
 
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    for t in 0..tc {
-        let col = t % cols;
-        let row = t / cols;
-        let u0 = col as f32 * cell_w + pad;
-        let v0 = row as f32 * cell_h + pad;
-        let u1 = (col + 1) as f32 * cell_w - pad;
-        let v1 = (row + 1) as f32 * cell_h - pad;
-        let tb = t * 3;
-        corner_uvs[tb] = [u0, v0];
-        corner_uvs[tb + 1] = [u1, v0];
-        corner_uvs[tb + 2] = [u0, v1];
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
+    // SAFETY: `[f32; 2]` is Copy; every slot `0..tc * 3` is initialized below before read.
+    unsafe { corner_uvs.set_len(tc * 3) };
+    if tc >= 16_384 {
+        let dst_p = corner_uvs.as_mut_ptr() as usize;
+        crate::pool::parallel_for(tc, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 2];
+            for t in s..e {
+                let col = t % cols;
+                let row = t / cols;
+                let u0 = col as f32 * cell_w + pad;
+                let v0 = row as f32 * cell_h + pad;
+                let u1 = (col + 1) as f32 * cell_w - pad;
+                let v1 = (row + 1) as f32 * cell_h - pad;
+                let tb = t * 3;
+                *dst.add(tb) = [u0, v0];
+                *dst.add(tb + 1) = [u1, v0];
+                *dst.add(tb + 2) = [u0, v1];
+            }
+        });
+    } else {
+        for t in 0..tc {
+            let col = t % cols;
+            let row = t / cols;
+            let u0 = col as f32 * cell_w + pad;
+            let v0 = row as f32 * cell_h + pad;
+            let u1 = (col + 1) as f32 * cell_w - pad;
+            let v1 = (row + 1) as f32 * cell_h - pad;
+            let tb = t * 3;
+            corner_uvs[tb] = [u0, v0];
+            corner_uvs[tb + 1] = [u1, v0];
+            corner_uvs[tb + 2] = [u0, v1];
+        }
     }
     store_corner_uvs(geom, attrs, dirty, corner_uvs);
     tc
@@ -2969,12 +3001,27 @@ pub fn uv_project_from_view(
 /// Blender **Reset UV**: maps every triangle/face cleanly to `[0, 0]..[1, 1]`.
 pub fn uv_reset(geom: &GeometryStore, attrs: &mut AttributeStore, dirty: &mut DirtyTracker) -> usize {
     let tc = geom.tri_count();
-    let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
-    for t in 0..tc {
-        let tb = t * 3;
-        corner_uvs[tb] = [0.0, 0.0];
-        corner_uvs[tb + 1] = [1.0, 0.0];
-        corner_uvs[tb + 2] = [0.0, 1.0];
+    let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(tc * 3);
+    // SAFETY: `[f32; 2]` is Copy; every slot `0..tc * 3` is initialized below before read.
+    unsafe { corner_uvs.set_len(tc * 3) };
+    if tc >= 16_384 {
+        let dst_p = corner_uvs.as_mut_ptr() as usize;
+        crate::pool::parallel_for(tc, 4096, |s, e| unsafe {
+            let dst = dst_p as *mut [f32; 2];
+            for t in s..e {
+                let tb = t * 3;
+                *dst.add(tb) = [0.0, 0.0];
+                *dst.add(tb + 1) = [1.0, 0.0];
+                *dst.add(tb + 2) = [0.0, 1.0];
+            }
+        });
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            corner_uvs[tb] = [0.0, 0.0];
+            corner_uvs[tb + 1] = [1.0, 0.0];
+            corner_uvs[tb + 2] = [0.0, 1.0];
+        }
     }
     store_corner_uvs(geom, attrs, dirty, corner_uvs);
     tc
@@ -3009,16 +3056,38 @@ pub fn uv_average_islands_scale(
     let mut total_3d = 0.0f32;
     let mut total_2d = 0.0f32;
     let mut isl_2d = vec![0.0f32; islands.len()];
-    for (ii, isl) in islands.iter().enumerate() {
-        total_3d += isl.area_3d;
-        let mut a2 = 0.0f32;
-        for &t in &isl.tris {
-            let tb = t as usize * 3;
-            let (u0, u1, u2) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
-            a2 += 0.5 * ((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0])).abs();
+    if islands.len() >= 2 && corner_uvs.len() >= 48_000 {
+        let isl_2d_p = isl_2d.as_mut_ptr() as usize;
+        let cuv_ref: &[[f32; 2]] = &corner_uvs;
+        let isl_ref: &[UvIsland] = &islands;
+        crate::pool::parallel_for(isl_ref.len(), 1, |s, e| unsafe {
+            let dst = isl_2d_p as *mut f32;
+            for ii in s..e {
+                let mut a2 = 0.0f32;
+                for &t in &isl_ref[ii].tris {
+                    let tb = t as usize * 3;
+                    let (u0, u1, u2) = (cuv_ref[tb], cuv_ref[tb + 1], cuv_ref[tb + 2]);
+                    a2 += 0.5 * ((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0])).abs();
+                }
+                *dst.add(ii) = a2;
+            }
+        });
+        for (ii, isl) in islands.iter().enumerate() {
+            total_3d += isl.area_3d;
+            total_2d += isl_2d[ii];
         }
-        isl_2d[ii] = a2;
-        total_2d += a2;
+    } else {
+        for (ii, isl) in islands.iter().enumerate() {
+            total_3d += isl.area_3d;
+            let mut a2 = 0.0f32;
+            for &t in &isl.tris {
+                let tb = t as usize * 3;
+                let (u0, u1, u2) = (corner_uvs[tb], corner_uvs[tb + 1], corner_uvs[tb + 2]);
+                a2 += 0.5 * ((u1[0] - u0[0]) * (u2[1] - u0[1]) - (u1[1] - u0[1]) * (u2[0] - u0[0])).abs();
+            }
+            isl_2d[ii] = a2;
+            total_2d += a2;
+        }
     }
     if total_3d <= 1e-10 || total_2d <= 1e-10 {
         return islands.len();
@@ -3090,7 +3159,7 @@ fn extract_uv_islands_from_corners(geom: &GeometryStore, corner_uvs: &[[f32; 2]]
             he.push((((a as u64) << 32) | (b as u64), t as u32, ua, ub));
         }
     }
-    he.sort_unstable_by_key(|&(k, _, _, _)| k);
+    uv::parallel_sort_by_u64_hi(&mut he, geom.vertex_count(), |&(k, _, _, _)| k);
 
     let mut deg = vec![0u32; tc];
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tc * 3 / 2);
@@ -3786,19 +3855,18 @@ pub fn uv_relax_corner_islands(
         return 0;
     }
     let iters = iterations.clamp(1, 30);
-    let mut moved_corners = 0u32;
+    let allow_inner_par = islands.len() < 2;
+    let moved_corners = std::sync::atomic::AtomicU32::new(0);
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    let cuv_len = corner_uvs.len();
 
-    let relax_island = |isl: &UvIsland, base_uvs: &[[f32; 2]]| -> Vec<[f32; 2]> {
+    let relax_island_in_place = |isl: &UvIsland| {
+        // SAFETY: islands partition `0..tc` into disjoint triangle sets, so reading/writing only
+        // `isl.tris` slots of `corner_uvs` is disjoint across parallel island workers.
+        let base_uvs = unsafe { std::slice::from_raw_parts(cuv_p as *const [f32; 2], cuv_len) };
         let nt = isl.tris.len();
         if nt < 2 {
-            return isl
-                .tris
-                .iter()
-                .flat_map(|&gt| {
-                    let tb = gt as usize * 3;
-                    [base_uvs[tb], base_uvs[tb + 1], base_uvs[tb + 2]]
-                })
-                .collect();
+            return;
         }
         // Group continuous corners within this island into local UV vertices `0..nl` via intrusive chain (zero per-vertex Vec allocs).
         let mut corner_lid = vec![0u32; nt * 3];
@@ -3845,14 +3913,7 @@ pub fn uv_relax_corner_islands(
         }
         let nl = uv_init.len();
         if nl < 3 {
-            return isl
-                .tris
-                .iter()
-                .flat_map(|&gt| {
-                    let tb = gt as usize * 3;
-                    [base_uvs[tb], base_uvs[tb + 1], base_uvs[tb + 2]]
-                })
-                .collect();
+            return;
         }
 
         // Build local 3D reference gradients + CSR sparsity pattern.
@@ -3926,14 +3987,7 @@ pub fn uv_relax_corner_islands(
             ref_tris.push(RelaxTri { lv, d, c: cm, area, csr_idx: [[0; 3]; 3] });
         }
         if ref_tris.is_empty() || total_3d < 1e-12 || total_2d < 1e-12 {
-            return isl
-                .tris
-                .iter()
-                .flat_map(|&gt| {
-                    let tb = gt as usize * 3;
-                    [base_uvs[tb], base_uvs[tb + 1], base_uvs[tb + 2]]
-                })
-                .collect();
+            return;
         }
 
         // Normalize into 3D-area-matched coordinates around origin so SLIM singular values target 1.0!
@@ -3951,7 +4005,11 @@ pub fn uv_relax_corner_islands(
         let pin_uv = uv.clone();
 
         // Build flat sorted CSR sparsity pattern with zero per-vertex Vec allocations.
-        local_edges.sort_unstable();
+        if allow_inner_par {
+            uv::parallel_sort_by_u64_hi(&mut local_edges, nl, |&k| k);
+        } else {
+            local_edges.sort_unstable();
+        }
         local_edges.dedup();
         let mut deg = vec![1u32; nl];
         for &k in &local_edges {
@@ -4703,45 +4761,46 @@ pub fn uv_relax_corner_islands(
         } else {
             1.0 / to_3d_scale
         };
-        let mut out = vec![[0.0f32; 2]; nt * 3];
-        for lt in 0..nt {
-            for k in 0..3 {
-                let p = uv[corner_lid[lt * 3 + k] as usize];
-                let pu = if flip_u { -p[0] } else { p[0] };
-                out[lt * 3 + k] = [
-                    (orig_center[0] + (pu - r_center[0]) * back_scale) as f32,
-                    (orig_center[1] + (p[1] - r_center[1]) * back_scale) as f32,
-                ];
-            }
-        }
-        out
-    };
-
-    let relaxed: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
-        let slots: Vec<std::sync::Mutex<Vec<[f32; 2]>>> = (0..islands.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        crate::pool::parallel_for(islands.len(), 1, |s, e| {
-            for idx in s..e {
-                let out = relax_island(&islands[idx], &corner_uvs);
-                *slots[idx].lock().unwrap() = out;
-            }
-        });
-        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
-    } else {
-        islands.iter().map(|isl| relax_island(isl, &corner_uvs)).collect()
-    };
-
-    for (isl, ruv) in islands.iter().zip(relaxed.iter()) {
+        let dst = cuv_p as *mut [f32; 2];
+        let mut local_moved = 0u32;
         for (lt, &gt) in isl.tris.iter().enumerate() {
             let tb = gt as usize * 3;
             for k in 0..3 {
-                let nuv = ruv[lt * 3 + k];
-                if (nuv[0] - corner_uvs[tb + k][0]).abs() + (nuv[1] - corner_uvs[tb + k][1]).abs() > 1e-6 {
-                    moved_corners += 1;
+                let p = uv[corner_lid[lt * 3 + k] as usize];
+                let pu = if flip_u { -p[0] } else { p[0] };
+                let nuv = [
+                    (orig_center[0] + (pu - r_center[0]) * back_scale) as f32,
+                    (orig_center[1] + (p[1] - r_center[1]) * back_scale) as f32,
+                ];
+                // SAFETY: `gt` belongs exclusively to `isl`, so `tb + k` is disjoint across workers.
+                unsafe {
+                    let slot = dst.add(tb + k);
+                    let old = *slot;
+                    if (nuv[0] - old[0]).abs() + (nuv[1] - old[1]).abs() > 1e-6 {
+                        local_moved += 1;
+                    }
+                    *slot = nuv;
                 }
-                corner_uvs[tb + k] = nuv;
             }
         }
+        if local_moved > 0 {
+            moved_corners.fetch_add(local_moved, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+
+    if islands.len() >= 2 {
+        crate::pool::parallel_for(islands.len(), 1, |s, e| {
+            for idx in s..e {
+                relax_island_in_place(&islands[idx]);
+            }
+        });
+    } else {
+        for isl in &islands {
+            relax_island_in_place(isl);
+        }
     }
+
+    let moved_corners = moved_corners.into_inner();
     store_corner_uvs(geom, attrs, dirty, corner_uvs);
     if moved_corners > 0 { moved_corners } else { (tc * 3) as u32 }
 }

@@ -32,7 +32,7 @@ pub struct UvIsland {
 }
 
 /// Parallel 256-bucket radix scatter by monotonic high-32-bit vertex key followed by parallel per-bucket sort.
-fn parallel_sort_by_u64_hi<T: Copy + Send + Sync>(items: &mut [T], max_hi: usize, key: impl Fn(&T) -> u64 + Sync) {
+pub(crate) fn parallel_sort_by_u64_hi<T: Copy + Send + Sync>(items: &mut [T], max_hi: usize, key: impl Fn(&T) -> u64 + Sync) {
     let n = items.len();
     if n < 32_768 || max_hi == 0 {
         items.sort_unstable_by_key(key);
