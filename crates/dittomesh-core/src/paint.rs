@@ -1043,33 +1043,34 @@ pub fn texture_paint_3d_dab(
 
         // Group sphere-overlapping triangles by UDIM tile with precomputed pixel-space edge equations.
         let mut by_tile: DetHashMap<u32, Vec<PaintTri>> = DetHashMap::default();
-        for t in 0..tc {
+        let tiles_ref = &canvas.tiles;
+        let build_tri = |t: usize| -> Option<(u32, PaintTri)> {
             let tb = t * 3;
             let a = geom.tri_indices[tb] as usize;
             let b = geom.tri_indices[tb + 1] as usize;
             let c = geom.tri_indices[tb + 2] as usize;
             let minx = geom.px[a].min(geom.px[b]).min(geom.px[c]);
             let maxx = geom.px[a].max(geom.px[b]).max(geom.px[c]);
-            if sc[0] + r < minx || sc[0] - r > maxx { continue; }
+            if sc[0] + r < minx || sc[0] - r > maxx { return None; }
             let miny = geom.py[a].min(geom.py[b]).min(geom.py[c]);
             let maxy = geom.py[a].max(geom.py[b]).max(geom.py[c]);
-            if sc[1] + r < miny || sc[1] - r > maxy { continue; }
+            if sc[1] + r < miny || sc[1] - r > maxy { return None; }
             let minz = geom.pz[a].min(geom.pz[b]).min(geom.pz[c]);
             let maxz = geom.pz[a].max(geom.pz[b]).max(geom.pz[c]);
-            if sc[2] + r < minz || sc[2] - r > maxz { continue; }
+            if sc[2] + r < minz || sc[2] - r > maxz { return None; }
 
             let uvs = if let Some(cu) = corner_uvs {
                 [cu[tb], cu[tb + 1], cu[tb + 2]]
             } else if let Some(vu) = vert_uvs {
-                if a >= vu.len() || b >= vu.len() || c >= vu.len() { continue; }
+                if a >= vu.len() || b >= vu.len() || c >= vu.len() { return None; }
                 [vu[a], vu[b], vu[c]]
             } else {
-                continue;
+                return None;
             };
             let mean_u = (uvs[0][0] + uvs[1][0] + uvs[2][0]) * (1.0 / 3.0);
             let mean_v = (uvs[0][1] + uvs[1][1] + uvs[2][1]) * (1.0 / 3.0);
             let (udim, _, _) = UdimTextureSet::uv_to_udim(mean_u, mean_v);
-            let Some(tile) = canvas.tiles.get(&udim) else { continue; };
+            let tile = tiles_ref.get(&udim)?;
             let tile_u0 = ((udim - 1001) % 10) as f32;
             let tile_v0 = ((udim - 1001) / 10) as f32;
             let w = tile.width as f32;
@@ -1078,7 +1079,7 @@ pub fn texture_paint_3d_dab(
             let p1 = [(uvs[1][0] - tile_u0) * w, (uvs[1][1] - tile_v0) * h];
             let p2 = [(uvs[2][0] - tile_u0) * w, (uvs[2][1] - tile_v0) * h];
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
-            if denom.abs() < 1e-8 { continue; }
+            if denom.abs() < 1e-8 { return None; }
             let inv_denom = 1.0 / denom;
             let x0 = (p0[0].min(p1[0]).min(p2[0]).floor() as i32 - 1).clamp(0, tile.width as i32 - 1) as u32;
             let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32 + 1).clamp(0, tile.width as i32 - 1) as u32;
@@ -1094,7 +1095,7 @@ pub fn texture_paint_3d_dab(
             let l1_base = dl1_dx * (fx0 - p2[0]) + dl1_dy * (fy0 - p2[1]);
             let pc = [geom.px[c], geom.py[c], geom.pz[c]];
             let nc = [geom.nx[c], geom.ny[c], geom.nz[c]];
-            by_tile.entry(udim).or_default().push(PaintTri {
+            Some((udim, PaintTri {
                 e0: [geom.px[a] - pc[0], geom.py[a] - pc[1], geom.pz[a] - pc[2]],
                 e1: [geom.px[b] - pc[0], geom.py[b] - pc[1], geom.pz[b] - pc[2]],
                 pc_rel: [pc[0] - sc[0], pc[1] - sc[1], pc[2] - sc[2]],
@@ -1108,7 +1109,40 @@ pub fn texture_paint_3d_dab(
                 l0_base,
                 l1_base,
                 x0, x1, y0, y1,
+            }))
+        };
+        if tc >= 8192 {
+            const CULL_CHUNK: usize = 4096;
+            let n_chunks = tc.div_ceil(CULL_CHUNK);
+            let mut chunk_hits: Vec<Vec<(u32, PaintTri)>> = (0..n_chunks).map(|_| Vec::new()).collect();
+            let hits_ptr = chunk_hits.as_mut_ptr() as usize;
+            crate::pool::parallel_for(n_chunks, 1, |c0, c1| {
+                for ci in c0..c1 {
+                    let t0 = ci * CULL_CHUNK;
+                    let t1 = (t0 + CULL_CHUNK).min(tc);
+                    let mut local = Vec::new();
+                    for t in t0..t1 {
+                        if let Some(hit) = build_tri(t) {
+                            local.push(hit);
+                        }
+                    }
+                    // SAFETY: each chunk index `ci` is written exclusively by one task.
+                    unsafe {
+                        *(hits_ptr as *mut Vec<(u32, PaintTri)>).add(ci) = local;
+                    }
+                }
             });
+            for chunk in chunk_hits {
+                for (udim, tri) in chunk {
+                    by_tile.entry(udim).or_default().push(tri);
+                }
+            }
+        } else {
+            for t in 0..tc {
+                if let Some((udim, tri)) = build_tri(t) {
+                    by_tile.entry(udim).or_default().push(tri);
+                }
+            }
         }
 
         let needs_snap = matches!(

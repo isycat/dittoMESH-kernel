@@ -806,7 +806,7 @@ impl Piece {
         let count = texels(self.rect);
         let collect = |pass: Pass, ground: f32| {
             let mut inner = Self::uninit(self.rect);
-            inner.planes.fill(ground);
+            inner.planes[HEIGHT * count..(HEIGHT + 1) * count].fill(ground);
             let view = StackView { pass, ..*view };
             let mut seen = anchors.clone();
             children.iter().for_each(|child| inner.blend_layer(child, &view, &mut seen));
@@ -1162,16 +1162,34 @@ impl Piece {
         let count = texels(self.rect);
         let [left, top, right, _] = self.rect.map(|v| v as usize);
         let cover = |black: f32, white: f32| (1.0 - (white - black)).clamp(0.0, 1.0);
+        const GROUP_PLANES: [(Group, usize, usize); GROUPS] = [
+            (Group::Base, BASE, 3),
+            (Group::Opacity, OPACITY, 1),
+            (Group::Metallic, METALLIC, 1),
+            (Group::Roughness, ROUGHNESS, 1),
+            (Group::Height, HEIGHT, 1),
+            (Group::Ao, AO, 1),
+            (Group::Normal, NORMAL, 3),
+            (Group::Emissive, EMISSIVE, 3),
+        ];
         self.for_spans(|span, row, source| {
             let at = (span.y - top) * (right - left) + span.x0 - left;
-            for (lane, plane) in source.planes.iter_mut().zip(inner.planes.chunks_exact(count)) {
-                lane[..row.len].copy_from_slice(&plane[at..at + row.len]);
+            for (group, first, planes) in GROUP_PLANES {
+                if !rules.on[group as usize] {
+                    continue;
+                }
+                for plane in first..first + planes {
+                    source.planes[plane][..row.len].copy_from_slice(&inner.planes[plane * count + at..][..row.len]);
+                }
             }
             let (active, full) = source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
             if let Some(white) = white {
                 for (group, first, planes) in
                     [(Group::Base, BASE, 3), (Group::Opacity, OPACITY, 1), (Group::Metallic, METALLIC, 1), (Group::Roughness, ROUGHNESS, 1), (Group::Height, HEIGHT, 1)]
                 {
+                    if !rules.on[group as usize] {
+                        continue;
+                    }
                     for s in 0..row.len {
                         let covered = cover(source.planes[first][s], white.planes[first * count + at + s]);
                         source.weights[group as usize][s] *= covered;
