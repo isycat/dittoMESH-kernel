@@ -116,6 +116,7 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
         return Vec::new();
     }
 
+    let vc = geom.vertex_count();
     let mut seam_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
     if let Some(t) = topo {
         for e in attrs.edge_seam.iter_ones() {
@@ -126,20 +127,35 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
             }
         }
     }
+    let seam_vert_mask = crate::uv_ext::build_seam_vert_mask(vc, &seam_edges);
 
     // Flat sorted half-edge CSR adjacency (zero per-edge HashMap/Vec allocations!).
     let mut he: Vec<(u64, u32)> = Vec::with_capacity(tc * 3);
-    for t in 0..tc {
-        let tb = t * 3;
-        let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
-        for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if seam_edges.is_empty() || !seam_edges.contains(&key) {
+    if seam_edges.is_empty() {
+        for t in 0..tc {
+            let tb = t * 3;
+            let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
+            for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
+                let key = if a < b { (a, b) } else { (b, a) };
                 he.push((((key.0 as u64) << 32) | (key.1 as u64), t as u32));
             }
         }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
+            for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
+                let key = if a < b { (a, b) } else { (b, a) };
+                if seam_vert_mask[key.0 as usize] == 0
+                    || seam_vert_mask[key.1 as usize] == 0
+                    || !seam_edges.contains(&key)
+                {
+                    he.push((((key.0 as u64) << 32) | (key.1 as u64), t as u32));
+                }
+            }
+        }
     }
-    parallel_sort_by_u64_hi(&mut he, geom.vertex_count(), |&(k, _)| k);
+    parallel_sort_by_u64_hi(&mut he, vc, |&(k, _)| k);
 
     let mut deg = vec![0u32; tc];
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tc * 3 / 2);
@@ -174,7 +190,10 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
     for t in 0..tc {
         adj_off[t + 1] = adj_off[t] + deg[t];
     }
-    let mut adj_flat = vec![0u32; adj_off[tc] as usize];
+    let total_adj = adj_off[tc] as usize;
+    let mut adj_flat: Vec<u32> = Vec::with_capacity(total_adj);
+    // SAFETY: Every slot in `0..total_adj` is written once below via `cursor`.
+    unsafe { adj_flat.set_len(total_adj); }
     let mut cursor = adj_off[..tc].to_vec();
     for (t0, t1) in pairs {
         adj_flat[cursor[t0 as usize] as usize] = t1;
@@ -270,8 +289,17 @@ pub fn uv_unwrap_lscm(
     }
 
     let islands = extract_uv_islands(geom, topo, attrs);
+    let mut seam_vert_mask = crate::uv_ext::build_seam_vert_mask(vc, &seam_edges);
     for island in &islands {
-        crate::uv_ext::ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, false);
+        crate::uv_ext::ensure_island_topological_disk(
+            geom,
+            topo,
+            attrs,
+            &island.tris,
+            &mut seam_edges,
+            &mut seam_vert_mask,
+            false,
+        );
     }
     let existing_vuv = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).map(|s| s.to_vec());
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
@@ -312,6 +340,8 @@ pub fn uv_unwrap_lscm(
         let n_corners = nt * 3;
         let mut uf: Vec<u32> = (0..n_corners as u32).collect();
         let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
+        let seam_mask = &seam_vert_mask;
+        let has_seams = !seam_edges.is_empty();
         for (lt, &gt) in island.tris.iter().enumerate() {
             let tb = gt as usize * 3;
             let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -320,7 +350,11 @@ pub fn uv_unwrap_lscm(
                 let va = vs[e0];
                 let vb = vs[e1];
                 let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
+                if has_seams
+                    && seam_mask[key.0 as usize] != 0
+                    && seam_mask[key.1 as usize] != 0
+                    && seam_edges.contains(&key)
+                {
                     continue;
                 }
                 let ca = cb_base + e0 as u32;

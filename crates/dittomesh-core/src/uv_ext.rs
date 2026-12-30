@@ -153,6 +153,24 @@ fn svd_2x2_singular_values(a: f32, b: f32, c: f32, d: f32) -> (f32, f32) {
     ((q + r).max(1e-5), (q - r).abs().max(1e-5))
 }
 
+/// Builds a dense per-vertex byte mask (`1` iff the vertex touches any edge in `seam_edges`).
+/// Returns an empty `Vec` when `seam_edges` is empty so zero-seam meshes pay no allocation.
+pub(crate) fn build_seam_vert_mask(vc: usize, seam_edges: &DetHashSet<(u32, u32)>) -> Vec<u8> {
+    if seam_edges.is_empty() {
+        return Vec::new();
+    }
+    let mut mask = vec![0u8; vc];
+    for &(a, b) in seam_edges {
+        if (a as usize) < vc {
+            mask[a as usize] = 1;
+        }
+        if (b as usize) < vc {
+            mask[b as usize] = 1;
+        }
+    }
+    mask
+}
+
 /// Ensures an island is a topological disk (`b_loops == 1 && chi_cut == 1`) under `seam_edges`.
 /// Cuts the minimal missing geodesic bridge(s) for multi-boundary annuli/pipes (e.g. a cylinder wall
 /// whose cap rings are seamed without an axial cut) or opens closed / high-genus shells via a
@@ -163,6 +181,7 @@ pub(crate) fn ensure_island_topological_disk(
     attrs: &mut AttributeStore,
     island_tris: &[u32],
     seam_edges: &mut DetHashSet<(u32, u32)>,
+    seam_vert_mask: &mut Vec<u8>,
     use_pelt_tree: bool,
 ) {
     fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
@@ -186,9 +205,23 @@ pub(crate) fn ensure_island_topological_disk(
         return;
     }
 
-    let commit_cut = |a: u32, b: u32, seams: &mut DetHashSet<(u32, u32)>, attrs: &mut AttributeStore| {
+    let vc = geom.vertex_count();
+    let commit_cut = |a: u32,
+                      b: u32,
+                      seams: &mut DetHashSet<(u32, u32)>,
+                      seam_mask: &mut Vec<u8>,
+                      attrs: &mut AttributeStore| {
         let key = if a < b { (a, b) } else { (b, a) };
         seams.insert(key);
+        if seam_mask.len() < vc {
+            seam_mask.resize(vc, 0);
+        }
+        if (a as usize) < vc {
+            seam_mask[a as usize] = 1;
+        }
+        if (b as usize) < vc {
+            seam_mask[b as usize] = 1;
+        }
         if let Some(hm) = topo {
             if attrs.edge_seam.len() < hm.total_edge_slots() {
                 attrs.edge_seam.resize(hm.total_edge_slots(), false);
@@ -205,6 +238,8 @@ pub(crate) fn ensure_island_topological_disk(
         // Flat sorted edge pairing `(pack(lo, hi), ca, cb)` — zero HashMaps!
         let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
         let mut is_interior_he = vec![false; n_corners];
+        let has_seams = !seam_edges.is_empty();
+        let has_mask = seam_vert_mask.len() >= vc;
 
         for (lt, &gt) in island_tris.iter().enumerate() {
             let tb = gt as usize * 3;
@@ -213,7 +248,11 @@ pub(crate) fn ensure_island_topological_disk(
                 let va = vs[e];
                 let vb = vs[(e + 1) % 3];
                 let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
+                if has_seams
+                    && (!has_mask
+                        || (seam_vert_mask[key.0 as usize] != 0 && seam_vert_mask[key.1 as usize] != 0))
+                    && seam_edges.contains(&key)
+                {
                     continue;
                 }
                 let ca = (lt * 3 + e) as u32;
@@ -431,7 +470,11 @@ pub(crate) fn ensure_island_topological_disk(
                 }
             }
             let mut cut_any = false;
-            let trace_to_bnd = |mut cur: u32, seams: &mut DetHashSet<(u32, u32)>, attrs: &mut AttributeStore| -> bool {
+            let trace_to_bnd = |mut cur: u32,
+                                seams: &mut DetHashSet<(u32, u32)>,
+                                seam_mask: &mut Vec<u8>,
+                                attrs: &mut AttributeStore|
+             -> bool {
                 let mut cut = false;
                 let mut guard = 0usize;
                 while guard <= nv + 2 {
@@ -439,7 +482,7 @@ pub(crate) fn ensure_island_topological_disk(
                     if p == u32::MAX {
                         break;
                     }
-                    commit_cut(l2g[cur as usize], l2g[p as usize], seams, attrs);
+                    commit_cut(l2g[cur as usize], l2g[p as usize], seams, seam_mask, attrs);
                     cut = true;
                     cur = p;
                     guard += 1;
@@ -448,10 +491,10 @@ pub(crate) fn ensure_island_topological_disk(
             };
             if single_pair {
                 if let Some((_, u, v)) = best_single {
-                    commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, attrs);
+                    commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, seam_vert_mask, attrs);
                     cut_any = true;
-                    cut_any |= trace_to_bnd(u, seam_edges, attrs);
-                    cut_any |= trace_to_bnd(v, seam_edges, attrs);
+                    cut_any |= trace_to_bnd(u, seam_edges, seam_vert_mask, attrs);
+                    cut_any |= trace_to_bnd(v, seam_edges, seam_vert_mask, attrs);
                 }
             } else if !bridges.is_empty() {
                 bridges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -465,10 +508,10 @@ pub(crate) fn ensure_island_topological_disk(
                     let rb = uf_find(&mut loop_uf, lb);
                     if ra != rb {
                         loop_uf[rb] = ra;
-                        commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, attrs);
+                        commit_cut(l2g[u as usize], l2g[v as usize], seam_edges, seam_vert_mask, attrs);
                         cut_any = true;
-                        cut_any |= trace_to_bnd(u, seam_edges, attrs);
-                        cut_any |= trace_to_bnd(v, seam_edges, attrs);
+                        cut_any |= trace_to_bnd(u, seam_edges, seam_vert_mask, attrs);
+                        cut_any |= trace_to_bnd(v, seam_edges, seam_vert_mask, attrs);
                         needed -= 1;
                     }
                 }
@@ -488,7 +531,7 @@ pub(crate) fn ensure_island_topological_disk(
             }
             let before = seam_edges.len();
             for (a, b) in cut_edges {
-                commit_cut(a, b, seam_edges, attrs);
+                commit_cut(a, b, seam_edges, seam_vert_mask, attrs);
             }
             if seam_edges.len() == before {
                 break;
@@ -531,8 +574,17 @@ pub fn uv_unwrap_slim(
 
     // Pre-pass: guarantee every island (closed shells, tori/handles, partially-seamed cylinders/annuli)
     // is a topological disk before solving!
+    let mut seam_vert_mask = build_seam_vert_mask(vc, &seam_edges);
     for island in &islands {
-        ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, false);
+        ensure_island_topological_disk(
+            geom,
+            topo,
+            attrs,
+            &island.tris,
+            &mut seam_edges,
+            &mut seam_vert_mask,
+            false,
+        );
     }
 
     // Solve all islands in parallel across CPU cores and write directly into each island's disjoint corner slots!
@@ -552,13 +604,29 @@ pub fn uv_unwrap_slim(
     if islands.len() >= 2 {
         crate::pool::parallel_for(islands.len(), 1, |s, e| {
             for idx in s..e {
-                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations, false);
+                let solved = solve_slim_island(
+                    geom,
+                    &islands[idx],
+                    &seam_edges,
+                    &seam_vert_mask,
+                    &attrs.uv_pinned,
+                    iterations,
+                    false,
+                );
                 write_island(&islands[idx], &solved);
             }
         });
     } else {
         for isl in &islands {
-            let solved = solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, true);
+            let solved = solve_slim_island(
+                geom,
+                isl,
+                &seam_edges,
+                &seam_vert_mask,
+                &attrs.uv_pinned,
+                iterations,
+                true,
+            );
             write_island(isl, &solved);
         }
     }
@@ -601,8 +669,17 @@ pub fn uv_unwrap_pelt(
 
     // Guarantee every island is a topological disk (cutting back/underside Pelt Seam Trees on closed
     // shells and minimal axial bridges on annuli/cylinders)!
+    let mut seam_vert_mask = build_seam_vert_mask(vc, &seam_edges);
     for island in &islands {
-        ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, true);
+        ensure_island_topological_disk(
+            geom,
+            topo,
+            attrs,
+            &island.tris,
+            &mut seam_edges,
+            &mut seam_vert_mask,
+            true,
+        );
     }
 
     let cuv_p = corner_uvs.as_mut_ptr() as usize;
@@ -625,6 +702,7 @@ pub fn uv_unwrap_pelt(
                     geom,
                     &islands[idx],
                     &seam_edges,
+                    &seam_vert_mask,
                     &attrs.uv_pinned,
                     iterations,
                     tension,
@@ -637,7 +715,18 @@ pub fn uv_unwrap_pelt(
         });
     } else {
         for isl in &islands {
-            let solved = solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true, true);
+            let solved = solve_slim_island_with_options(
+                geom,
+                isl,
+                &seam_edges,
+                &seam_vert_mask,
+                &attrs.uv_pinned,
+                iterations,
+                tension,
+                true,
+                true,
+                true,
+            );
             write_island(isl, &solved);
         }
     }
@@ -673,17 +762,30 @@ fn solve_slim_island(
     geom: &GeometryStore,
     island: &UvIsland,
     seam_edges: &DetHashSet<(u32, u32)>,
+    seam_vert_mask: &[u8],
     uv_pinned: &crate::bitset::BitSet,
     iterations: u32,
     allow_inner_par: bool,
 ) -> Vec<[f32; 2]> {
-    solve_slim_island_with_options(geom, island, seam_edges, uv_pinned, iterations, 0.0, false, false, allow_inner_par)
+    solve_slim_island_with_options(
+        geom,
+        island,
+        seam_edges,
+        seam_vert_mask,
+        uv_pinned,
+        iterations,
+        0.0,
+        false,
+        false,
+        allow_inner_par,
+    )
 }
 
 /// Unwraps triangles along `seams`, as [`uv_unwrap_slim`] does, without storing anything.
 pub(crate) fn unwrap_for_trial(geom: &GeometryStore, tris: &[u32], seams: &DetHashSet<(u32, u32)>, iterations: u32) -> Vec<[f32; 2]> {
     let island = UvIsland { id: 0, tris: tris.to_vec(), verts: Vec::new(), area_3d: 0.0 };
-    solve_slim_island(geom, &island, seams, &crate::bitset::BitSet::new(0), iterations, true)
+    let seam_vert_mask = build_seam_vert_mask(geom.vertex_count(), seams);
+    solve_slim_island(geom, &island, seams, &seam_vert_mask, &crate::bitset::BitSet::new(0), iterations, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -691,6 +793,7 @@ fn solve_slim_island_with_options(
     geom: &GeometryStore,
     island: &UvIsland,
     seam_edges: &DetHashSet<(u32, u32)>,
+    seam_vert_mask: &[u8],
     uv_pinned: &crate::bitset::BitSet,
     iterations: u32,
     hoop_tension: f64,
@@ -723,6 +826,8 @@ fn solve_slim_island_with_options(
 
     // Stitch corners across shared NON-SEAM undirected edges via flat sorted edge pairs (zero HashMaps!).
     let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
+    let has_seams = !seam_edges.is_empty();
+    let has_mask = seam_vert_mask.len() >= geom.vertex_count();
     for (lt, &gt) in island.tris.iter().enumerate() {
         let tb = gt as usize * 3;
         let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -730,7 +835,11 @@ fn solve_slim_island_with_options(
             let va = vs[e];
             let vb = vs[(e + 1) % 3];
             let key = if va < vb { (va, vb) } else { (vb, va) };
-            if seam_edges.contains(&key) {
+            if has_seams
+                && (!has_mask
+                    || (seam_vert_mask[key.0 as usize] != 0 && seam_vert_mask[key.1 as usize] != 0))
+                && seam_edges.contains(&key)
+            {
                 continue;
             }
             let ca = (lt * 3 + e) as u32;
