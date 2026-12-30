@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::parts::note_parts;
-use super::{ImportedPart, Json, attach_face_slots, mat4_det3, mat4_identity, mat4_mul, mat4_point};
+use super::{ImportedPart, Json, attach_face_slots, mat4_det3, mat4_identity, mat4_inverse, mat4_mul, mat4_point};
 use crate::attr::{AttrColumn, AttrDomain, semantic};
 use crate::material_graph::linear_to_srgb;
 use crate::rigging::Skeleton;
@@ -260,6 +260,25 @@ impl<'a> Nodes<'a> {
 struct Skin {
     bones: Vec<u16>,
     matrices: Vec<Mat4>,
+    /// Whether the file says where the joints were as the mesh was bound to them.
+    has_bind: bool,
+}
+
+impl Skin {
+    /// Where the end of a bone goes that was straight on from its parent at the time of binding. The nodes of a file
+    /// have a pose, and a last joint can be turned in it.
+    fn turned_since_bind(&self, parent: u16, bone: u16, head: [f32; 3], end: [f32; 3]) -> Option<[f32; 3]> {
+        let matrix = |b: u16| self.bones.iter().position(|&x| x == b).map(|at| &self.matrices[at]);
+        let (above, own) = (matrix(parent)?, matrix(bone)?);
+        let mut turn = mat4_mul(own, &mat4_inverse(above).filter(|_| self.has_bind)?);
+        turn[12..15].fill(0.0);
+        let way: [f64; 3] = std::array::from_fn(|k| f64::from(end[k]) - f64::from(head[k]));
+        let turned = mat4_point(&turn, way);
+        let length = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let scale = length(way) / length(turned.map(f64::from));
+        let end = std::array::from_fn(|k| (f64::from(head[k]) + f64::from(turned[k]) * scale) as f32);
+        end.iter().all(|v: &f32| v.is_finite()).then_some(end)
+    }
 }
 
 /// The joints of all skins as one skeleton, at the pose that the nodes of the file have.
@@ -292,7 +311,17 @@ impl Rig {
         found.sort_by_key(|&n| nodes.above(n).filter(|&a| known[a]).count());
         let bone_of_node: BTreeMap<usize, u16> = found.iter().enumerate().map(|(b, &n)| (n, b as u16)).collect();
 
-        let mut skeleton = Skeleton::new(skins[0].get("name").and_then(Json::as_str).unwrap_or("Skeleton"));
+        let name = skins[0].get("name").and_then(Json::as_str).unwrap_or("Skeleton");
+        let skins = skins.iter().zip(&joints).map(|(skin, joints)| {
+            let inverse = skin.get("inverseBindMatrices").and_then(Json::as_usize).and_then(|a| data.floats(a, 16).ok()).unwrap_or_default();
+            let matrix = |(j, &n): (usize, &usize)| match inverse.get(j * 16..j * 16 + 16) {
+                Some(bind) => mat4_mul(&nodes.world[n], &std::array::from_fn(|k| f64::from(bind[k]))),
+                None => nodes.world[n],
+            };
+            Skin { has_bind: !inverse.is_empty(), bones: joints.iter().map(|n| bone_of_node[n]).collect(), matrices: joints.iter().enumerate().map(matrix).collect() }
+        });
+        let skins: Vec<Skin> = skins.collect();
+        let mut skeleton = Skeleton::new(name);
         let head = |n: usize| [12, 13, 14].map(|k| nodes.world[n][k] as f32);
         for &n in &found {
             let node = &nodes.nodes[n];
@@ -306,19 +335,14 @@ impl Rig {
                     let next = found.iter().find(|&&c| nodes.above(c).find(|&a| known[a]) == Some(n))?;
                     Some(head(*next)).filter(|t| (0..3).any(|k| (t[k] - at[k]).abs() > 1e-6))
                 })
-                .unwrap_or_else(|| super::end_of_last_bone(&skeleton, parent, at));
+                .unwrap_or_else(|| {
+                    let end = super::end_of_last_bone(&skeleton, parent, at);
+                    let turned = parent.and_then(|p| skins.iter().find_map(|skin| skin.turned_since_bind(p, bone_of_node[&n], at, end)));
+                    turned.unwrap_or(end)
+                });
             let roll = extras.and_then(|e| e.get("roll")).and_then(Json::as_f64).unwrap_or(0.0) as f32;
             skeleton.add_bone(node.get("name").and_then(Json::as_str).unwrap_or("Bone"), parent, at, tail, roll);
         }
-        let skins = skins.iter().zip(&joints).map(|(skin, joints)| {
-            let inverse = skin.get("inverseBindMatrices").and_then(Json::as_usize).and_then(|a| data.floats(a, 16).ok()).unwrap_or_default();
-            let matrix = |(j, &n): (usize, &usize)| match inverse.get(j * 16..j * 16 + 16) {
-                Some(bind) => mat4_mul(&nodes.world[n], &std::array::from_fn(|k| f64::from(bind[k]))),
-                None => nodes.world[n],
-            };
-            Skin { bones: joints.iter().map(|n| bone_of_node[n]).collect(), matrices: joints.iter().enumerate().map(matrix).collect() }
-        });
-        let skins = skins.collect();
         Some(Self { skeleton, bone_of_node, skins })
     }
 }
