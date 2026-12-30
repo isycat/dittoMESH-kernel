@@ -804,9 +804,12 @@ pub fn dual_mesh(src: &Mesh) -> Mesh {
     let mut face_to_dv = vec![u32::MAX; fc];
     let mut dual_verts: Vec<[f32; 3]> = Vec::with_capacity(fc);
     let mut f_verts = Vec::with_capacity(8);
-    for f in 0..fc {
-        if !hm.face_alive.get(f) { continue; }
-        hm.face_vertices(f as u32, &mut f_verts);
+    for fu in hm.face_alive.iter_ones() {
+        let f = fu as usize;
+        if f >= fc {
+            break;
+        }
+        hm.face_vertices(fu, &mut f_verts);
         if f_verts.is_empty() { continue; }
         let mut sum = [0.0f32; 3];
         for &v in &f_verts {
@@ -827,8 +830,12 @@ pub fn dual_mesh(src: &Mesh) -> Mesh {
     offsets.push(0u32);
     let mut flat = Vec::with_capacity(vc * 4);
     let mut ring_faces = Vec::with_capacity(16);
-    for v in 0..vc {
-        if v >= hm.vert_he.len() || !hm.vert_alive.get(v) { continue; }
+    let v_lim = vc.min(hm.vert_he.len());
+    for vu in hm.vert_alive.iter_ones() {
+        let v = vu as usize;
+        if v >= v_lim {
+            break;
+        }
         let start = hm.vert_he[v];
         if start == NONE { continue; }
         ring_faces.clear();

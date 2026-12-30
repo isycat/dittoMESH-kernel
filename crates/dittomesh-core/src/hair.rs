@@ -227,6 +227,12 @@ impl HairGroom {
         let r2 = radius * radius;
         let inv_r = 1.0 / radius;
         let str_c = strength.clamp(-2.0, 2.0);
+        let str_pos = str_c.clamp(0.0, 1.0);
+        let twist_axis = if kind == GroomBrushKind::Twist && len3(delta) > 1e-5 {
+            norm3(delta)
+        } else {
+            [0.0, 1.0, 0.0]
+        };
         let modified = AtomicU32::new(0);
         let s_p = self.strands.as_mut_ptr() as usize;
 
@@ -243,7 +249,7 @@ impl HairGroom {
                         for i in 1..n {
                             let d2 = dist2(s.points[i], center);
                             if d2 < r2 {
-                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_pos;
                                 s.points[i] = add3(s.points[i], scale3(delta, w));
                                 touched = true;
                                 local_mod += 1;
@@ -255,12 +261,15 @@ impl HairGroom {
                         }
                     }
                     GroomBrushKind::Smooth => {
+                        let Some(first) = (1..(n - 1)).find(|&i| dist2(s.points[i], center) < r2) else {
+                            continue;
+                        };
                         prev_buf.clear();
                         prev_buf.extend_from_slice(&s.points);
-                        for i in 1..(n - 1) {
+                        for i in first..(n - 1) {
                             let d2 = dist2(prev_buf[i], center);
                             if d2 < r2 {
-                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_pos;
                                 let avg = scale3(add3(prev_buf[i - 1], prev_buf[i + 1]), 0.5);
                                 s.points[i] = add3(prev_buf[i], scale3(sub3(avg, prev_buf[i]), w));
                                 touched = true;
@@ -276,7 +285,7 @@ impl HairGroom {
                         for i in 1..n {
                             let d2 = dist2(s.points[i], center);
                             if d2 < r2 {
-                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_pos;
                                 let target = add3(s.points[i - 1], scale3(s.root_normal, s.rest_lengths[i - 1]));
                                 s.points[i] = add3(s.points[i], scale3(sub3(target, s.points[i]), w));
                                 touched = true;
@@ -318,7 +327,7 @@ impl HairGroom {
                         for i in 1..n {
                             let d2 = dist2(s.points[i], center);
                             if d2 < r2 {
-                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_c.clamp(0.0, 1.0);
+                                let w = smooth_falloff(d2.sqrt() * inv_r) * str_pos;
                                 s.points[i] = add3(s.points[i], scale3(sub3(center, s.points[i]), w * 0.5));
                                 touched = true;
                                 local_mod += 1;
@@ -330,12 +339,11 @@ impl HairGroom {
                         }
                     }
                     GroomBrushKind::Twist => {
-                        let axis = if len3(delta) > 1e-5 { norm3(delta) } else { [0.0, 1.0, 0.0] };
                         for i in 1..n {
                             let d2 = dist2(s.points[i], center);
                             if d2 < r2 {
                                 let w = smooth_falloff(d2.sqrt() * inv_r) * str_c;
-                                let q = quat_from_axis_angle(axis, w * 0.5);
+                                let q = quat_from_axis_angle(twist_axis, w * 0.5);
                                 s.points[i] = add3(center, quat_rotate(q, sub3(s.points[i], center)));
                                 touched = true;
                                 local_mod += 1;
@@ -470,6 +478,23 @@ impl HairGroom {
         let stiff_k = stiff * 0.15;
         let ext_acc_h = scale3(add3(gravity, wind), h);
 
+        enum FastCollider {
+            Plane { origin: [f32; 3], nrm: [f32; 3] },
+            Sphere { center: [f32; 3], r: f32, r2: f32 },
+        }
+        let fast_colliders: Vec<FastCollider> = colliders
+            .iter()
+            .filter_map(|col| match col {
+                Collider::Plane { origin, normal, .. } => Some(FastCollider::Plane { origin: *origin, nrm: norm3(*normal) }),
+                Collider::Sphere { center, radius, .. } => {
+                    let r = radius.max(1e-4) + 0.005;
+                    Some(FastCollider::Sphere { center: *center, r, r2: r * r })
+                }
+                _ => None,
+            })
+            .collect();
+        let fast_cols = &fast_colliders;
+
         let n_strands = self.strands.len();
         let s_p = self.strands.as_mut_ptr() as usize;
         parallel_for(n_strands, 64, |beg, end| unsafe {
@@ -500,26 +525,24 @@ impl HairGroom {
                     // 3. Exact inextensible XPBD Follow-The-Leader length projection!
                     s.enforce_lengths();
                     // 4. Collide every dynamic hair node against colliders.
-                    if !colliders.is_empty() {
+                    if !fast_cols.is_empty() {
                         for i in 1..n {
                             let mut p = s.points[i];
-                            for col in colliders {
-                                match col {
-                                    Collider::Plane { origin, normal, .. } => {
-                                        let nrm = norm3(*normal);
-                                        let d = dot3(sub3(p, *origin), nrm);
+                            for col in fast_cols {
+                                match *col {
+                                    FastCollider::Plane { origin, nrm } => {
+                                        let d = dot3(sub3(p, origin), nrm);
                                         if d < 0.005 { p = add3(p, scale3(nrm, 0.005 - d)); }
                                     }
-                                    Collider::Sphere { center, radius, .. } => {
-                                        let diff = sub3(p, *center);
-                                        let d = len3(diff);
-                                        let r = radius.max(1e-4) + 0.005;
-                                        if d < r {
+                                    FastCollider::Sphere { center, r, r2 } => {
+                                        let diff = sub3(p, center);
+                                        let d2 = dot3(diff, diff);
+                                        if d2 < r2 {
+                                            let d = d2.sqrt();
                                             let nrm = if d > 1e-6 { scale3(diff, 1.0 / d) } else { [0.0, 1.0, 0.0] };
-                                            p = add3(*center, scale3(nrm, r));
+                                            p = add3(center, scale3(nrm, r));
                                         }
                                     }
-                                    _ => {}
                                 }
                             }
                             s.points[i] = p;
@@ -564,7 +587,7 @@ impl HairGroom {
                 };
                 let view = norm3(sub3(camera_pos, p));
                 let mut side = cross3(tan, view);
-                if len3(side) < 1e-5 {
+                if dot3(side, side) < 1e-10 {
                     let ref_v = if tan[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
                     side = cross3(tan, ref_v);
                 }
