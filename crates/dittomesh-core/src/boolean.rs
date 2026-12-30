@@ -425,17 +425,39 @@ fn weld_tris(tris: &[Tri3]) -> (GeometryStore, Vec<[u32; 3]>) {
     let mut pts: Vec<[f64; 3]> = Vec::with_capacity(tris.len());
     let mut geom = GeometryStore::with_capacity(tris.len(), tris.len());
     let mut vertex = |geom: &mut GeometryStore, p: [f64; 3]| -> u32 {
+        let own_key = [
+            (p[0] * INV_CELL).floor() as i32,
+            (p[1] * INV_CELL).floor() as i32,
+            (p[2] * INV_CELL).floor() as i32,
+        ];
+        let mut best_id = NONE;
+        let mut best_d2 = WELD_EPS2;
+        let mut cur = heads.get(&own_key).copied().unwrap_or(NONE);
+        while cur != NONE {
+            let q = pts[cur as usize];
+            let d = sub3_f64(p, q);
+            let d2 = dot3_f64(d, d);
+            if d2 == 0.0 {
+                return cur;
+            }
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_id = cur;
+            }
+            cur = next[cur as usize];
+        }
         let base = [
             (p[0] * INV_CELL - 0.5).floor() as i32,
             (p[1] * INV_CELL - 0.5).floor() as i32,
             (p[2] * INV_CELL - 0.5).floor() as i32,
         ];
-        let mut best_id = NONE;
-        let mut best_d2 = WELD_EPS2;
         for dz in 0..=1 {
             for dy in 0..=1 {
                 for dx in 0..=1 {
                     let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                    if key == own_key {
+                        continue;
+                    }
                     let mut cur = heads.get(&key).copied().unwrap_or(NONE);
                     while cur != NONE {
                         let q = pts[cur as usize];
@@ -455,8 +477,7 @@ fn weld_tris(tris: &[Tri3]) -> (GeometryStore, Vec<[u32; 3]>) {
         }
         let id = geom.push_vertex(to_f32(p));
         pts.push(p);
-        let key = [(p[0] * INV_CELL).floor() as i32, (p[1] * INV_CELL).floor() as i32, (p[2] * INV_CELL).floor() as i32];
-        let prev = heads.insert(key, id).unwrap_or(NONE);
+        let prev = heads.insert(own_key, id).unwrap_or(NONE);
         next.push(prev);
         id
     };
@@ -508,6 +529,9 @@ fn heal_t_junctions(geom: &mut GeometryStore) {
             (c > opp).then_some((a, b))
         })
         .collect();
+    if open.is_empty() {
+        return;
+    }
 
     // Heal exact collinear T-junctions first before relaxing tolerance, so a near-miss vertex on an
     // adjacent edge can never hijack a split before the true collinear edge claims it.

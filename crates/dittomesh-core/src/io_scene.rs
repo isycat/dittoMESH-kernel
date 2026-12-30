@@ -335,16 +335,7 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     };
     let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, tri_uvs, &corner_normals) } else { Vec::new() };
     let mut uvs = if has_uvs { vec![[0.0f32; 2]; vc] } else { Vec::new() };
-    let mut tangents: Vec<[f32; 4]> = if has_uvs {
-        (0..vc)
-            .map(|v| {
-                let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
-                [t[0], t[1], t[2], 1.0]
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut tangents: Vec<[f32; 4]> = if has_uvs { vec![[0.0f32; 4]; vc] } else { Vec::new() };
     let bits = |n: [f32; 3], uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
         [n[0], n[1], n[2], uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
     };
@@ -398,6 +389,14 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
             }
         }
     }
+    if has_uvs {
+        for (v, &was_used) in used.iter().enumerate() {
+            if !was_used {
+                let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
+                tangents[v] = [t[0], t[1], t[2], 1.0];
+            }
+        }
+    }
     GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
@@ -414,12 +413,10 @@ struct SlotPart {
 impl GltfVertices {
     /// Puts the triangles of every material slot and UV tile together. A vertex between two of them is repeated.
     fn split(&mut self, places: &[Place]) -> Vec<SlotPart> {
-        let mut used = places.to_vec();
-        used.sort_unstable();
-        used.dedup();
         let place_of = |Place { slot, v, u }: Place| (slot, (u, v));
-        if used.len() < 2 {
-            let (slot, tile) = place_of(used.first().copied().unwrap_or_default());
+        let first = places.first().copied().unwrap_or_default();
+        if places.iter().all(|&p| p == first) {
+            let (slot, tile) = place_of(first);
             return vec![SlotPart { slot, tile, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
         }
         let mut order: Vec<u32> = (0..places.len() as u32).collect();
@@ -428,7 +425,7 @@ impl GltfVertices {
         let mut place = vec![NOWHERE; self.source.len()];
         let mut from: Vec<u32> = Vec::with_capacity(self.source.len());
         let mut indices = Vec::with_capacity(self.indices.len());
-        let mut parts = Vec::with_capacity(used.len());
+        let mut parts = Vec::new();
         for triangles in order.chunk_by(|&a, &b| places[a as usize] == places[b as usize]) {
             let (first_vertex, first_index) = (from.len(), indices.len());
             for v in triangles.iter().flat_map(|&t| &self.indices[t as usize * 3..t as usize * 3 + 3]) {
@@ -516,9 +513,13 @@ fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
 
 /// The material slot of every triangle.
 fn triangle_slots(mesh: &Mesh) -> Vec<u32> {
+    let tc = mesh.geom.tri_count();
     let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    if of_face.is_empty() {
+        return vec![0; tc];
+    }
     let faces = &mesh.geom.tri_to_face;
-    (0..mesh.geom.tri_count()).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
+    (0..tc).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
 }
 
 /// Bones pose a mesh from its shape at rest, which for one from a file is the shape that it came with.
@@ -1134,7 +1135,15 @@ fn usd_name(name: &str) -> String {
 }
 
 fn has_materials(mesh: &Mesh) -> bool {
-    !mesh.material_names.is_empty() || triangle_slots(mesh).iter().any(|&slot| slot > 0)
+    if !mesh.material_names.is_empty() {
+        return true;
+    }
+    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    if of_face.is_empty() {
+        return false;
+    }
+    let faces = &mesh.geom.tri_to_face;
+    (0..mesh.geom.tri_count()).any(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0) > 0)
 }
 
 /// The material slots of a mesh as USD has them.
@@ -1159,10 +1168,8 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
     while taken.contains(&scope.as_str()) { scope.push('_'); }
 
     let mut out = UsdMaterials::default();
-    let mut used = slots.clone();
-    used.sort_unstable();
-    used.dedup();
-    if let [slot] = used[..] {
+    let single_slot = slots.first().copied().filter(|&first| slots.iter().all(|&s| s == first));
+    if let Some(slot) = single_slot {
         out.on_mesh = format!("        rel material:binding = </Root/{scope}/{}>\n", names[slot as usize]);
     } else {
         use std::fmt::Write as _;
@@ -1173,13 +1180,16 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
                 bucket.push(t);
             }
         }
-        for slot in used {
-            let name = &names[slot as usize];
+        for (slot, bucket) in by_slot.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let name = &names[slot];
             let _ = write!(
                 out.on_mesh,
                 "\n        def GeomSubset \"{name}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = ["
             );
-            for (i, &t) in by_slot[slot as usize].iter().enumerate() {
+            for (i, &t) in bucket.iter().enumerate() {
                 if i > 0 {
                     out.on_mesh.push_str(", ");
                 }
