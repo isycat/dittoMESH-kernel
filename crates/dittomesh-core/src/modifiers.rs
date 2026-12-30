@@ -1213,9 +1213,11 @@ fn apply_scatter_on_surface(
     }
 
     // Area-weighted CDF over host triangles for uniform surface scattering!
-    let mut cdf = vec![0.0f32; host_tc];
     let mut total_area = 0.0f32;
-    if host_tc >= 16_384 {
+    let cdf = if host_tc >= 16_384 {
+        let mut cdf: Vec<f32> = Vec::with_capacity(host_tc);
+        // SAFETY: `f32` is `Copy`; every slot `0..host_tc` is written in `parallel_for` below.
+        unsafe { cdf.set_len(host_tc) };
         let cdf_p = cdf.as_mut_ptr() as usize;
         let g = &mesh.geom;
         crate::pool::parallel_for(host_tc, 4096, |start, end| unsafe {
@@ -1237,8 +1239,10 @@ fn apply_scatter_on_surface(
             total_area += *v;
             *v = total_area;
         }
+        cdf
     } else {
-        for (t, slot) in cdf.iter_mut().enumerate() {
+        let mut cdf = Vec::with_capacity(host_tc);
+        for t in 0..host_tc {
             let tb = t * 3;
             let a = mesh.geom.tri_indices[tb] as usize;
             let b = mesh.geom.tri_indices[tb + 1] as usize;
@@ -1249,9 +1253,10 @@ fn apply_scatter_on_surface(
             let cy = e1[2] * e2[0] - e1[0] * e2[2];
             let cz = e1[0] * e2[1] - e1[1] * e2[0];
             total_area += 0.5 * (cx * cx + cy * cy + cz * cz).sqrt();
-            *slot = total_area;
+            cdf.push(total_area);
         }
-    }
+        cdf
+    };
     if total_area <= 1e-12 {
         return;
     }

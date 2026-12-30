@@ -421,9 +421,15 @@ impl GeoNodeGraph {
                 let vc = src.geom.vertex_count();
                 let mut pc = PointCloud::default();
                 if vc >= 8192 {
-                    pc.positions = vec![[0.0; 3]; vc];
-                    pc.normals = vec![[0.0; 3]; vc];
-                    pc.rotations = vec![[0.0; 4]; vc];
+                    pc.positions = Vec::with_capacity(vc);
+                    pc.normals = Vec::with_capacity(vc);
+                    pc.rotations = Vec::with_capacity(vc);
+                    // SAFETY: `[f32; 3]` and `[f32; 4]` are `Copy`; every slot `0..vc` is written below.
+                    unsafe {
+                        pc.positions.set_len(vc);
+                        pc.normals.set_len(vc);
+                        pc.rotations.set_len(vc);
+                    }
                     pc.scales = vec![[1.0; 3]; vc];
                     let pos_p = pc.positions.as_mut_ptr() as usize;
                     let nrm_p = pc.normals.as_mut_ptr() as usize;
@@ -946,9 +952,11 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
     if tc == 0 || count == 0 {
         return pc;
     }
-    let mut cdf = vec![0.0f64; tc];
     let mut total_area = 0.0f64;
-    if tc >= 16_384 {
+    let cdf = if tc >= 16_384 {
+        let mut cdf: Vec<f64> = Vec::with_capacity(tc);
+        // SAFETY: `f64` is `Copy`; every slot `0..tc` is written in `parallel_for` below.
+        unsafe { cdf.set_len(tc) };
         let cdf_p = cdf.as_mut_ptr() as usize;
         let g = &src.geom;
         crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
@@ -969,8 +977,10 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
             total_area += *v;
             *v = total_area;
         }
+        cdf
     } else {
-        for (t, slot) in cdf.iter_mut().enumerate() {
+        let mut cdf = Vec::with_capacity(tc);
+        for t in 0..tc {
             let tb = t * 3;
             let a = src.geom.tri_indices[tb] as usize;
             let b = src.geom.tri_indices[tb + 1] as usize;
@@ -980,9 +990,10 @@ fn distribute_points_on_faces(src: &Mesh, count: u32, min_distance: f32, seed: u
             let pc_v = [src.geom.px[c], src.geom.py[c], src.geom.pz[c]];
             let cr = cross3(sub3(pb, pa), sub3(pc_v, pa));
             total_area += 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt() as f64;
-            *slot = total_area;
+            cdf.push(total_area);
         }
-    }
+        cdf
+    };
     if total_area <= 1e-12 {
         return pc;
     }

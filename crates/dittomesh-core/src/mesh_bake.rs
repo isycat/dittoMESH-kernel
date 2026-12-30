@@ -831,18 +831,25 @@ impl Cage {
         let count = high.vertex_count();
         let step = count.div_ceil(MAX_CAGE_SAMPLES).max(1);
         let samples = count.div_ceil(step);
-        let mut found = vec![(NONE, 0.0f32); samples];
+        let mut found: Vec<(u32, f32)> = Vec::with_capacity(samples);
+        // SAFETY: `(u32, f32)` is `Copy`; every slot `0..samples` is written in `parallel_for` below.
+        unsafe { found.set_len(samples) };
         let out = found.as_mut_ptr() as usize;
         parallel_for(samples, 1024, |s, e| {
+            let dst = out as *mut (u32, f32);
             for i in s..e {
                 let p = position(high, i * step);
-                let Some(hit) = index.nearest(p, Some(limit)) else { continue };
-                let c = corners(low, hit.tri);
-                let offset = sub(p, mix3(c.map(|v| position(low, v)), hit.bary));
-                let side = dot(offset, mix3(c.map(|v| up[v]), hit.bary));
-                let height = dot(offset, offset).sqrt().copysign(side);
+                let val = if let Some(hit) = index.nearest(p, Some(limit)) {
+                    let c = corners(low, hit.tri);
+                    let offset = sub(p, mix3(c.map(|v| position(low, v)), hit.bary));
+                    let side = dot(offset, mix3(c.map(|v| up[v]), hit.bary));
+                    let height = dot(offset, offset).sqrt().copysign(side);
+                    (hit.tri as u32, height)
+                } else {
+                    (NONE, 0.0f32)
+                };
                 // SAFETY: every index is written by the one call whose range holds it.
-                unsafe { *(out as *mut (u32, f32)).add(i) = (hit.tri as u32, height) };
+                unsafe { *dst.add(i) = val };
             }
         });
         for (tri, height) in found {
@@ -854,7 +861,9 @@ impl Cage {
         // From the low-poly mesh to the high-poly one: finds large high-poly faces that have no vertex nearby.
         // Parallelized across low-poly triangles with deterministic merge into `reach`.
         let low_count = low_tris.map_or_else(|| low.tri_count(), <[usize]>::len);
-        let mut tri_reach = vec![[0.0f32; 2]; low_count];
+        let mut tri_reach: Vec<[f32; 2]> = Vec::with_capacity(low_count);
+        // SAFETY: `[f32; 2]` is `Copy`; every slot `0..low_count` is written in `parallel_for` below.
+        unsafe { tri_reach.set_len(low_count) };
         let tr_out = tri_reach.as_mut_ptr() as usize;
         let up_ref = &up;
         parallel_for(low_count, 256, |s, e| {
@@ -1102,12 +1111,18 @@ fn surface_curvature(g: &GeometryStore, radius: f32) -> Vec<f32> {
 
 /// Curvature of the low-poly mesh itself, from how far each vertex stands out from its neighbours.
 fn vertex_curvature(g: &GeometryStore) -> Vec<f32> {
-    let mut out = vec![0.5f32; g.vertex_count()];
+    let vc = g.vertex_count();
+    let mut out: Vec<f32> = Vec::with_capacity(vc);
+    // SAFETY: `f32` is `Copy`; every slot `0..vc` is written in `parallel_for` below.
+    unsafe { out.set_len(vc) };
     let dst = out.as_mut_ptr() as usize;
-    parallel_for(g.vertex_count(), 2048, |s, e| {
+    parallel_for(vc, 2048, |s, e| {
+        let out_ptr = dst as *mut f32;
         for v in s..e {
             let neighbours = g.adjacency.neighbors_of(v as u32);
             if neighbours.is_empty() {
+                // SAFETY: every vertex is written by the one call whose range holds it.
+                unsafe { *out_ptr.add(v) = 0.5 };
                 continue;
             }
             let p = position(g, v);
@@ -1120,7 +1135,7 @@ fn vertex_curvature(g: &GeometryStore) -> Vec<f32> {
             let inv_n = 1.0 / neighbours.len() as f32;
             let out_by = -dot(sum, normal(g, v)) * inv_n / (length * inv_n).max(1e-5);
             // SAFETY: every vertex is written by the one call whose range holds it.
-            unsafe { *(dst as *mut f32).add(v) = (0.5 + out_by * 1.8).clamp(0.0, 1.0) };
+            unsafe { *out_ptr.add(v) = (0.5 + out_by * 1.8).clamp(0.0, 1.0) };
         }
     });
     out
@@ -1805,7 +1820,10 @@ impl RayBuffers {
         let (sums, starts) = if use_starts {
             (Vec::new(), vec![RayStart::EMPTY; start_count])
         } else {
-            (vec![[0.0; 5]; start_count], Vec::new())
+            // `sums[i]` is written for every covered texel (`tri[i] != NONE`) before any read.
+            let mut sums: Vec<RaySums> = Vec::with_capacity(start_count);
+            unsafe { sums.set_len(start_count) };
+            (sums, Vec::new())
         };
         Self { grid, sums, starts, pos, nrm }
     }

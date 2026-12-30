@@ -95,6 +95,18 @@ impl Smaller {
     }
 }
 
+/// Precomputed mip-level and 8-tap sampling weights for one triangle's constant [`Texel`] footprint.
+enum SamplePlan<'a> {
+    Full,
+    Shrunk {
+        hi: Option<&'a Smaller>,
+        lo: Option<&'a Smaller>,
+        offsets: [(f32, f32); super::texel::READINGS],
+        hi_weights: [f32; super::texel::READINGS],
+        lo_weights: [f32; super::texel::READINGS],
+    },
+}
+
 impl<'a> Sampler<'a> {
     /// `is_gray` is for planes with a single number.
     pub fn of(picture: &'a StrokePicture, is_gray: bool, gain: f32, bias: f32) -> Self {
@@ -234,28 +246,43 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    /// What a stamp of the picture shows on a texel, whose middle is at a place that counts like those of [`SizedTip::strength`].
-    /// Pixels that can't be seen don't count for the color.
-    fn stamp(&self, x: f32, y: f32, texel: &Texel) -> (V3, f32) {
-        let (u, v) = ((x + 1.0) * 0.5, (y + 1.0) * 0.5);
+    /// Precomputes the mip selection, sample offsets, and per-tap weights for one constant [`Texel`].
+    fn prepare(&self, texel: &Texel) -> SamplePlan<'_> {
         let widest = self.picture.width.max(self.picture.height) as usize;
+        if !texel.shrinks(widest) {
+            return SamplePlan::Full;
+        }
+        let smaller = self.smaller();
+        let version = texel.version_of(widest).min(smaller.len() as f32);
+        let (larger, part) = (version as usize, version.fract());
+        let hi = larger.checked_sub(1).map(|at| &smaller[at]);
+        let lo = (part > 0.0).then(|| &smaller[larger]);
+        let [right, up] = texel.places();
+        let offsets = std::array::from_fn(|k| (right[k] * 0.5, up[k] * 0.5));
+        let hi_weights = std::array::from_fn(|k| Texel::SHARES[k] * (1.0 - part));
+        let lo_weights = std::array::from_fn(|k| Texel::SHARES[k] * part);
+        SamplePlan::Shrunk { hi, lo, offsets, hi_weights, lo_weights }
+    }
+
+    /// What a stamp of the picture shows on a texel using a precomputed [`SamplePlan`].
+    #[inline]
+    fn stamp_with(&self, x: f32, y: f32, plan: &SamplePlan<'_>) -> (V3, f32) {
+        let (u, v) = ((x + 1.0) * 0.5, (y + 1.0) * 0.5);
         let mut sum = [0.0; 4];
-        if texel.shrinks(widest) {
-            let smaller = self.smaller();
-            let version = texel.version_of(widest).min(smaller.len() as f32);
-            let (larger, part) = (version as usize, version.fract());
-            let hi = larger.checked_sub(1).map(|at| &smaller[at]);
-            let lo = (part > 0.0).then(|| &smaller[larger]);
-            let [right, up] = texel.places();
-            for (k, share) in Texel::SHARES.into_iter().enumerate() {
-                let (u, v) = (u + right[k] * 0.5, v + up[k] * 0.5);
-                self.add_from(hi, u, v, share * (1.0 - part), &mut sum);
-                if let Some(lo_mip) = lo {
-                    self.add_from(Some(lo_mip), u, v, share * part, &mut sum);
+        match plan {
+            SamplePlan::Shrunk { hi, lo, offsets, hi_weights, lo_weights } => {
+                for k in 0..super::texel::READINGS {
+                    let (du, dv) = offsets[k];
+                    let (su, sv) = (u + du, v + dv);
+                    self.add_from(*hi, su, sv, hi_weights[k], &mut sum);
+                    if let Some(lo_mip) = *lo {
+                        self.add_from(Some(lo_mip), su, sv, lo_weights[k], &mut sum);
+                    }
                 }
             }
-        } else {
-            self.add_from(None, u, v, 1.0, &mut sum);
+            SamplePlan::Full => {
+                self.add_from(None, u, v, 1.0, &mut sum);
+            }
         }
         let [r, g, b, alpha] = sum;
         let color = if alpha > 0.0 {
@@ -265,6 +292,14 @@ impl<'a> Sampler<'a> {
             [0.0; 3]
         };
         (color.map(|c| c * self.gain + self.bias), alpha)
+    }
+
+    /// What a stamp of the picture shows on a texel, whose middle is at a place that counts like those of [`SizedTip::strength`].
+    /// Pixels that can't be seen don't count for the color.
+    #[cfg(test)]
+    fn stamp(&self, x: f32, y: f32, texel: &Texel) -> (V3, f32) {
+        let plan = self.prepare(texel);
+        self.stamp_with(x, y, &plan)
     }
 }
 
@@ -871,24 +906,24 @@ impl<'a> Stamper<'a> {
         // With several UDIM tiles, the stroke is on the first one.
         let size = (self.size.0 / self.udims.0, self.size.1 / self.udims.1);
         let (share, height) = (self.share, self.size.1);
-        stamp_flat(&mut Painting { stamper: self, picture }, at, tip, size, |y| share.has(y, height));
+        stamp_flat(&mut Painting { stamper: self, picture, plan: None }, at, tip, size, |y| share.has(y, height));
     }
 
     fn add_on(&mut self, at: &Stamp, tip: &TipShape, culling: Option<f32>, picture: Option<&Sampler>, triangle: &Unwrapped, (from, to): ([i32; 2], [i32; 2])) {
         let (share, height) = (self.share, self.size.1);
-        stamp_on(&mut Painting { stamper: self, picture }, at, tip, culling, triangle, (from, to), |y| share.has(y, height));
+        stamp_on(&mut Painting { stamper: self, picture, plan: None }, at, tip, culling, triangle, (from, to), |y| share.has(y, height));
     }
 
     /// Neighbouring triangles share the texels between them, so each counts once for a stamp.
     #[inline]
-    fn paint(&mut self, (x, y): (usize, usize), strength: f32, picture: Option<(&Sampler, f32, f32, &Texel)>) {
+    fn paint(&mut self, (x, y): (usize, usize), strength: f32, picture: Option<(&Sampler, f32, f32, &SamplePlan<'_>)>) {
         if strength.is_nan() || strength <= 0.0 {
             return;
         }
         let tile = (y >> SIDE_SHIFT) * self.columns + (x >> SIDE_SHIFT);
         let row = y & SIDE_MASK;
         let at = (row << SIDE_SHIFT) | (x & SIDE_MASK);
-        let (color, alpha) = picture.map_or(([0.0; 3], 1.0), |(picture, x, y, texel)| picture.stamp(x, y, texel));
+        let (color, alpha) = picture.map_or(([0.0; 3], 1.0), |(picture, x, y, plan)| picture.stamp_with(x, y, plan));
         let amount = strength * alpha;
         if amount.is_nan() || amount <= 0.0 {
             return;
@@ -923,6 +958,7 @@ impl<'a> Stamper<'a> {
 struct Painting<'s, 'a, 'p> {
     stamper: &'s mut Stamper<'a>,
     picture: Option<&'p Sampler<'p>>,
+    plan: Option<SamplePlan<'p>>,
 }
 
 impl Stamped for Painting<'_, '_, '_> {
@@ -935,7 +971,12 @@ impl Stamped for Painting<'_, '_, '_> {
 
     #[inline]
     fn paint(&mut self, _: i32, _: i32, texel: (usize, usize), strength: f32, (tip_x, tip_y, shown): (f32, f32, &Texel)) {
-        self.stamper.paint(texel, strength, self.picture.map(|picture| (picture, tip_x, tip_y, shown)));
+        if let Some(picture) = self.picture {
+            let plan = self.plan.get_or_insert_with(|| picture.prepare(shown));
+            self.stamper.paint(texel, strength, Some((picture, tip_x, tip_y, plan)));
+        } else {
+            self.stamper.paint(texel, strength, None);
+        }
     }
 }
 
