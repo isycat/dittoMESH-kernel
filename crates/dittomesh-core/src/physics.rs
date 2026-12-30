@@ -257,6 +257,11 @@ impl ClothSim {
         let alpha_bend = self.params.bend_compliance / h2;
         let wind_on = dot3(self.params.wind, self.params.wind) > 1e-8 && self.params.wind_drag > 1e-6;
         let tc = mesh.geom.tri_count();
+        let thick = self.params.thickness;
+        let fast_colliders: Vec<FastClothCollider<'_>> = colliders
+            .iter()
+            .map(|c| FastClothCollider::from_collider(c, thick))
+            .collect();
 
         for _ in 0..steps {
             // 1. Apply gravity + optional aerodynamic wind force and predict positions.
@@ -330,13 +335,19 @@ impl ClothSim {
             }
 
             // 2. Solve XPBD stretch distance constraints.
-            for &(u, v, rest) in &self.stretch_edges {
-                solve_distance_xpbd(mesh, &self.inv_mass, u as usize, v as usize, rest, alpha_stretch);
-            }
+            {
+                let geom = &mut mesh.geom;
+                let px = &mut geom.px;
+                let py = &mut geom.py;
+                let pz = &mut geom.pz;
+                for &(u, v, rest) in &self.stretch_edges {
+                    solve_distance_xpbd(px, py, pz, &self.inv_mass, u as usize, v as usize, rest, alpha_stretch);
+                }
 
-            // 3. Solve XPBD isometric bending constraints.
-            for &(u, v, rest) in &self.bend_edges {
-                solve_distance_xpbd(mesh, &self.inv_mass, u as usize, v as usize, rest, alpha_bend);
+                // 3. Solve XPBD isometric bending constraints.
+                for &(u, v, rest) in &self.bend_edges {
+                    solve_distance_xpbd(px, py, pz, &self.inv_mass, u as usize, v as usize, rest, alpha_bend);
+                }
             }
 
             // 4. Optional Soft-Body Gas Pressure / Volume Preservation constraint!
@@ -391,8 +402,8 @@ impl ClothSim {
             }
 
             // 5. Resolve collisions against all colliders (with friction).
-            if !colliders.is_empty() {
-                let thick = self.params.thickness;
+            if !fast_colliders.is_empty() {
+                let cols = &fast_colliders;
                 if vc >= 2048 {
                     let px_p = mesh.geom.px.as_mut_ptr() as usize;
                     let py_p = mesh.geom.py.as_mut_ptr() as usize;
@@ -409,12 +420,12 @@ impl ClothSim {
                             }
                             let mut p = [*px_ptr.add(i), *py_ptr.add(i), *pz_ptr.add(i)];
                             let prev = prev_p[i];
-                            for col in colliders {
-                                if let Some((pushed, n, fric)) = collide_point(col, prev, p, thick) {
+                            for col in cols {
+                                if let Some((pushed, n, one_minus_fric)) = collide_point_fast(col, prev, p) {
                                     let disp = sub3(pushed, prev);
                                     let vn = dot3(disp, n);
                                     let vt = sub3(disp, scale3(n, vn));
-                                    p = add3(prev, add3(scale3(n, vn), scale3(vt, 1.0 - fric.clamp(0.0, 1.0))));
+                                    p = add3(prev, add3(scale3(n, vn), scale3(vt, one_minus_fric)));
                                 }
                             }
                             *px_ptr.add(i) = p[0];
@@ -429,13 +440,13 @@ impl ClothSim {
                         }
                         let mut p = [mesh.geom.px[i], mesh.geom.py[i], mesh.geom.pz[i]];
                         let prev = self.prev_pos[i];
-                        for col in colliders {
-                            if let Some((pushed, n, fric)) = collide_point(col, prev, p, thick) {
+                        for col in cols {
+                            if let Some((pushed, n, one_minus_fric)) = collide_point_fast(col, prev, p) {
                                 // Tangential friction pulls displacement along contact plane back toward prev.
                                 let disp = sub3(pushed, prev);
                                 let vn = dot3(disp, n);
                                 let vt = sub3(disp, scale3(n, vn));
-                                p = add3(prev, add3(scale3(n, vn), scale3(vt, 1.0 - fric.clamp(0.0, 1.0))));
+                                p = add3(prev, add3(scale3(n, vn), scale3(vt, one_minus_fric)));
                             }
                         }
                         mesh.geom.px[i] = p[0];
@@ -535,7 +546,9 @@ impl ClothSim {
 
 #[inline]
 fn solve_distance_xpbd(
-    mesh: &mut Mesh,
+    px: &mut [f32],
+    py: &mut [f32],
+    pz: &mut [f32],
     inv_mass: &[f32],
     u: usize,
     v: usize,
@@ -548,56 +561,117 @@ fn solve_distance_xpbd(
     if w_sum <= 1e-12 {
         return;
     }
-    let dx = mesh.geom.px[u] - mesh.geom.px[v];
-    let dy = mesh.geom.py[u] - mesh.geom.py[v];
-    let dz = mesh.geom.pz[u] - mesh.geom.pz[v];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if dist < 1e-7 {
+    let dx = px[u] - px[v];
+    let dy = py[u] - py[v];
+    let dz = pz[u] - pz[v];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if d2 < 1e-14 {
         return;
     }
+    let dist = d2.sqrt();
     let c = dist - rest;
     let corr = -c / ((w_sum + alpha) * dist);
     if wu > 0.0 {
         let su = corr * wu;
-        mesh.geom.px[u] += dx * su;
-        mesh.geom.py[u] += dy * su;
-        mesh.geom.pz[u] += dz * su;
+        px[u] += dx * su;
+        py[u] += dy * su;
+        pz[u] += dz * su;
     }
     if wv > 0.0 {
         let sv = corr * wv;
-        mesh.geom.px[v] -= dx * sv;
-        mesh.geom.py[v] -= dy * sv;
-        mesh.geom.pz[v] -= dz * sv;
+        px[v] -= dx * sv;
+        py[v] -= dy * sv;
+        pz[v] -= dz * sv;
     }
 }
 
-fn collide_point(col: &Collider, prev: [f32; 3], p: [f32; 3], thick: f32) -> Option<([f32; 3], [f32; 3], f32)> {
+enum FastClothCollider<'a> {
+    Plane {
+        origin: [f32; 3],
+        normal: [f32; 3],
+        thick: f32,
+        one_minus_fric: f32,
+    },
+    Sphere {
+        center: [f32; 3],
+        r: f32,
+        r2: f32,
+        one_minus_fric: f32,
+    },
+    AabbBox {
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        one_minus_fric: f32,
+    },
+    StaticMesh {
+        bvh: &'a RayBvh,
+        geom: &'a GeometryStore,
+        eff_thick: f32,
+        one_minus_fric: f32,
+    },
+}
+
+impl<'a> FastClothCollider<'a> {
+    fn from_collider(col: &'a Collider, thick: f32) -> Self {
+        match col {
+            Collider::Plane { origin, normal, friction } => {
+                let n2 = dot3(*normal, *normal);
+                let n = if (n2 - 1.0).abs() <= 1e-5 { *normal } else { norm3(*normal) };
+                Self::Plane {
+                    origin: *origin,
+                    normal: n,
+                    thick,
+                    one_minus_fric: 1.0 - friction.clamp(0.0, 1.0),
+                }
+            }
+            Collider::Sphere { center, radius, friction } => {
+                let r = radius.max(1e-4) + thick;
+                Self::Sphere {
+                    center: *center,
+                    r,
+                    r2: r * r,
+                    one_minus_fric: 1.0 - friction.clamp(0.0, 1.0),
+                }
+            }
+            Collider::AabbBox { min, max, friction } => Self::AabbBox {
+                bmin: [min[0] - thick, min[1] - thick, min[2] - thick],
+                bmax: [max[0] + thick, max[1] + thick, max[2] + thick],
+                one_minus_fric: 1.0 - friction.clamp(0.0, 1.0),
+            },
+            Collider::StaticMesh { bvh, geom, thickness, friction } => Self::StaticMesh {
+                bvh,
+                geom,
+                eff_thick: thick + *thickness,
+                one_minus_fric: 1.0 - friction.clamp(0.0, 1.0),
+            },
+        }
+    }
+}
+
+#[inline]
+fn collide_point_fast(col: &FastClothCollider<'_>, prev: [f32; 3], p: [f32; 3]) -> Option<([f32; 3], [f32; 3], f32)> {
     match col {
-        Collider::Plane { origin, normal, friction } => {
-            let n2 = dot3(*normal, *normal);
-            let n = if (n2 - 1.0).abs() <= 1e-5 { *normal } else { norm3(*normal) };
+        FastClothCollider::Plane { origin, normal, thick, one_minus_fric } => {
+            let n = *normal;
             let d = dot3(sub3(p, *origin), n);
-            if d < thick {
-                Some((add3(p, scale3(n, thick - d)), n, *friction))
+            if d < *thick {
+                Some((add3(p, scale3(n, *thick - d)), n, *one_minus_fric))
             } else {
                 None
             }
         }
-        Collider::Sphere { center, radius, friction } => {
-            let r = radius.max(1e-4) + thick;
+        FastClothCollider::Sphere { center, r, r2, one_minus_fric } => {
             let diff = sub3(p, *center);
             let d2 = dot3(diff, diff);
-            if d2 < r * r {
+            if d2 < *r2 {
                 let d = d2.sqrt();
                 let n = if d > 1e-6 { scale3(diff, 1.0 / d) } else { [0.0, 1.0, 0.0] };
-                Some((add3(*center, scale3(n, r)), n, *friction))
+                Some((add3(*center, scale3(n, *r)), n, *one_minus_fric))
             } else {
                 None
             }
         }
-        Collider::AabbBox { min, max, friction } => {
-            let bmin = [min[0] - thick, min[1] - thick, min[2] - thick];
-            let bmax = [max[0] + thick, max[1] + thick, max[2] + thick];
+        FastClothCollider::AabbBox { bmin, bmax, one_minus_fric } => {
             if p[0] > bmin[0] && p[0] < bmax[0] && p[1] > bmin[1] && p[1] < bmax[1] && p[2] > bmin[2] && p[2] < bmax[2] {
                 // Push out along shallowest axis.
                 let dists = [
@@ -625,19 +699,18 @@ fn collide_point(col: &Collider, prev: [f32; 3], p: [f32; 3], thick: f32) -> Opt
                     4 => { out[2] = bmin[2]; [0.0, 0.0, -1.0] }
                     _ => { out[2] = bmax[2]; [0.0, 0.0, 1.0] }
                 };
-                Some((out, n, *friction))
+                Some((out, n, *one_minus_fric))
             } else {
                 None
             }
         }
-        Collider::StaticMesh { bvh, geom, thickness, friction } => {
-            let eff_thick = thick + *thickness;
+        FastClothCollider::StaticMesh { bvh, geom, eff_thick, one_minus_fric } => {
             let move_v = sub3(p, prev);
             let move_len_sq = dot3(move_v, move_v);
             if move_len_sq > 1e-12 {
                 let move_len = move_len_sq.sqrt();
                 let dir = scale3(move_v, 1.0 / move_len);
-                if let Some(hit) = bvh.raycast(geom, prev, dir, move_len + eff_thick) {
+                if let Some(hit) = bvh.raycast(geom, prev, dir, move_len + *eff_thick) {
                     let ti = hit.tri_index as usize;
                     if ti < geom.tri_count() {
                         let a = geom.tri_indices[ti * 3] as usize;
@@ -649,7 +722,7 @@ fn collide_point(col: &Collider, prev: [f32; 3], p: [f32; 3], thick: f32) -> Opt
                         let n = norm3(cross3(sub3(vb, va), sub3(vc_p, va)));
                         let n_out = if dot3(n, dir) > 0.0 { scale3(n, -1.0) } else { n };
                         let hit_p = add3(prev, scale3(dir, hit.t));
-                        return Some((add3(hit_p, scale3(n_out, eff_thick)), n_out, *friction));
+                        return Some((add3(hit_p, scale3(n_out, *eff_thick)), n_out, *one_minus_fric));
                     }
                 }
             }
@@ -883,6 +956,13 @@ impl RigidBodyWorld {
             })
             .collect();
         let grav_h = scale3(self.gravity, h);
+        let plane_normals: Vec<[f32; 3]> = colliders
+            .iter()
+            .map(|col| match col {
+                Collider::Plane { normal, .. } => norm3(*normal),
+                _ => [0.0; 3],
+            })
+            .collect();
 
         for _ in 0..steps {
             // 1. Symplectic Euler velocity integration.
@@ -1024,7 +1104,7 @@ impl RigidBodyWorld {
             if !colliders.is_empty() {
                 for bi in 0..n_bodies {
                     if self.bodies[bi].inv_mass <= 0.0 { continue; }
-                    for col in colliders {
+                    for (ci, col) in colliders.iter().enumerate() {
                         match col {
                             Collider::StaticMesh { bvh, geom, thickness, friction } => {
                                 let eff_r = match self.bodies[bi].shape {
@@ -1082,8 +1162,8 @@ impl RigidBodyWorld {
                                     resolve_static_contact(&mut self.bodies[bi], best_q, n, eff_r - d, *friction);
                                 }
                             }
-                            Collider::Plane { origin, normal, friction } => {
-                                let n = norm3(*normal);
+                            Collider::Plane { origin, friction, .. } => {
+                                let n = plane_normals[ci];
                                 let eff_r = match self.bodies[bi].shape {
                                     RigidShape::Sphere { radius } => radius,
                                     RigidShape::Box { half_extents } => {

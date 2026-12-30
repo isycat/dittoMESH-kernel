@@ -214,8 +214,9 @@ impl VertEdgeCsr {
         let vc = topo.vert_count;
         let ec = topo.edge_v0.len();
         let mut deg = vec![0u32; vc + 2];
-        for e in 0..ec {
-            if !topo.edge_alive.get(e) { continue; }
+        for e_u32 in topo.edge_alive.iter_ones() {
+            let e = e_u32 as usize;
+            if e >= ec { break; }
             let v0 = topo.edge_v0[e] as usize;
             let v1 = topo.edge_v1[e] as usize;
             if v0 < vc { deg[v0 + 2] += 1; }
@@ -225,19 +226,20 @@ impl VertEdgeCsr {
             deg[i] += deg[i - 1];
         }
         let mut edges = vec![0u32; deg[vc + 1] as usize];
-        for e in 0..ec {
-            if !topo.edge_alive.get(e) { continue; }
+        for e_u32 in topo.edge_alive.iter_ones() {
+            let e = e_u32 as usize;
+            if e >= ec { break; }
             let v0 = topo.edge_v0[e] as usize;
             let v1 = topo.edge_v1[e] as usize;
             if v0 < vc {
                 let p = deg[v0 + 1] as usize;
                 deg[v0 + 1] = p as u32 + 1;
-                edges[p] = e as u32;
+                edges[p] = e_u32;
             }
             if v1 < vc {
                 let p = deg[v1 + 1] as usize;
                 deg[v1 + 1] = p as u32 + 1;
-                edges[p] = e as u32;
+                edges[p] = e_u32;
             }
         }
         Self { offsets: deg, edges }
@@ -615,9 +617,13 @@ pub fn convert_selection(
     match (from, to) {
         (SelectionDomain::Vertex, SelectionDomain::Edge) => {
             attrs.edge_select.clear_all();
+            if attrs.vert_select.count_ones() == 0 {
+                return 0;
+            }
             let mut cnt = 0u32;
-            for e in 0..ec {
-                if !topo.edge_alive.get(e) { continue; }
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
                 let s0 = attrs.vert_select.get(topo.edge_v0[e] as usize);
                 let s1 = attrs.vert_select.get(topo.edge_v1[e] as usize);
                 let hit = match mode {
@@ -634,9 +640,13 @@ pub fn convert_selection(
         }
         (SelectionDomain::Vertex, SelectionDomain::Face) => {
             attrs.face_select.clear_all();
+            if attrs.vert_select.count_ones() == 0 {
+                return 0;
+            }
             let mut cnt = 0u32;
-            for f in 0..fc {
-                if !topo.face_alive.get(f) { continue; }
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
                 let mut all_sel = true;
                 let mut any_sel = false;
                 for_each_face_he(topo, f, |he| {
@@ -669,9 +679,13 @@ pub fn convert_selection(
         }
         (SelectionDomain::Edge, SelectionDomain::Face) => {
             attrs.face_select.clear_all();
+            if attrs.edge_select.count_ones() == 0 {
+                return 0;
+            }
             let mut cnt = 0u32;
-            for f in 0..fc {
-                if !topo.face_alive.get(f) { continue; }
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
                 let mut all_sel = true;
                 let mut any_sel = false;
                 for_each_face_he(topo, f, |he| {
@@ -736,26 +750,32 @@ pub fn convert_selection(
 /// **Select Boundary Loop / Rim**: selects every edge on the outer perimeter of the currently selected face region!
 pub fn select_region_boundary_loop(topo: &HalfEdgeMesh, attrs: &mut AttributeStore) -> u32 {
     ensure_select_bitsets(topo, attrs);
+    attrs.edge_select.clear_all();
+    let sel_faces = attrs.face_select.count_ones();
+    if sel_faces == 0 {
+        return 0;
+    }
     let ec = topo.edge_v0.len();
     let mut sel_adj = vec![0u8; ec];
+    let mut touched_edges = Vec::with_capacity((sel_faces * 4).min(ec));
     for f in attrs.face_select.iter_ones() {
         let fu = f as usize;
         if fu < topo.face_first_he.len() && topo.face_alive.get(fu) {
             for_each_face_he(topo, fu, |he| {
                 let e = topo.he_edge[he as usize] as usize;
                 if e < ec {
-                    sel_adj[e] = sel_adj[e].saturating_add(1);
+                    let prev = sel_adj[e];
+                    if prev == 0 {
+                        touched_edges.push(e);
+                    }
+                    sel_adj[e] = prev.saturating_add(1);
                 }
             });
         }
     }
-    attrs.edge_select.clear_all();
     let mut cnt = 0u32;
-    for e in 0..ec {
-        if sel_adj[e] == 0 { continue; }
-        let fc = edge_face_count(topo, e) as u8;
-        // Boundary rim of selected region: either mesh boundary (fc == 1) OR borders an unselected face (sel_adj < fc)!
-        if sel_adj[e] == 1 && (fc <= 1 || sel_adj[e] < fc) {
+    for e in touched_edges {
+        if sel_adj[e] == 1 {
             attrs.edge_select.set(e, true);
             cnt += 1;
         }
@@ -1549,12 +1569,18 @@ pub fn select_shortest_path_face(
 /// **Select More (`Ctrl++`)** across Vertex, Edge, OR Face domains!
 pub fn select_more(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: SelectionDomain, face_step: bool) -> u32 {
     ensure_select_bitsets(topo, attrs);
+    let ec = topo.edge_v0.len();
+    let fc = topo.face_first_he.len();
     match domain {
         SelectionDomain::Vertex => {
+            if attrs.vert_select.count_ones() == 0 {
+                return 0;
+            }
             let mut next = attrs.vert_select.clone();
             if face_step {
-                for f in 0..topo.face_first_he.len() {
-                    if !topo.face_alive.get(f) { continue; }
+                for f_u32 in topo.face_alive.iter_ones() {
+                    let f = f_u32 as usize;
+                    if f >= fc { break; }
                     let mut any = false;
                     for_each_face_he(topo, f, |he| { any |= attrs.vert_select.get(topo.he_origin[he as usize] as usize); });
                     if any {
@@ -1562,8 +1588,9 @@ pub fn select_more(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
                     }
                 }
             } else {
-                for e in 0..topo.edge_v0.len() {
-                    if !topo.edge_alive.get(e) { continue; }
+                for e_u32 in topo.edge_alive.iter_ones() {
+                    let e = e_u32 as usize;
+                    if e >= ec { break; }
                     let (a, b) = (topo.edge_v0[e] as usize, topo.edge_v1[e] as usize);
                     if attrs.vert_select.get(a) || attrs.vert_select.get(b) {
                         next.set(a, true);
@@ -1575,16 +1602,20 @@ pub fn select_more(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
+            if attrs.edge_select.count_ones() == 0 {
+                return 0;
+            }
             let mut touched_v = BitSet::new(topo.vert_count);
             for e in attrs.edge_select.iter_ones() {
                 let eu = e as usize;
-                if eu < topo.edge_v0.len() && topo.edge_alive.get(eu) {
+                if eu < ec && topo.edge_alive.get(eu) {
                     touched_v.set(topo.edge_v0[eu] as usize, true);
                     touched_v.set(topo.edge_v1[eu] as usize, true);
                 }
             }
-            for e in 0..topo.edge_v0.len() {
-                if !topo.edge_alive.get(e) { continue; }
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
                 if touched_v.get(topo.edge_v0[e] as usize) || touched_v.get(topo.edge_v1[e] as usize) {
                     attrs.edge_select.set(e, true);
                 }
@@ -1592,14 +1623,19 @@ pub fn select_more(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
+            if attrs.face_select.count_ones() == 0 {
+                return 0;
+            }
             let mut next = attrs.face_select.clone();
             if face_step {
                 let mut touched_v = BitSet::new(topo.vert_count);
                 for f in attrs.face_select.iter_ones() {
                     for_each_face_he(topo, f as usize, |he| { touched_v.set(topo.he_origin[he as usize] as usize, true); });
                 }
-                for f in 0..topo.face_first_he.len() {
-                    if !topo.face_alive.get(f) || next.get(f) { continue; }
+                for f_u32 in topo.face_alive.iter_ones() {
+                    let f = f_u32 as usize;
+                    if f >= fc { break; }
+                    if next.get(f) { continue; }
                     let mut hit = false;
                     for_each_face_he(topo, f, |he| { hit |= touched_v.get(topo.he_origin[he as usize] as usize); });
                     if hit { next.set(f, true); }
@@ -1621,12 +1657,18 @@ pub fn select_more(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
 /// **Select Less (`Ctrl+-`)** across Vertex, Edge, OR Face domains!
 pub fn select_less(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: SelectionDomain, face_step: bool) -> u32 {
     ensure_select_bitsets(topo, attrs);
+    let ec = topo.edge_v0.len();
+    let fc = topo.face_first_he.len();
     match domain {
         SelectionDomain::Vertex => {
+            if attrs.vert_select.count_ones() == 0 {
+                return 0;
+            }
             let mut next = attrs.vert_select.clone();
             if face_step {
-                for f in 0..topo.face_first_he.len() {
-                    if !topo.face_alive.get(f) { continue; }
+                for f_u32 in topo.face_alive.iter_ones() {
+                    let f = f_u32 as usize;
+                    if f >= fc { break; }
                     let mut all_sel = true;
                     for_each_face_he(topo, f, |he| {
                         if !attrs.vert_select.get(topo.he_origin[he as usize] as usize) {
@@ -1638,8 +1680,9 @@ pub fn select_less(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
                     }
                 }
             } else {
-                for e in 0..topo.edge_v0.len() {
-                    if !topo.edge_alive.get(e) { continue; }
+                for e_u32 in topo.edge_alive.iter_ones() {
+                    let e = e_u32 as usize;
+                    if e >= ec { break; }
                     let (a, b) = (topo.edge_v0[e] as usize, topo.edge_v1[e] as usize);
                     if attrs.vert_select.get(a) ^ attrs.vert_select.get(b) {
                         next.set(a, false);
@@ -1651,9 +1694,13 @@ pub fn select_less(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
+            if attrs.edge_select.count_ones() == 0 {
+                return 0;
+            }
             let mut border_v = BitSet::new(topo.vert_count);
-            for e in 0..topo.edge_v0.len() {
-                if !topo.edge_alive.get(e) { continue; }
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
                 if !attrs.edge_select.get(e) {
                     border_v.set(topo.edge_v0[e] as usize, true);
                     border_v.set(topo.edge_v1[e] as usize, true);
@@ -1670,11 +1717,16 @@ pub fn select_less(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Sele
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
+            if attrs.face_select.count_ones() == 0 {
+                return 0;
+            }
             let mut next = attrs.face_select.clone();
             if face_step {
                 let mut unsel_v = BitSet::new(topo.vert_count);
-                for f in 0..topo.face_first_he.len() {
-                    if topo.face_alive.get(f) && !attrs.face_select.get(f) {
+                for f_u32 in topo.face_alive.iter_ones() {
+                    let f = f_u32 as usize;
+                    if f >= fc { break; }
+                    if !attrs.face_select.get(f) {
                         for_each_face_he(topo, f, |he| { unsel_v.set(topo.he_origin[he as usize] as usize, true); });
                     }
                 }
@@ -1798,22 +1850,31 @@ pub fn select_random(topo: &HalfEdgeMesh, attrs: &mut AttributeStore, domain: Se
     match domain {
         SelectionDomain::Vertex => {
             attrs.vert_select.clear_all();
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) && hash(v as u32) <= thresh { attrs.vert_select.set(v, true); }
+            let vc = topo.vert_count;
+            for v_u32 in topo.vert_alive.iter_ones() {
+                let v = v_u32 as usize;
+                if v >= vc { break; }
+                if hash(v_u32) <= thresh { attrs.vert_select.set(v, true); }
             }
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
             attrs.edge_select.clear_all();
-            for e in 0..topo.edge_v0.len() {
-                if topo.edge_alive.get(e) && hash(e as u32) <= thresh { attrs.edge_select.set(e, true); }
+            let ec = topo.edge_v0.len();
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
+                if hash(e_u32) <= thresh { attrs.edge_select.set(e, true); }
             }
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
             attrs.face_select.clear_all();
-            for f in 0..topo.face_first_he.len() {
-                if topo.face_alive.get(f) && hash(f as u32) <= thresh { attrs.face_select.set(f, true); }
+            let fc = topo.face_first_he.len();
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
+                if hash(f_u32) <= thresh { attrs.face_select.set(f, true); }
             }
             attrs.face_select.count_ones() as u32
         }
@@ -2463,13 +2524,16 @@ pub fn select_by_trait(
     param: f32,
 ) -> u32 {
     ensure_select_bitsets(topo, attrs);
+    let vc = topo.vert_count;
     let ec = topo.edge_v0.len();
     let fc = topo.face_first_he.len();
     match kind {
         SelectTraitKind::NonManifold => {
             attrs.edge_select.clear_all();
-            for e in 0..ec {
-                if topo.edge_alive.get(e) && edge_face_count_capped(topo, e, 3) != 2 {
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
+                if edge_face_count_capped(topo, e, 3) != 2 {
                     attrs.edge_select.set(e, true);
                 }
             }
@@ -2477,8 +2541,10 @@ pub fn select_by_trait(
         }
         SelectTraitKind::BoundaryRim => {
             attrs.edge_select.clear_all();
-            for e in 0..ec {
-                if topo.edge_alive.get(e) && edge_face_count_capped(topo, e, 2) == 1 {
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
+                if edge_face_count_capped(topo, e, 2) == 1 {
                     attrs.edge_select.set(e, true);
                 }
             }
@@ -2486,8 +2552,10 @@ pub fn select_by_trait(
         }
         SelectTraitKind::Loose => {
             attrs.vert_select.clear_all();
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) && topo.vert_he[v] == NONE {
+            for v_u32 in topo.vert_alive.iter_ones() {
+                let v = v_u32 as usize;
+                if v >= vc { break; }
+                if topo.vert_he[v] == NONE {
                     attrs.vert_select.set(v, true);
                 }
             }
@@ -2495,8 +2563,9 @@ pub fn select_by_trait(
         }
         SelectTraitKind::InteriorFaces => {
             attrs.face_select.clear_all();
-            for f in 0..fc {
-                if !topo.face_alive.get(f) { continue; }
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
                 let start = topo.face_first_he[f];
                 if start == NONE { continue; }
                 let mut all_ge3 = true;
@@ -2521,12 +2590,12 @@ pub fn select_by_trait(
             let min_val = (param.round() as usize).max(3);
             let csr = VertEdgeCsr::build(topo);
             attrs.vert_select.clear_all();
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) {
-                    let deg = csr.edges_of(v as u32).len();
-                    if deg != 4 && deg >= min_val {
-                        attrs.vert_select.set(v, true);
-                    }
+            for v_u32 in topo.vert_alive.iter_ones() {
+                let v = v_u32 as usize;
+                if v >= vc { break; }
+                let deg = csr.edges_of(v_u32).len();
+                if deg != 4 && deg >= min_val {
+                    attrs.vert_select.set(v, true);
                 }
             }
             attrs.vert_select.count_ones() as u32
@@ -2536,7 +2605,9 @@ pub fn select_by_trait(
             let cos_lim = ang.cos();
             let face_normals = precompute_face_normals(geom, topo);
             attrs.edge_select.clear_all();
-            for e in 0..ec {
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
                 if let Some((f0, f1)) = edge_exact_two_faces(topo, e) {
                     let n0 = face_normals[f0];
                     let n1 = face_normals[f1];
@@ -2559,8 +2630,9 @@ pub fn select_by_trait(
         }
         SelectTraitKind::Ngons | SelectTraitKind::Tris | SelectTraitKind::Quads => {
             attrs.face_select.clear_all();
-            for f in 0..fc {
-                if !topo.face_alive.get(f) { continue; }
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
                 let n = topo.face_vert_count[f];
                 let hit = match kind {
                     SelectTraitKind::Tris => n == 3,
@@ -2579,8 +2651,9 @@ pub fn select_by_trait(
                 Some(AttrColumn::Vec4(w)) => Some(w.as_slice()),
                 _ => None,
             };
-            for v in 0..topo.vert_count {
-                if !topo.vert_alive.get(v) { continue; }
+            for v_u32 in topo.vert_alive.iter_ones() {
+                let v = v_u32 as usize;
+                if v >= vc { break; }
                 let sum: f32 = weights.and_then(|w| w.get(v)).map(|w| w.iter().sum()).unwrap_or(0.0);
                 if sum <= 1e-6 {
                     attrs.vert_select.set(v, true);
