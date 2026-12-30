@@ -416,10 +416,15 @@ impl Mesh {
 fn mark_joined_edges(marks: &mut [bool], links: &CornerEdges, triangles: &[u32], uvs: &[[f32; 2]]) {
     for c in 0..marks.len() {
         let first = links.first_use[c] as usize;
-        marks[first] |= marks[c] && links.joined(triangles, uvs, c);
+        if first != c && marks[c] && !marks[first] && links.joined(triangles, uvs, c) {
+            marks[first] = true;
+        }
     }
     for c in 0..marks.len() {
-        marks[c] |= marks[links.first_use[c] as usize] && links.joined(triangles, uvs, c);
+        let first = links.first_use[c] as usize;
+        if first != c && !marks[c] && marks[first] && links.joined(triangles, uvs, c) {
+            marks[c] = true;
+        }
     }
 }
 

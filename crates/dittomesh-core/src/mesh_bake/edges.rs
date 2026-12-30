@@ -161,9 +161,10 @@ impl Bake<'_> {
         let g = &self.low.geom;
         let has_edge = |n: usize| edges & (1 << n) != 0;
         let rays = rays.filter(|_| outputs.iter().enumerate().any(|(n, (kind, _))| has_edge(n) && is_from_rays(*kind)));
+        let mut neighborhood = AroundCache::new(self.texels, i);
         // Where rays miss the high-poly mesh a sample reads the low-poly one, which must not mix with what was hit.
         let samples = SAMPLES.map(|at| {
-            let (tri, weight) = self.texels.around_xy(g, i, x, y, at)?;
+            let (tri, weight) = neighborhood.sample(self.texels, g, i, x, y, at)?;
             let c = corners(g, tri);
             let pos = mix3(c.map(|v| position(g, v)), weight);
             let high = self.high.for_tri(tri);
@@ -245,47 +246,107 @@ fn is_from_rays(kind: MeshMapKind) -> bool {
     matches!(kind, MeshMapKind::AmbientOcclusion | MeshMapKind::Thickness | MeshMapKind::BentNormal)
 }
 
-impl Texels {
-    /// The triangle and weights at `offset` texels from the centre of texel `i`: in its own triangle or one of its
-    /// neighbours', as long as that lies next to it on the surface too and not only in the UVs.
-    fn around_xy(&self, low: &GeometryStore, i: usize, x: usize, y: usize, offset: [f32; 2]) -> Option<(usize, V3)> {
-        let own = self.tri[i] as usize;
-        let at = [x as f32 + 0.5 + offset[0], y as f32 + 0.5 + offset[1]];
-        if let Some(weight) = self.weights(own, at) {
-            return Some((own, weight));
+#[derive(Clone, Copy)]
+struct TriWeights {
+    p2: [f32; 2],
+    a00: f32,
+    a01: f32,
+    a10: f32,
+    a11: f32,
+    inv_area: f32,
+}
+
+impl TriWeights {
+    #[inline(always)]
+    fn new(uv: &[[f32; 2]; 3]) -> Self {
+        let [p0, p1, p2] = *uv;
+        let a00 = p1[1] - p2[1];
+        let a01 = p2[0] - p1[0];
+        let a10 = p2[1] - p0[1];
+        let a11 = p0[0] - p2[0];
+        let inv_area = 1.0 / (a00 * a11 + a01 * (p0[1] - p2[1]));
+        Self { p2, a00, a01, a10, a11, inv_area }
+    }
+
+    #[inline(always)]
+    fn eval(&self, at: [f32; 2]) -> Option<V3> {
+        let (fx, fy) = (at[0] - self.p2[0], at[1] - self.p2[1]);
+        let l0 = (self.a00 * fx + self.a01 * fy) * self.inv_area;
+        let l1 = (self.a10 * fx + self.a11 * fy) * self.inv_area;
+        let l2 = 1.0 - l0 - l1;
+        (l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4).then_some([l0, l1, l2])
+    }
+}
+
+/// Reuses the centre triangle's barycentric matrix, 3D centre position, and deduplicated 3x3 neighbour
+/// triangles across all 8 edge-smoothing samples of one texel.
+struct AroundCache {
+    own: usize,
+    own_w: TriWeights,
+    fallback_ready: bool,
+    centre: Option<V3>,
+    own_size: f32,
+    neighbors: [(usize, TriWeights); 8],
+    neighbor_count: usize,
+}
+
+impl AroundCache {
+    #[inline(always)]
+    fn new(texels: &Texels, i: usize) -> Self {
+        let own = texels.tri[i] as usize;
+        let own_w = TriWeights::new(&texels.uv[own]);
+        Self {
+            own,
+            own_w,
+            fallback_ready: false,
+            centre: None,
+            own_size: texels.size[own],
+            neighbors: [(0, own_w); 8],
+            neighbor_count: 0,
         }
-        let place = |tri: usize, w: V3| mix3(corners(low, tri).map(|v| position(low, v)), w);
-        let (_, centre) = self.at(i)?;
-        let centre = place(own, centre);
-        let own_size = self.size[own];
-        let mut last = own;
-        for ny in y.saturating_sub(1)..=(y + 1).min(self.height - 1) {
-            let row = ny * self.width;
-            for nx in x.saturating_sub(1)..=(x + 1).min(self.width - 1) {
-                let tri = self.tri[row + nx];
-                if tri == NONE || tri as usize == own || tri as usize == last {
+    }
+
+    fn init_fallback(&mut self, texels: &Texels, low: &GeometryStore, i: usize, x: usize, y: usize) {
+        self.fallback_ready = true;
+        let Some((_, c_w)) = texels.at(i) else { return };
+        self.centre = Some(mix3(corners(low, self.own).map(|v| position(low, v)), c_w));
+        for ny in y.saturating_sub(1)..=(y + 1).min(texels.height - 1) {
+            let row = ny * texels.width;
+            for nx in x.saturating_sub(1)..=(x + 1).min(texels.width - 1) {
+                let tri = texels.tri[row + nx];
+                if tri == NONE || tri as usize == self.own {
                     continue;
                 }
-                last = tri as usize;
-                let Some(weight) = self.weights(last, at) else { continue };
-                let step = sub(place(last, weight), centre);
-                let max_step = 4.0 * own_size.max(self.size[last]);
-                if dot(step, step) <= max_step * max_step {
-                    return Some((last, weight));
+                let t = tri as usize;
+                if self.neighbors[..self.neighbor_count].iter().any(|&(prev, _)| prev == t) {
+                    continue;
                 }
+                self.neighbors[self.neighbor_count] = (t, TriWeights::new(&texels.uv[t]));
+                self.neighbor_count += 1;
+            }
+        }
+    }
+
+    /// The triangle and weights at `offset` texels from the centre of texel `i`: in its own triangle or one of its
+    /// neighbours', as long as that lies next to it on the surface too and not only in the UVs.
+    fn sample(&mut self, texels: &Texels, low: &GeometryStore, i: usize, x: usize, y: usize, offset: [f32; 2]) -> Option<(usize, V3)> {
+        let at = [x as f32 + 0.5 + offset[0], y as f32 + 0.5 + offset[1]];
+        if let Some(weight) = self.own_w.eval(at) {
+            return Some((self.own, weight));
+        }
+        if !self.fallback_ready {
+            self.init_fallback(texels, low, i, x, y);
+        }
+        let centre = self.centre?;
+        for &(tri, ref tw) in &self.neighbors[..self.neighbor_count] {
+            let Some(weight) = tw.eval(at) else { continue };
+            let p = mix3(corners(low, tri).map(|v| position(low, v)), weight);
+            let step = sub(p, centre);
+            let max_step = 4.0 * self.own_size.max(texels.size[tri]);
+            if dot(step, step) <= max_step * max_step {
+                return Some((tri, weight));
             }
         }
         None
-    }
-
-    /// The weights of a point of the atlas in a triangle, or `None` outside it.
-    fn weights(&self, tri: usize, at: [f32; 2]) -> Option<V3> {
-        let [p0, p1, p2] = self.uv[tri];
-        let inv_area = 1.0 / ((p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]));
-        let (fx, fy) = (at[0] - p2[0], at[1] - p2[1]);
-        let l0 = ((p1[1] - p2[1]) * fx + (p2[0] - p1[0]) * fy) * inv_area;
-        let l1 = ((p2[1] - p0[1]) * fx + (p0[0] - p2[0]) * fy) * inv_area;
-        let l2 = 1.0 - l0 - l1;
-        (l0 >= -1e-4 && l1 >= -1e-4 && l2 >= -1e-4).then_some([l0, l1, l2])
     }
 }

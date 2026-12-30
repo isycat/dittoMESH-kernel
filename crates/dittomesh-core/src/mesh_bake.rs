@@ -813,7 +813,8 @@ impl Cage {
     fn fitted(low: &GeometryStore, high: &GeometryStore, high_bvh: &RayBvh, low_tris: Option<&[usize]>) -> Self {
         let up = smooth_normals(low);
         let n = low.vertex_count();
-        let limit = diagonal(low) * MAX_AUTO_REACH;
+        let diag = diagonal(low);
+        let limit = diag * MAX_AUTO_REACH;
         let mut reach = vec![[0.0f32; 2]; n];
         let mut widen = |t: usize, height: f32| {
             for v in corners(low, t) {
@@ -861,10 +862,12 @@ impl Cage {
             for idx in s..e {
                 let t = low_tris.map_or(idx, |tris| tris[idx]);
                 let c = corners(low, t);
+                let pos3 = c.map(|v| position(low, v));
+                let up3 = c.map(|v| up_ref[v]);
                 let mut local = [0.0f32; 2];
                 for w in [[1.0 / 3.0; 3], [0.98, 0.01, 0.01], [0.01, 0.98, 0.01], [0.01, 0.01, 0.98]] {
-                    let p = mix3(c.map(|v| position(low, v)), w);
-                    let n = unit(mix3(c.map(|v| up_ref[v]), w));
+                    let p = mix3(pos3, w);
+                    let n = unit(mix3(up3, w));
                     let above = high_bvh.raycast(high, p, n, limit).map(|hit| hit.t);
                     let below = high_bvh.raycast(high, p, n.map(|x| -x), limit).map(|hit| -hit.t);
                     let height = match (above, below) {
@@ -891,7 +894,7 @@ impl Cage {
         }
 
         // The nearest point is not always straight along the normal, so leave room for slanted rays.
-        let room = diagonal(low) * 0.004;
+        let room = diag * 0.004;
         let side = |k: usize| reach.iter().map(|r| r[k] * 1.25 + room).collect();
         Self { up, outside: side(0), inside: side(1), outer: None }
     }
@@ -957,13 +960,34 @@ impl<'a> HighPoly<'a> {
         let mut high = Self { mesh, cage, facing: 1.0, curvature, face_groups };
         let step = (texels.tri.len() / 4096).max(1);
         let matches_subset = |t: usize| low_tris.is_none_or(|tris| tris.binary_search(&t).is_ok());
-        let mut hits_facing = |facing: f32| {
-            high.facing = facing;
-            let samples = (0..texels.tri.len()).step_by(step).filter_map(|i| texels.at(i)).filter(|&(t, _)| matches_subset(t));
-            samples.filter(|&(t, w)| high.transfer(&low.geom, t, w).is_some()).count()
-        };
-        let (outward, inward) = (hits_facing(1.0), hits_facing(-1.0));
-        high.facing = if inward > outward * 2 { -1.0 } else { 1.0 };
+        let probes: Vec<(usize, V3)> = (0..texels.tri.len())
+            .step_by(step)
+            .filter_map(|i| texels.at(i))
+            .filter(|&(t, _)| matches_subset(t))
+            .collect();
+        let outward = std::sync::atomic::AtomicUsize::new(0);
+        let inward = std::sync::atomic::AtomicUsize::new(0);
+        parallel_for(probes.len(), 64, |s, e| {
+            let (mut out_c, mut in_c) = (0usize, 0usize);
+            for &(t, w) in &probes[s..e] {
+                let c = corners(&low.geom, t);
+                let low_p = mix3(c.map(|v| position(&low.geom, v)), w);
+                let (origin, dir, reach, _) = high.ray_with_low(c, low_p, w);
+                if high.transfer_ray_with_facing(origin, dir, reach, 1.0).is_some() {
+                    out_c += 1;
+                }
+                if high.transfer_ray_with_facing(origin, dir, reach, -1.0).is_some() {
+                    in_c += 1;
+                }
+            }
+            if out_c > 0 {
+                outward.fetch_add(out_c, std::sync::atomic::Ordering::Relaxed);
+            }
+            if in_c > 0 {
+                inward.fetch_add(in_c, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        high.facing = if inward.into_inner() > outward.into_inner() * 2 { -1.0 } else { 1.0 };
         high
     }
 
@@ -985,31 +1009,27 @@ impl<'a> HighPoly<'a> {
         (along(low_p, up, outside), up.map(|x| -x), outside + inside, Some(up))
     }
 
-    /// The outermost high-poly surface that faces the ray, using a pre-interpolated low-poly point.
     #[inline(always)]
-    fn transfer_with_low(&self, c: [usize; 3], low_p: V3, w: V3) -> (Option<RayHit>, Option<V3>) {
-        let (origin, dir, reach, cage_up) = self.ray_with_low(c, low_p, w);
+    fn transfer_ray_with_facing(&self, origin: V3, dir: V3, reach: f32, facing: f32) -> Option<RayHit> {
         let mut start = 0.0f32;
         for _ in 0..MAX_BACK_FACES {
-            let Some(hit) = self.mesh.ray_bvh.raycast(&self.mesh.geom, along(origin, dir, start), dir, reach - start) else {
-                return (None, cage_up);
-            };
-            if dot(hit.normal, dir) * self.facing < 0.0 {
-                return (Some(hit), cage_up);
+            let hit = self.mesh.ray_bvh.raycast(&self.mesh.geom, along(origin, dir, start), dir, reach - start)?;
+            if dot(hit.normal, dir) * facing < 0.0 {
+                return Some(hit);
             }
             start += hit.t + reach * 1e-4;
             if start >= reach {
                 break;
             }
         }
-        (None, cage_up)
+        None
     }
 
-    /// The outermost high-poly surface that faces the ray. Back faces belong to another part's far side.
-    fn transfer(&self, low: &GeometryStore, tri: usize, w: V3) -> Option<RayHit> {
-        let c = corners(low, tri);
-        let low_p = mix3(c.map(|v| position(low, v)), w);
-        self.transfer_with_low(c, low_p, w).0
+    /// The outermost high-poly surface that faces the ray, using a pre-interpolated low-poly point.
+    #[inline(always)]
+    fn transfer_with_low(&self, c: [usize; 3], low_p: V3, w: V3) -> (Option<RayHit>, Option<V3>) {
+        let (origin, dir, reach, cage_up) = self.ray_with_low(c, low_p, w);
+        (self.transfer_ray_with_facing(origin, dir, reach, self.facing), cage_up)
     }
 }
 
@@ -1209,7 +1229,9 @@ impl<'a> Bake<'a> {
         let has_other_ao_occluders = ao_occlusion == BakeAoOcclusion::Always
             && (!ao_occluders.is_empty() || matches!(high, HighTargets::ByPart { .. }));
         let tc = low.geom.tri_count();
-        let low_face_normals: Vec<V3> = if tc >= 16_384 {
+        let low_face_normals: Vec<V3> = if !wants(RAY_MAPS) {
+            Vec::new()
+        } else if tc >= 16_384 {
             let mut norms: Vec<V3> = Vec::with_capacity(tc);
             // SAFETY: `[f32; 3]` is `Copy`; every index `0..tc` is written in `parallel_for` below.
             unsafe { norms.set_len(tc) };
@@ -1386,8 +1408,11 @@ impl<'a> Bake<'a> {
         }
         let g = &self.low.geom;
         let nrm = unit(mix3(low.c.map(|v| normal(g, v)), low.w));
-        let face = self.low_face_normals[low.tri];
-        let face = if dot(face, nrm) < 0.0 { face.map(|x| -x) } else { face };
+        let face = if let Some(&raw_face) = self.low_face_normals.get(low.tri) {
+            if dot(raw_face, nrm) < 0.0 { raw_face.map(|x| -x) } else { raw_face }
+        } else {
+            [0.0; 3]
+        };
         Surface { mesh: self.low, tri: low.tri, pos: low.pos, nrm, face }
     }
 

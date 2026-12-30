@@ -132,6 +132,9 @@ impl SurfaceRenderCache {
         let same = AtomicBool::new(fits);
         if fits {
             parallel_for(corners.len(), CORNERS_PER_CHUNK, |first, last| {
+                if !same.load(Relaxed) {
+                    return;
+                }
                 let held = |c: usize| self.source_verts[self.tri_indices[c] as usize] == corners[c];
                 if !(first..last).all(held) {
                     same.store(false, Relaxed);
@@ -146,6 +149,9 @@ impl SurfaceRenderCache {
     fn groups_match(&self, normals: &[u64]) -> bool {
         let same = AtomicBool::new(true);
         parallel_for(self.vert_to_render_head.len(), CORNERS_PER_CHUNK, |first, last| {
+            if !same.load(Relaxed) {
+                return;
+            }
             let next = |rv: u32| Some(self.vert_to_render_next[rv as usize]).filter(|&rv| rv != u32::MAX);
             for &head in self.vert_to_render_head[first..last].iter().filter(|&&head| head != u32::MAX) {
                 for a in std::iter::successors(Some(head), |&rv| next(rv)) {
