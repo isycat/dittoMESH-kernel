@@ -2226,16 +2226,16 @@ impl MaterialGraph {
         (textures.expect("an evaluation that is never stopped has a result"), executed)
     }
 
-    /// Like [`Self::evaluate_pbr`], but asks `stop` before every node. Returns no textures once `stop` is true;
-    /// the nodes finished by then stay cached for the next evaluation.
-    pub fn evaluate_pbr_until(
+    /// Evaluates all connected outputs into `self.cache` without cloning or allocating a `PbrTextureSet`.
+    /// Returns `(completed, nodes_executed)`; `completed` is `false` when `stop()` fired.
+    pub(crate) fn evaluate_outputs_until(
         &mut self,
         width: u32,
         height: u32,
         mesh_maps: &HashMap<MeshMapKind, Tex2D>,
         externals: &HashMap<u32, Tex2D>,
         stop: &dyn Fn() -> bool,
-    ) -> (Option<PbrTextureSet>, usize) {
+    ) -> (bool, usize) {
         let w = width.max(1);
         let h = height.max(1);
         if self.cached_res != (w, h) {
@@ -2259,13 +2259,31 @@ impl MaterialGraph {
                 self.eval_recursive(id, w, h, mesh_maps, externals, stop, &mut visiting, &mut total_exec);
             }
         }
-        let custom_outs: Vec<(String, NodeId)> = self.out_custom.iter().map(|(k, &v)| (k.clone(), v)).collect();
-        for &(_, cid) in &custom_outs {
-            if cid < self.nodes.len() {
-                self.eval_recursive(cid, w, h, mesh_maps, externals, stop, &mut visiting, &mut total_exec);
+        if !self.out_custom.is_empty() {
+            let custom_ids: Vec<NodeId> = self.out_custom.values().copied().collect();
+            for cid in custom_ids {
+                if cid < self.nodes.len() {
+                    self.eval_recursive(cid, w, h, mesh_maps, externals, stop, &mut visiting, &mut total_exec);
+                }
             }
         }
-        if stop() {
+        (!stop(), total_exec)
+    }
+
+    /// Like [`Self::evaluate_pbr`], but asks `stop` before every node. Returns no textures once `stop` is true;
+    /// the nodes finished by then stay cached for the next evaluation.
+    pub fn evaluate_pbr_until(
+        &mut self,
+        width: u32,
+        height: u32,
+        mesh_maps: &HashMap<MeshMapKind, Tex2D>,
+        externals: &HashMap<u32, Tex2D>,
+        stop: &dyn Fn() -> bool,
+    ) -> (Option<PbrTextureSet>, usize) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let (completed, total_exec) = self.evaluate_outputs_until(w, h, mesh_maps, externals, stop);
+        if !completed {
             return (None, total_exec);
         }
         let cached = |slot: Option<NodeId>| -> Option<Tex2D> {
@@ -2278,9 +2296,9 @@ impl MaterialGraph {
             None => Tex2D::new(w, h, PbrTextureSet::DEFAULT_NORMAL),
         };
         let mut custom = BTreeMap::new();
-        for (cname, cid) in custom_outs {
+        for (cname, &cid) in &self.out_custom {
             if let Some(t) = self.cache.get(cid).and_then(|c| c.as_deref().cloned()) {
-                custom.insert(cname, t);
+                custom.insert(cname.clone(), t);
             }
         }
         let out = PbrTextureSet {
@@ -4656,15 +4674,15 @@ pub fn eval_sharpen(src: &Tex2D, intensity: f32) -> Tex2D {
     if src.data.len() != (src.width as usize) * (src.height as usize) {
         return Tex2D::new(src.width, src.height, [0.0; 4]);
     }
-    let blurred = eval_gaussian_blur(src, 1.5);
-    let mut out = unsafe { Tex2D::new_uninit(src.width, src.height) };
+    let mut out = eval_gaussian_blur(src, 1.5);
     let dst_p = out.data.as_mut_ptr() as usize;
     parallel_for(src.data.len(), 4096, |s, e| unsafe {
         let dst = dst_p as *mut [f32; 4];
         for i in s..e {
             let c = src.data[i];
-            let b = blurred.data[i];
-            *dst.add(i) = [
+            let slot = dst.add(i);
+            let b = *slot;
+            *slot = [
                 (c[0] + (c[0] - b[0]) * intensity).clamp(0.0, 1.0),
                 (c[1] + (c[1] - b[1]) * intensity).clamp(0.0, 1.0),
                 (c[2] + (c[2] - b[2]) * intensity).clamp(0.0, 1.0),
