@@ -132,8 +132,11 @@ pub(crate) fn filter_rows(pixels: &[u8], stride: usize, bpp: usize) -> Vec<u8> {
 fn filter_row(row: &[u8], above: &[u8], bpp: usize, out: &mut [u8], tried: &mut [u8]) {
     let (kind, best) = out.split_first_mut().expect("a row has a filter");
     *kind = 0;
-    best.copy_from_slice(row);
-    let mut least = size_of(row);
+    let mut least = 0u64;
+    for (dst_chunk, src_chunk) in best.chunks_mut(1 << 16).zip(row.chunks(1 << 16)) {
+        dst_chunk.copy_from_slice(src_chunk);
+        least += u64::from(src_chunk.iter().map(|&v| u32::from((v as i8).unsigned_abs())).sum::<u32>());
+    }
     if least == 0 {
         return;
     }
@@ -223,10 +226,6 @@ fn filter_row(row: &[u8], above: &[u8], bpp: usize, out: &mut [u8], tried: &mut 
             best.copy_from_slice(tried);
         }
     }
-}
-
-fn size_of(row: &[u8]) -> u64 {
-    row.chunks(1 << 16).map(|part| u64::from(part.iter().map(|&v| u32::from((v as i8).unsigned_abs())).sum::<u32>())).sum()
 }
 
 #[inline(always)]
@@ -430,14 +429,29 @@ fn split(value: u32, fine: u32) -> (usize, u32, u32) {
     ((((extra + 1) << fine) + ((value >> extra) & ((1 << fine) - 1))) as usize, extra, value & ((1 << extra) - 1))
 }
 
+const LEN_LUT: [(u16, u8, u8); 256] = {
+    let mut lut = [(0u16, 0u8, 0u8); 256];
+    let mut length = 0u32;
+    while length < 256 {
+        lut[length as usize] = if length == (MAX_MATCH - 3) as u32 {
+            (285, 0, 0)
+        } else if length < 8 {
+            ((length + 257) as u16, 0, 0)
+        } else {
+            let extra = length.ilog2() - 2;
+            let sym = ((extra + 1) << 2) + ((length >> extra) & 3) + 257;
+            let bits = length & ((1 << extra) - 1);
+            (sym as u16, extra as u8, bits as u8)
+        };
+        length += 1;
+    }
+    lut
+};
+
 #[inline(always)]
 fn length_symbol(token: Token) -> (usize, u32, u32) {
-    let length = token >> 16 & 0xFF;
-    if length == (MAX_MATCH - 3) as u32 {
-        return (285, 0, 0);
-    }
-    let (symbol, extra, bits) = split(length, 2);
-    (symbol + 257, extra, bits)
+    let (sym, extra, bits) = LEN_LUT[((token >> 16) & 0xFF) as usize];
+    (usize::from(sym), u32::from(extra), u32::from(bits))
 }
 
 #[inline(always)]
@@ -489,11 +503,9 @@ fn write_block(out: &mut BitWriter, tokens: &[Token], raw: &[u8], last: bool) {
             literal_code.put(out, token as usize);
         } else {
             let (symbol, extra, bits) = length_symbol(token);
-            literal_code.put(out, symbol);
-            out.put(bits, extra);
+            literal_code.put_with_extra(out, symbol, bits, extra);
             let (symbol, extra, bits) = distance_symbol(token);
-            distance_code.put(out, symbol);
-            out.put(bits, extra);
+            distance_code.put_with_extra(out, symbol, bits, extra);
         }
     }
     literal_code.put(out, END);
@@ -578,6 +590,12 @@ impl Code {
     #[inline(always)]
     fn put(&self, out: &mut BitWriter, symbol: usize) {
         out.put(u32::from(self.codes[symbol]), u32::from(self.lengths[symbol]));
+    }
+
+    #[inline(always)]
+    fn put_with_extra(&self, out: &mut BitWriter, symbol: usize, extra_bits: u32, extra_len: u32) {
+        let len = u32::from(self.lengths[symbol]);
+        out.put(u32::from(self.codes[symbol]) | (extra_bits << len), len + extra_len);
     }
 }
 

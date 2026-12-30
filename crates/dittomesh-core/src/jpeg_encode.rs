@@ -85,31 +85,36 @@ pub(crate) fn encode_jpeg_rgba8(width: u32, height: u32, rgba: &[u8], quality: u
     let others = [0, 1].map(|i| codes(&OTHERS[i].0, &OTHERS[i].1));
     let mut bits = Bits { out, held: 0, count: 0 };
     let mut before = [0i32; 3];
-    for (i, block) in rows.iter().flatten().enumerate() {
-        let (part, table) = (i % 3, usize::from(i % 3 > 0));
-        let value = i32::from(block[0]);
-        bits.number(&first[table], 0, value - before[part]);
-        before[part] = value;
-        let last = (1..64).rev().find(|&k| block[k] != 0).unwrap_or(0);
-        let mut zeros = 0;
-        for &value in &block[1..=last] {
-            if value == 0 {
-                zeros += 1;
-                continue;
+    for row in &rows {
+        for mcu in row.chunks_exact(3) {
+            for (part, block) in mcu.iter().enumerate() {
+                let table = usize::from(part > 0);
+                let value = i32::from(block[0]);
+                bits.number(&first[table], 0, value - before[part]);
+                before[part] = value;
+                let last = (1..64).rev().find(|&k| block[k] != 0).unwrap_or(0);
+                let mut zeros = 0;
+                for &value in &block[1..=last] {
+                    if value == 0 {
+                        zeros += 1;
+                        continue;
+                    }
+                    while zeros > 15 {
+                        bits.code(others[table][0xF0]);
+                        zeros -= 16;
+                    }
+                    bits.number(&others[table], zeros << 4, i32::from(value));
+                    zeros = 0;
+                }
+                if last < 63 {
+                    bits.code(others[table][0]);
+                }
             }
-            while zeros > 15 {
-                bits.code(others[table][0xF0]);
-                zeros -= 16;
-            }
-            bits.number(&others[table], zeros << 4, i32::from(value));
-            zeros = 0;
-        }
-        if last < 63 {
-            bits.code(others[table][0]);
         }
     }
     // The last byte is filled up with ones.
     bits.put(0x7F, 7);
+    bits.flush_bytes();
     let mut out = bits.out;
     out.extend_from_slice(&[0xFF, 0xD9]);
     out
@@ -146,7 +151,7 @@ impl Bits {
     fn put(&mut self, value: u32, count: u32) {
         self.held = (self.held << count) | u64::from(value);
         self.count += count;
-        while self.count >= 32 {
+        if self.count >= 32 {
             self.count -= 32;
             let word = (self.held >> self.count) as u32;
             // Fast 4-byte emit when none of the four bytes is 0xFF (SWAR has_zero(!word)).
@@ -160,7 +165,11 @@ impl Bits {
                     }
                 }
             }
+            self.held &= (1u64 << self.count) - 1;
         }
+    }
+
+    fn flush_bytes(&mut self) {
         while self.count >= 8 {
             self.count -= 8;
             let byte = (self.held >> self.count) as u8;
