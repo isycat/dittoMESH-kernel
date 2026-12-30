@@ -1257,50 +1257,51 @@ pub fn sculpt_boundary_deform(
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
                                 let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                                let vu = v as u32;
-                                nb_counts.clear();
-                                for &ti in adj_r.tris_of(vu) {
-                                    let tb = ti as usize * 3;
-                                    if tb + 2 >= tri_indices_r.len() {
-                                        continue;
-                                    }
-                                    for c in 0..3 {
-                                        let u = tri_indices_r[tb + c];
-                                        if u == vu {
+                                let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                                    * clamped_strength
+                                    * (1.0 - m);
+                                if base_w > 1e-6 {
+                                    let vu = v as u32;
+                                    nb_counts.clear();
+                                    for &ti in adj_r.tris_of(vu) {
+                                        let tb = ti as usize * 3;
+                                        if tb + 2 >= tri_indices_r.len() {
                                             continue;
                                         }
-                                        if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
-                                            entry.1 = entry.1.saturating_add(1);
-                                        } else {
-                                            nb_counts.push((u, 1));
+                                        for c in 0..3 {
+                                            let u = tri_indices_r[tb + c];
+                                            if u == vu {
+                                                continue;
+                                            }
+                                            if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
+                                                entry.1 = entry.1.saturating_add(1);
+                                            } else {
+                                                nb_counts.push((u, 1));
+                                            }
                                         }
                                     }
-                                }
-                                let is_bnd = nb_counts.iter().any(|&(_, cnt)| cnt == 1);
-                                let b_boost = if is_bnd { 1.0 } else { 0.65 };
-                                let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
-                                    * clamped_strength
-                                    * (1.0 - m)
-                                    * b_boost;
-                                if w > 1e-6 {
-                                    p = match mode {
-                                        BoundaryDeformMode::Bend => rotate_around_axis(p, center, bend_ax, bend_scale * w),
-                                        BoundaryDeformMode::Twist => rotate_around_axis(p, center, n, twist_scale * w),
-                                        BoundaryDeformMode::Expand => [
-                                            ox + drag_delta[0] * w,
-                                            oy + drag_delta[1] * w,
-                                            oz + drag_delta[2] * w,
-                                        ],
-                                        BoundaryDeformMode::Inflate => {
-                                            let disp = drag_mag * w;
-                                            [ox + nx_r[v] * disp, oy + ny_r[v] * disp, oz + nz_r[v] * disp]
-                                        }
-                                        BoundaryDeformMode::Smooth => unreachable!(),
-                                    };
-                                    *px.add(v) = p[0];
-                                    *py.add(v) = p[1];
-                                    *pz.add(v) = p[2];
-                                    leaf_mod += 1;
+                                    let is_bnd = nb_counts.iter().any(|&(_, cnt)| cnt == 1);
+                                    let w = base_w * if is_bnd { 1.0 } else { 0.65 };
+                                    if w > 1e-6 {
+                                        p = match mode {
+                                            BoundaryDeformMode::Bend => rotate_around_axis(p, center, bend_ax, bend_scale * w),
+                                            BoundaryDeformMode::Twist => rotate_around_axis(p, center, n, twist_scale * w),
+                                            BoundaryDeformMode::Expand => [
+                                                ox + drag_delta[0] * w,
+                                                oy + drag_delta[1] * w,
+                                                oz + drag_delta[2] * w,
+                                            ],
+                                            BoundaryDeformMode::Inflate => {
+                                                let disp = drag_mag * w;
+                                                [ox + nx_r[v] * disp, oy + ny_r[v] * disp, oz + nz_r[v] * disp]
+                                            }
+                                            BoundaryDeformMode::Smooth => unreachable!(),
+                                        };
+                                        *px.add(v) = p[0];
+                                        *py.add(v) = p[1];
+                                        *pz.add(v) = p[2];
+                                        leaf_mod += 1;
+                                    }
                                 }
                             }
                         }
@@ -1366,11 +1367,13 @@ pub fn sculpt_boundary_deform(
                             continue;
                         }
                         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                        let b_boost = if is_boundary_vertex(geom_ref, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
-                        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                        let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
                             * clamped_strength
-                            * (1.0 - m)
-                            * b_boost;
+                            * (1.0 - m);
+                        if base_w <= 1e-6 {
+                            continue;
+                        }
+                        let w = base_w * if is_boundary_vertex(geom_ref, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
                         if w <= 1e-6 {
                             continue;
                         }
@@ -1505,8 +1508,11 @@ pub fn sculpt_boundary_deform(
             continue;
         }
         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-        let b_boost = if is_boundary_vertex(geom, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
-        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r) * clamped_strength * (1.0 - m) * b_boost;
+        let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r) * clamped_strength * (1.0 - m);
+        if base_w <= 1e-6 {
+            continue;
+        }
+        let w = base_w * if is_boundary_vertex(geom, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
         if w <= 1e-6 {
             continue;
         }

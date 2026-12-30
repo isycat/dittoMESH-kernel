@@ -2317,7 +2317,7 @@ fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] 
 fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> Option<([f32; 2], u32)> + Sync)) -> PackedPbrMaps {
     let (w_us, h_us) = (w as usize, h as usize);
     let (inv_w, inv_h) = (1.0 / w as f32, 1.0 / h as f32);
-    let plane = |(of, blank): PackedPlane| -> Vec<u32> {
+    let plane = |(of, blank): PackedPlane, inv_glow: Option<f32>| -> Vec<u32> {
         if slots.maps.values().all(|maps| of(maps).is_empty()) {
             return Vec::new();
         }
@@ -2329,6 +2329,7 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
             let dst = dst_p;
             let mut cached_slot = u32::MAX;
             let mut cached_maps: Option<&PackedPbrMaps> = None;
+            let mut cached_scale = 1.0f32;
             for y in y0..y1 {
                 let row = y * w_us;
                 for x in 0..w_us {
@@ -2336,15 +2337,21 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
                         Some((at, slot)) => {
                             if slot != cached_slot {
                                 cached_slot = slot;
-                                cached_maps = slots.of(slot).filter(|maps| !of(maps).is_empty());
+                                let entry = slots.of(slot);
+                                cached_maps = entry.filter(|maps| !of(maps).is_empty());
+                                cached_scale = match inv_glow {
+                                    Some(ig) => entry.map_or(1.0, |maps| maps.glow * ig),
+                                    None => 1.0,
+                                };
                             }
-                            match cached_maps {
+                            let raw = match cached_maps {
                                 Some(maps) => {
                                     let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
                                     texel.iter().fold(0u32, |p, c| p << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
                                 }
                                 None => blank,
-                            }
+                            };
+                            if inv_glow.is_some() { dimmed(raw, cached_scale) } else { raw }
                         }
                         None => blank,
                     };
@@ -2357,46 +2364,22 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
     };
     // One strength for the glow of all slots.
     let glow = slots.maps.values().filter(|maps| !maps.emissive.is_empty()).map(|maps| maps.glow).fold(1.0, f32::max);
-    let mut emissive = plane(EMISSIVE_PLANE);
-    if glow > 1.0 && !emissive.is_empty() {
-        let inv_glow = 1.0 / glow;
-        let dst_p = SendPtr(emissive.as_mut_ptr());
-        parallel_for(h_us, 16, |y0, y1| {
-            let dst = dst_p;
-            let mut cached_slot = u32::MAX;
-            let mut cached_scale = 1.0f32;
-            for y in y0..y1 {
-                let row = y * w_us;
-                for x in 0..w_us {
-                    let scale = match source(x, y) {
-                        Some((_, slot)) => {
-                            if slot != cached_slot {
-                                cached_slot = slot;
-                                cached_scale = slots.of(slot).map_or(1.0, |maps| maps.glow * inv_glow);
-                            }
-                            cached_scale
-                        }
-                        None => 1.0,
-                    };
-                    // SAFETY: each row is written by one worker.
-                    unsafe {
-                        let px = dst.0.add(row + x);
-                        *px = dimmed(*px, scale);
-                    }
-                }
-            }
-        });
+    let emissive = plane(EMISSIVE_PLANE, (glow > 1.0).then(|| 1.0 / glow));
+    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE, None), aorm: plane(AORM_PLANE, None), emissive, glow, normal: plane(NORMAL_PLANE, None) }
+}
+
+/// The material slot of every face (borrowing zero-copy when stored as `U32`).
+pub(crate) fn face_slots_cow(attrs: &AttributeStore) -> std::borrow::Cow<'_, [u32]> {
+    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
+        Some(AttrColumn::U32(slots)) => std::borrow::Cow::Borrowed(slots.as_slice()),
+        Some(AttrColumn::I32(slots)) => std::borrow::Cow::Owned(slots.iter().map(|&s| s.max(0) as u32).collect()),
+        _ => std::borrow::Cow::Borrowed(&[]),
     }
-    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE), aorm: plane(AORM_PLANE), emissive, glow, normal: plane(NORMAL_PLANE) }
 }
 
 /// The material slot of every face.
 pub(crate) fn face_slots(attrs: &AttributeStore) -> Vec<u32> {
-    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
-        Some(AttrColumn::U32(slots)) => slots.clone(),
-        Some(AttrColumn::I32(slots)) => slots.iter().map(|&s| s.max(0) as u32).collect(),
-        _ => Vec::new(),
-    }
+    face_slots_cow(attrs).into_owned()
 }
 
 impl MaterialLayerStack {
