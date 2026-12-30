@@ -1129,7 +1129,10 @@ impl MaterialGraphRunner {
                 p[1] != output_keys[1] || p[2] != output_keys[2] || p[3] != output_keys[3] || p[5] != output_keys[5]
             }),
             emissive: has_emissive && prev.is_none_or(|p| !prev_had_emissive || p[6] != output_keys[6]),
-            normal: has_normal && prev.is_none_or(|p| !prev_had_normal || p[4] != output_keys[4] || p[3] != output_keys[3]),
+            normal: has_normal
+                && prev.is_none_or(|p| {
+                    !prev_had_normal || p[4] != output_keys[4] || (output_keys[4].is_none() && p[3] != output_keys[3])
+                }),
         };
 
         let cached_tex = |slot: Option<NodeId>| slot.and_then(|id| graph.cached_texture(id)).map(Arc::as_ref);
@@ -1486,6 +1489,30 @@ mod tests {
             let mask = crate::material_graph::eval_height_blend([&heights[0], &heights[1]], against, balance, 0.5, true);
             assert!(mask.data.iter().all(|p| p[0] == expected));
         }
+    }
+
+    #[test]
+    fn height_edit_with_explicit_normal_matches_cold_eval() {
+        let mut warm = MaterialGraphRunner::default();
+        let sources = MatGraphSources::default();
+        let px = (SIZE * SIZE) as usize;
+        let run = |runner: &mut MaterialGraphRunner, h: f32| {
+            let descs = [
+                node(0, &[], &[0.5, 0.5, 0.5, 1.0]),
+                node(0, &[], &[h, h, h, 1.0]),
+                node(0, &[], &[0.5, 0.5, 1.0, 1.0]),
+            ];
+            let outputs = [0, -1, -1, 1, 2, -1, -1];
+            let (mut base, mut aorm, mut em, mut nrm) =
+                (vec![0u32; px], vec![0u32; px], vec![0u32; px], vec![0u32; px]);
+            let flags = runner.eval(SIZE, &descs, &sources, outputs, &|| false, &mut base, &mut aorm, &mut em, &mut nrm);
+            assert!(flags >= 0);
+            (flags, base, aorm, nrm)
+        };
+        let _ = run(&mut warm, 0.25);
+        let after_warm = run(&mut warm, 0.75);
+        let after_cold = run(&mut MaterialGraphRunner::default(), 0.75);
+        assert_eq!(after_warm, after_cold);
     }
 
     /// The step across each border must look like the steps between neighbors inside the image.

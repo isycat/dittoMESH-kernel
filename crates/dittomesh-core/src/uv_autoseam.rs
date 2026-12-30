@@ -271,12 +271,14 @@ pub(crate) fn place_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, marked: &Bi
         return seams;
     }
 
+    let mut scratch = SeamScratch::new(faces, slots, data.is_bnd_vert.len());
     let mut is_seam = vec![false; slots];
     mark_sharp_feature_seams(&data, angle_deg, &mut is_seam);
     if is_seam.iter().any(|&s| s) {
-        dissolve_noisy_micro_shards(&data, &mut is_seam);
+        let all_faces: Vec<usize> = (0..faces).collect();
+        dissolve_noisy_micro_shards(&data, &all_faces, &mut is_seam, &mut scratch);
         prune_dead_end_seams(&data, &mut is_seam);
-        drop_creases_inside_charts(&data, &mut is_seam);
+        drop_creases_inside_charts(&data, &all_faces, &mut is_seam, &mut scratch);
     }
     let mut kept = vec![false; slots];
     for e in marked.iter_ones().map(|e| e as usize).filter(|&e| e < slots && data.edge_alive[e]) {
@@ -285,7 +287,6 @@ pub(crate) fn place_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, marked: &Bi
     }
 
     let creases = is_seam.clone();
-    let mut scratch = SeamScratch::new(faces, slots, data.is_bnd_vert.len());
     let charts = Charts::new(geom, &data);
     match pieces {
         Pieces::Unwrapped => {
@@ -726,7 +727,12 @@ fn mark_sharp_feature_seams(data: &MeshSeamData, angle_deg: f32, is_seam: &mut [
 
 /// Dissolves tiny noisy micro-shards (e.g. a localized dent/spike creating 1..6 tiny sharp triangles)
 /// back into their neighboring chart unless bounded by crisp >= 80° hard edges.
-fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
+fn dissolve_noisy_micro_shards(
+    data: &MeshSeamData,
+    all_faces: &[usize],
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) {
     let nf = data.face_count();
     if nf < MIN_MESH_FACES_FOR_SHARD_FILTER {
         return;
@@ -736,7 +742,7 @@ fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
         return;
     }
     for _ in 0..3 {
-        let charts = extract_charts(data, is_seam);
+        let charts = extract_charts_of(data, is_seam, all_faces, scratch);
         if charts.len() <= 1 {
             break;
         }
@@ -779,9 +785,14 @@ fn dissolve_noisy_micro_shards(data: &MeshSeamData, is_seam: &mut [bool]) {
 
 /// Takes back creases that end inside a piece. They don't part anything, and cutting a piece open where it
 /// needs it comes later.
-fn drop_creases_inside_charts(data: &MeshSeamData, is_seam: &mut [bool]) {
+fn drop_creases_inside_charts(
+    data: &MeshSeamData,
+    all_faces: &[usize],
+    is_seam: &mut [bool],
+    scratch: &mut SeamScratch,
+) {
     let mut chart_of = vec![0u32; data.face_count()];
-    for (id, chart) in extract_charts(data, is_seam).iter().enumerate() {
+    for (id, chart) in extract_charts_of(data, is_seam, all_faces, scratch).iter().enumerate() {
         for &f in chart {
             chart_of[f] = id as u32;
         }
@@ -795,6 +806,7 @@ fn drop_creases_inside_charts(data: &MeshSeamData, is_seam: &mut [bool]) {
 }
 
 /// Partition live polygon faces into connected charts across interior non-seam manifold edges.
+#[cfg(test)]
 fn extract_charts(data: &MeshSeamData, is_seam: &[bool]) -> Vec<Vec<usize>> {
     let faces: Vec<usize> = (0..data.face_count()).collect();
     let mut scratch = SeamScratch::new(faces.len(), 0, 0);

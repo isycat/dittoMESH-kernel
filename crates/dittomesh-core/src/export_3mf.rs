@@ -165,28 +165,30 @@ pub fn export_3mf_with_stacks(
     }
 
     let mut positions: Vec<[f32; 3]> = if vc >= 16_384 {
-        let mut out = vec![[0.0; 3]; vc];
+        let mut out: Vec<[f32; 3]> = Vec::with_capacity(vc);
         let out_p = out.as_mut_ptr() as usize;
         crate::pool::parallel_for(vc, 4096, |start, end| unsafe {
             let dst = out_p as *mut [f32; 3];
             for v in start..end {
-                *dst.add(v) = [g.px[v], g.py[v], g.pz[v]];
+                dst.add(v).write([g.px[v], g.py[v], g.pz[v]]);
             }
         });
+        unsafe { out.set_len(vc); }
         out
     } else {
         (0..vc).map(|v| [g.px[v], g.py[v], g.pz[v]]).collect()
     };
     let mut tris: Vec<[u32; 3]> = if tc >= 16_384 {
-        let mut out = vec![[0; 3]; tc];
+        let mut out: Vec<[u32; 3]> = Vec::with_capacity(tc);
         let out_p = out.as_mut_ptr() as usize;
         crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
             let dst = out_p as *mut [u32; 3];
             for t in start..end {
                 let tb = t * 3;
-                *dst.add(t) = [g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]];
+                dst.add(t).write([g.tri_indices[tb], g.tri_indices[tb + 1], g.tri_indices[tb + 2]]);
             }
         });
+        unsafe { out.set_len(tc); }
         out
     } else {
         (0..tc)
@@ -248,7 +250,7 @@ pub fn export_3mf_with_stacks(
     // 3. Assign each final triangle to its nearest filament slot (0-based, parallelized for mega-meshes),
     //    then sort slots by total area so Slot 1 (index 0) is always the dominant base filament.
     let final_tc = tris.len();
-    let mut tri_slots: Vec<usize> = vec![0usize; final_tc];
+    let mut tri_slots: Vec<usize> = Vec::with_capacity(final_tc);
     let mut slot_areas: Vec<f64> = vec![0.0; palette.len()];
 
     if final_tc >= 8_192 {
@@ -268,7 +270,7 @@ pub fn export_3mf_with_stacks(
                 let tri = tris_ref[t];
                 let area = triangle_area(pos_ref, tri).max(1e-9);
                 let slot = assign_triangle_slot(t, tri, uvs_ref, ts_ref, cc_ref, vc_ref, pal_ref);
-                unsafe { *dst.add(t) = slot; }
+                unsafe { dst.add(t).write(slot); }
                 local_areas[slot] += area;
             }
             let mut guard = areas_mutex.lock().unwrap();
@@ -276,6 +278,7 @@ pub fn export_3mf_with_stacks(
                 guard[i] += local_areas[i];
             }
         });
+        unsafe { tri_slots.set_len(final_tc); }
         slot_areas = areas_mutex.into_inner().unwrap();
     } else {
         for (t, &tri) in tris.iter().enumerate() {
@@ -289,7 +292,7 @@ pub fn export_3mf_with_stacks(
                 vertex_colors.as_deref(),
                 &palette,
             );
-            tri_slots[t] = slot;
+            tri_slots.push(slot);
             slot_areas[slot] += area;
         }
     }
@@ -504,15 +507,16 @@ impl<'a> PaintedColors<'a> {
             crate::slot_part::set_for(stacks, slot).map_or(plain, |set| set as u32)
         };
         let triangles: Vec<TriTexture> = if tc >= 16_384 {
-            let mut out = vec![TriTexture { set: 0, uv: [[0.0; 2]; 3] }; tc];
+            let mut out: Vec<TriTexture> = Vec::with_capacity(tc);
             let out_p = out.as_mut_ptr() as usize;
             crate::pool::parallel_for(tc, 4096, |start, end| unsafe {
                 let dst = out_p as *mut TriTexture;
                 for t in start..end {
                     let tb = t * 3;
-                    *dst.add(t) = TriTexture { set: set_of(t), uv: [uvs[tb], uvs[tb + 1], uvs[tb + 2]] };
+                    dst.add(t).write(TriTexture { set: set_of(t), uv: [uvs[tb], uvs[tb + 1], uvs[tb + 2]] });
                 }
             });
+            unsafe { out.set_len(tc); }
             out
         } else {
             uvs.chunks_exact(3).enumerate().map(|(t, uv)| TriTexture { set: set_of(t), uv: [uv[0], uv[1], uv[2]] }).collect()
@@ -613,15 +617,16 @@ fn extract_corner_colors_srgb(mesh: &Mesh, tc: usize) -> Option<Vec<[u8; 3]>> {
     if let Some(cols) = mesh.corner_colors() {
         if cols.len() == tc * 3 {
             if cols.len() >= 16_384 {
-                let mut out = vec![[0u8; 3]; cols.len()];
+                let mut out: Vec<[u8; 3]> = Vec::with_capacity(cols.len());
                 let out_p = out.as_mut_ptr() as usize;
                 crate::pool::parallel_for(cols.len(), 4096, |start, end| unsafe {
                     let dst = out_p as *mut [u8; 3];
                     for i in start..end {
                         let c = cols[i];
-                        *dst.add(i) = [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])];
+                        dst.add(i).write([f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]);
                     }
                 });
+                unsafe { out.set_len(cols.len()); }
                 return Some(out);
             }
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
@@ -634,15 +639,16 @@ fn extract_vertex_colors_srgb(mesh: &Mesh, vc: usize) -> Option<Vec<[u8; 3]>> {
     if let Some(AttrColumn::Vec4(cols)) = mesh.attrs.get(AttrDomain::Vertex, semantic::COLOR0) {
         if cols.len() == vc {
             if cols.len() >= 16_384 {
-                let mut out = vec![[0u8; 3]; cols.len()];
+                let mut out: Vec<[u8; 3]> = Vec::with_capacity(cols.len());
                 let out_p = out.as_mut_ptr() as usize;
                 crate::pool::parallel_for(cols.len(), 4096, |start, end| unsafe {
                     let dst = out_p as *mut [u8; 3];
                     for i in start..end {
                         let c = cols[i];
-                        *dst.add(i) = [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])];
+                        dst.add(i).write([f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]);
                     }
                 });
+                unsafe { out.set_len(cols.len()); }
                 return Some(out);
             }
             return Some(cols.iter().map(|c| [f32_to_u8(c[0]), f32_to_u8(c[1]), f32_to_u8(c[2])]).collect());
@@ -778,19 +784,25 @@ fn quantize_filament_histogram(hist: DetHashMap<[u8; 3], f64>, max_colors: usize
 
     let total_weight: f64 = cell_buckets.iter().map(|b| b.1).sum::<f64>().max(1e-12);
     let min_significant = total_weight * 1e-4;
+    let mut seed_candidates: Vec<([f64; 3], f64, f64)> = cell_buckets
+        .iter()
+        .filter(|&&(_, w)| w >= min_significant)
+        .map(|&(p, w)| (p, 1.0 + (w / min_significant).ln().max(0.0), f64::INFINITY))
+        .collect();
 
     while centers.len() < max_colors {
+        let last_center = *centers.last().unwrap();
         let mut best_score = 0.0f64;
         let mut best_rgb: Option<[f64; 3]> = None;
-        for &(p, w) in &cell_buckets {
-            if w < min_significant {
+        for &mut (p, log_bonus, ref mut min_d) in &mut seed_candidates {
+            let d = perceptual_dist_sq(p, last_center);
+            if d < *min_d {
+                *min_d = d;
+            }
+            if *min_d < NEAR_DUP_DIST_SQ * 4.0 {
                 continue;
             }
-            let min_d = centers.iter().map(|&c| perceptual_dist_sq(p, c)).fold(f64::INFINITY, f64::min);
-            if min_d < NEAR_DUP_DIST_SQ * 4.0 {
-                continue;
-            }
-            let score = min_d * (1.0 + (w / min_significant).ln().max(0.0));
+            let score = *min_d * log_bonus;
             if score > best_score {
                 best_score = score;
                 best_rgb = Some(p);
@@ -1216,19 +1228,46 @@ fn compute_plate_placement_mm(positions: &[[f32; 3]], scale_to_mm: f32) -> (f32,
     if positions.is_empty() {
         return (BAMBU_PLATE_CENTER_MM, BAMBU_PLATE_CENTER_MM, 0.0);
     }
-    let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    let mut min_z = f32::INFINITY;
-    for p in positions {
-        let x = p[0] * scale_to_mm;
-        let y = -p[2] * scale_to_mm;
-        let z = p[1] * scale_to_mm;
-        if x < min_x { min_x = x; }
-        if x > max_x { max_x = x; }
-        if y < min_y { min_y = y; }
-        if y > max_y { max_y = y; }
-        if z < min_z { min_z = z; }
-    }
+    let (min_x, max_x, min_y, max_y, min_z) = if positions.len() >= 16_384 {
+        let bounds = std::sync::Mutex::new((f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY));
+        parallel_for(positions.len(), 8192, |start, end| {
+            let (mut lx0, mut lx1) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut ly0, mut ly1) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut lz0 = f32::INFINITY;
+            for p in &positions[start..end] {
+                let x = p[0] * scale_to_mm;
+                let y = -p[2] * scale_to_mm;
+                let z = p[1] * scale_to_mm;
+                if x < lx0 { lx0 = x; }
+                if x > lx1 { lx1 = x; }
+                if y < ly0 { ly0 = y; }
+                if y > ly1 { ly1 = y; }
+                if z < lz0 { lz0 = z; }
+            }
+            let mut g = bounds.lock().unwrap();
+            if lx0 < g.0 { g.0 = lx0; }
+            if lx1 > g.1 { g.1 = lx1; }
+            if ly0 < g.2 { g.2 = ly0; }
+            if ly1 > g.3 { g.3 = ly1; }
+            if lz0 < g.4 { g.4 = lz0; }
+        });
+        bounds.into_inner().unwrap()
+    } else {
+        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut min_z = f32::INFINITY;
+        for p in positions {
+            let x = p[0] * scale_to_mm;
+            let y = -p[2] * scale_to_mm;
+            let z = p[1] * scale_to_mm;
+            if x < min_x { min_x = x; }
+            if x > max_x { max_x = x; }
+            if y < min_y { min_y = y; }
+            if y > max_y { max_y = y; }
+            if z < min_z { min_z = z; }
+        }
+        (min_x, max_x, min_y, max_y, min_z)
+    };
     (
         BAMBU_PLATE_CENTER_MM - 0.5 * (min_x + max_x),
         BAMBU_PLATE_CENTER_MM - 0.5 * (min_y + max_y),
@@ -1756,8 +1795,30 @@ impl ZipWriter {
         self.buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
         self.buf.extend_from_slice(name_bytes);
-        for &part in parts {
-            self.buf.extend_from_slice(part);
+        if parts.len() > 2 && total_size >= 262_144 {
+            let mut offsets = Vec::with_capacity(parts.len());
+            let mut cursor = self.buf.len();
+            for &part in parts {
+                offsets.push(cursor);
+                cursor += part.len();
+            }
+            self.buf.reserve(total_size);
+            let dst_base = self.buf.as_mut_ptr() as usize;
+            parallel_for(parts.len(), 1, |p0, p1| unsafe {
+                let base = dst_base as *mut u8;
+                for i in p0..p1 {
+                    let src = parts[i];
+                    if !src.is_empty() {
+                        std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(offsets[i]), src.len());
+                    }
+                }
+            });
+            unsafe { self.buf.set_len(cursor); }
+        } else {
+            self.buf.reserve(total_size);
+            for &part in parts {
+                self.buf.extend_from_slice(part);
+            }
         }
 
         self.entries.push(ZipEntryMeta {

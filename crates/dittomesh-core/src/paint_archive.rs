@@ -1589,7 +1589,14 @@ fn put_steps(lists: &[(u32, bool, Arc<LayerSteps>)], out: &mut Vec<u8>) {
     }
     let pictures = steps_blob::pictures_of(&steps().cloned().collect::<Vec<_>>());
     pictures.put(out);
-    let place = |picture: &Arc<StrokePicture>| pictures.iter().position(|known| Arc::ptr_eq(known, picture)).map_or(NO_PICTURE, |at| at as u32);
+    let mut picture_places: crate::det_hash::DetHashMap<usize, u32> =
+        crate::det_hash::det_map_with_capacity(pictures.len());
+    for (at, known) in pictures.iter().enumerate() {
+        picture_places.entry(Arc::as_ptr(known) as usize).or_insert(at as u32);
+    }
+    let place = |picture: &Arc<StrokePicture>| {
+        picture_places.get(&(Arc::as_ptr(picture) as usize)).copied().unwrap_or(NO_PICTURE)
+    };
     lists.len().put(out);
     for (layer_id, of_mask, steps) in lists {
         layer_id.put(out);
@@ -1619,8 +1626,17 @@ fn put_steps(lists: &[(u32, bool, Arc<LayerSteps>)], out: &mut Vec<u8>) {
                     out.push(3);
                     patch.after.put(out);
                     patch.which.len().put(out);
+                    out.reserve(patch.which.len() * (4 + TILE_TEXELS / 8));
                     for (tile, bits) in &patch.which {
                         tile.put(out);
+                        #[cfg(target_endian = "little")]
+                        {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(bits.as_ptr() as *const u8, TILE_TEXELS / 8)
+                            };
+                            out.extend_from_slice(bytes);
+                        }
+                        #[cfg(not(target_endian = "little"))]
                         out.extend(bits.iter().flat_map(|word| word.to_le_bytes()));
                     }
                 }
@@ -1655,7 +1671,13 @@ fn get_patch(r: &mut Reader<'_>, size: (u32, u32)) -> Result<StepPatch> {
             return Err(INVALID);
         }
         let mut bits = Box::new([0u64; TILE_TEXELS / 64]);
-        for (word, bytes) in bits.iter_mut().zip(r.take(TILE_TEXELS / 8)?.chunks_exact(8)) {
+        let raw = r.take(TILE_TEXELS / 8)?;
+        #[cfg(target_endian = "little")]
+        unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), bits.as_mut_ptr() as *mut u8, TILE_TEXELS / 8);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for (word, bytes) in bits.iter_mut().zip(raw.chunks_exact(8)) {
             *word = bytes.try_into().map(u64::from_le_bytes).map_err(|_| INVALID)?;
         }
         which.push((tile, bits));
