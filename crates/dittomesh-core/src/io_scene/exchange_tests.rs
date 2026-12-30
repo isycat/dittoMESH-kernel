@@ -628,6 +628,34 @@ fn bones_that_nothing_hangs_on_go_on_as_long_as_the_one_above() {
     }
 }
 
+#[test]
+fn the_last_bone_of_a_posed_glb_is_turned_with_its_joint() {
+    let (cube, _) = rigged_cube();
+    let mut skeleton = Skeleton::new("Arm");
+    let lower = skeleton.add_bone("Lower", None, [0.1, -1.0, 0.0], [0.1, 0.0, 0.0], 0.0);
+    skeleton.add_bone("Upper", Some(lower), [0.1, 0.0, 0.0], [0.1, 1.0, 0.0], 0.0);
+    let around_z = |degrees: f32| {
+        let half = degrees.to_radians() / 2.0;
+        [0.0, 0.0, half.sin(), half.cos()]
+    };
+    for (first, last) in [(0.0, 0.0), (0.0, 45.0), (30.0, 0.0), (30.0, 45.0)] {
+        skeleton.bones[0].pose_rotation = around_z(first);
+        skeleton.bones[1].pose_rotation = around_z(last);
+        let mut glb = export_glb_scene(&cube, Some(&skeleton), &[]);
+        // As in the files of others, which don't say where a bone ends.
+        let named: Vec<usize> = (0..glb.len() - 6).filter(|&i| glb[i..].starts_with(b"\"tail\"")).collect();
+        assert_eq!(named.len(), 2);
+        for at in named {
+            glb[at + 1] = b'_';
+        }
+        let bones = import_glb_scene(&glb).unwrap().skeleton.expect("skeleton").bones;
+        for (bone, end) in bones.iter().zip(skeleton.evaluate().world_tails) {
+            let off = bone.tail.iter().zip(end).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1e-5, "{first} {last} {}: {:?} instead of {end:?}", bone.name, bone.tail);
+        }
+    }
+}
+
 /// A cube with a top of its own material, and one more material that no face has.
 fn two_material_cube() -> Mesh {
     let mut cube = make_cube(1.0);
