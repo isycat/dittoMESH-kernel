@@ -289,6 +289,7 @@ pub struct GpuViewport {
     depth_tris_vbo: DynamicVertexBuffer,
     overlay_gens: GpuOverlayGenerations,
     mip_upload_scratch: Vec<u32>,
+    mip_rects_scratch: Vec<[u32; 4]>,
     /// Of each run: mesh, first index, number of indices, bind group, whether it is selected, and which of a pair of pipelines draws it.
     draw_batches_scratch: Vec<(u64, u32, u32, usize, bool, usize)>,
     emissive_batches_scratch: Vec<(u64, u32, u32, usize, usize)>,
@@ -426,6 +427,7 @@ impl GpuViewport {
             depth_tris_vbo: DynamicVertexBuffer::new(),
             overlay_gens: GpuOverlayGenerations::default(),
             mip_upload_scratch: Vec::new(),
+            mip_rects_scratch: Vec::new(),
             draw_batches_scratch: Vec::new(),
             emissive_batches_scratch: Vec::new(),
             hidden_backs: HashMap::new(),
@@ -594,7 +596,9 @@ impl GpuViewport {
             }
             let (mut pw, mut ph) = (width, height);
             let base_slice = &pixels_argb[..(width as usize) * (height as usize)];
-            entry.has_non_black_rgb = has_non_black_rgb_slice(base_slice);
+            let (has_non_black_rgb, is_uniform) = scan_texture_flags(base_slice);
+            let uniform_fill = base_slice.first().copied().unwrap_or(0);
+            entry.has_non_black_rgb = has_non_black_rgb;
             for level in 1..mip_levels {
                 let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
                 let dst_idx = (level - 1) as usize;
@@ -603,12 +607,16 @@ impl GpuViewport {
                     if entry.mip_levels_cpu[dst_idx].len() != needed {
                         entry.mip_levels_cpu[dst_idx].resize(needed, 0);
                     }
-                    if level == 1 {
+                    if is_uniform {
+                        entry.mip_levels_cpu[dst_idx].fill(uniform_fill);
+                    } else if level == 1 {
                         downsample_box_into_argb(base_slice, pw, ph, &mut entry.mip_levels_cpu[0], nw, nh, average);
                     } else {
                         let (head, tail) = entry.mip_levels_cpu.split_at_mut(dst_idx);
                         downsample_box_into_argb(&head[dst_idx - 1], pw, ph, &mut tail[0], nw, nh, average);
                     }
+                } else if is_uniform {
+                    entry.mip_levels_cpu.push(vec![uniform_fill; needed]);
                 } else {
                     let src: &[u32] = if level == 1 {
                         base_slice
@@ -695,9 +703,12 @@ impl GpuViewport {
         if entry.mip_levels_cpu.len() != expected_cpu_mips {
             return self.upload_texture_bgra(tex_key, full_width, full_height, full_pixels_argb, revision);
         }
-        let mut level_rects: Vec<[u32; 4]> = Vec::with_capacity(rects_xywh.len());
+        let mut level_rects = std::mem::take(&mut self.mip_rects_scratch);
+        level_rects.clear();
+        level_rects.reserve(rects_xywh.len());
         for &[x, y, rw, rh] in rects_xywh {
             if rw == 0 || rh == 0 || x + rw > full_width || y + rh > full_height {
+                self.mip_rects_scratch = level_rects;
                 return false;
             }
             level_rects.push([x, y, x + rw, y + rh]);
@@ -788,18 +799,26 @@ impl GpuViewport {
             for &[lx0, ly0, lx1, ly1] in &level_rects {
                 let lr_w = lx1 - lx0;
                 let lr_h = ly1 - ly0;
-                downsample_box_region_argb(
-                    src_slice,
-                    pw,
-                    ph,
-                    dst_slice,
-                    lw,
-                    lh,
-                    [lx0, ly0, lx1, ly1],
-                    &mut upload_scratch,
-                    average,
-                );
-                let px_len = (lr_w as usize) * (lr_h as usize);
+                let upload_slice: &[u32] = if lx0 == 0 && lr_w == lw {
+                    downsample_box_band_argb(src_slice, pw, ph, dst_slice, lw, lh, ly0, ly1, average);
+                    let first = (ly0 as usize) * (lw as usize);
+                    let last = (ly1 as usize) * (lw as usize);
+                    &dst_slice[first..last]
+                } else {
+                    downsample_box_region_argb(
+                        src_slice,
+                        pw,
+                        ph,
+                        dst_slice,
+                        lw,
+                        lh,
+                        [lx0, ly0, lx1, ly1],
+                        &mut upload_scratch,
+                        average,
+                    );
+                    let px_len = (lr_w as usize) * (lr_h as usize);
+                    &upload_scratch[..px_len]
+                };
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &entry.texture,
@@ -807,7 +826,7 @@ impl GpuViewport {
                         origin: wgpu::Origin3d { x: lx0, y: ly0, z: 0 },
                         aspect: wgpu::TextureAspect::All,
                     },
-                    bytemuck::cast_slice::<u32, u8>(&upload_scratch[..px_len]),
+                    bytemuck::cast_slice::<u32, u8>(upload_slice),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: if lr_h > 1 { Some(lr_w * 4) } else { None },
@@ -820,6 +839,7 @@ impl GpuViewport {
             ph = lh;
         }
         self.mip_upload_scratch = upload_scratch;
+        self.mip_rects_scratch = level_rects;
         entry.revision = revision;
         true
     }
@@ -1866,6 +1886,114 @@ fn has_non_black_rgb_slice(pixels: &[u32]) -> bool {
 }
 
 #[inline(always)]
+fn scan_texture_flags_chunk(pixels: &[u32], first: u32) -> (bool, bool) {
+    let mut non_black = false;
+    let mut uniform = true;
+    let mut chunks = pixels.chunks_exact(8);
+    for c in &mut chunks {
+        let or_all = c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7];
+        if (or_all & 0x00FF_FFFF) != 0 {
+            non_black = true;
+        }
+        if uniform {
+            let diff = (c[0] ^ first)
+                | (c[1] ^ first)
+                | (c[2] ^ first)
+                | (c[3] ^ first)
+                | (c[4] ^ first)
+                | (c[5] ^ first)
+                | (c[6] ^ first)
+                | (c[7] ^ first);
+            if diff != 0 {
+                uniform = false;
+            }
+        }
+        if non_black && !uniform {
+            return (true, false);
+        }
+    }
+    for &p in chunks.remainder() {
+        if (p & 0x00FF_FFFF) != 0 {
+            non_black = true;
+        }
+        if p != first {
+            uniform = false;
+        }
+    }
+    (non_black, uniform)
+}
+
+/// Returns `(has_non_black_rgb, is_uniform)` in a single early-exiting pass.
+/// Non-uniform textured maps return `(true, false)` within the first 64 pixels.
+fn scan_texture_flags(pixels: &[u32]) -> (bool, bool) {
+    let Some(&first) = pixels.first() else {
+        return (false, true);
+    };
+    let first_non_black = (first & 0x00FF_FFFF) != 0;
+    if pixels.len() < PARALLEL_MIP_TEXELS {
+        let (nb, uni) = scan_texture_flags_chunk(pixels, first);
+        return (first_non_black || nb, uni);
+    }
+    let probe_len = 64.min(pixels.len());
+    let (probe_nb, probe_uni) = scan_texture_flags_chunk(&pixels[..probe_len], first);
+    if (first_non_black || probe_nb) && !probe_uni {
+        return (true, false);
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let found_nb = AtomicBool::new(first_non_black || probe_nb);
+    let found_diff = AtomicBool::new(!probe_uni);
+    let rest = &pixels[probe_len..];
+    dittomesh_core::pool::parallel_for(rest.len(), 16_384, |beg, end| {
+        let mut pos = beg;
+        while pos < end {
+            let nb_done = found_nb.load(Ordering::Relaxed);
+            let diff_done = found_diff.load(Ordering::Relaxed);
+            if nb_done && diff_done {
+                return;
+            }
+            let step_end = (pos + 4096).min(end);
+            let slice = &rest[pos..step_end];
+            if nb_done {
+                let mut chunks = slice.chunks_exact(8);
+                for c in &mut chunks {
+                    let diff = (c[0] ^ first)
+                        | (c[1] ^ first)
+                        | (c[2] ^ first)
+                        | (c[3] ^ first)
+                        | (c[4] ^ first)
+                        | (c[5] ^ first)
+                        | (c[6] ^ first)
+                        | (c[7] ^ first);
+                    if diff != 0 {
+                        found_diff.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+                if chunks.remainder().iter().any(|&p| p != first) {
+                    found_diff.store(true, Ordering::Relaxed);
+                    return;
+                }
+            } else if diff_done {
+                if has_non_black_rgb_chunk(slice) {
+                    found_nb.store(true, Ordering::Relaxed);
+                    return;
+                }
+            } else {
+                let (nb, uni) = scan_texture_flags_chunk(slice, first);
+                if nb {
+                    found_nb.store(true, Ordering::Relaxed);
+                }
+                if !uni {
+                    found_diff.store(true, Ordering::Relaxed);
+                }
+            }
+            pos = step_end;
+        }
+    });
+    (found_nb.load(Ordering::Relaxed), !found_diff.load(Ordering::Relaxed))
+}
+
+#[inline(always)]
 fn avg4_argb(p0: u32, p1: u32, p2: u32, p3: u32) -> u32 {
     let rb = ((p0 & 0x00FF_00FF)
         + (p1 & 0x00FF_00FF)
@@ -2044,6 +2172,72 @@ fn coalesce_mip_rects(rects: &mut Vec<[u32; 4]>) {
     }
 }
 
+/// Incrementally updates full-width rows `y0..y1` of mip `(dw, dh)` directly in place with zero scratch copy.
+#[allow(clippy::too_many_arguments)]
+fn downsample_box_band_argb(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dw: u32,
+    dh: u32,
+    y0: u32,
+    y1: u32,
+    average: Averaging,
+) {
+    match average {
+        Averaging::Plain => downsample_band_rows(src, sw, sh, dst, dw, dh, y0, y1, avg4_argb),
+        Averaging::Light => {
+            let t = light_tables();
+            downsample_band_rows(src, sw, sh, dst, dw, dh, y0, y1, |a, b, c, d| avg4_srgb(t, a, b, c, d));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn downsample_band_rows<F>(
+    src: &[u32],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u32],
+    dw: u32,
+    dh: u32,
+    y0: u32,
+    y1: u32,
+    average: F,
+) where
+    F: Fn(u32, u32, u32, u32) -> u32 + Sync,
+{
+    let (sw_u, dw_u) = (sw as usize, dw as usize);
+    let band_h = (y1 - y0) as usize;
+    assert!(y1 <= dh && dst.len() >= dw_u * dh as usize && src.len() >= sw_u * sh as usize);
+    let dst_ptr = RowsPtr(dst.as_mut_ptr());
+    let rows_per_chunk = (PARALLEL_MIP_TEXELS / dw_u.max(1)).max(1);
+    dittomesh_core::pool::parallel_for(band_h, rows_per_chunk, |row_start, row_end| {
+        let dst_ptr = dst_ptr;
+        for row in row_start..row_end {
+            let y = y0 as usize + row;
+            let r0 = (y * 2).min(sh as usize - 1) * sw_u;
+            let r1 = (y * 2 + 1).min(sh as usize - 1) * sw_u;
+            // Each thread gets its own rows of the level.
+            let level_row = unsafe { std::slice::from_raw_parts_mut(dst_ptr.0.add(y * dw_u), dw_u) };
+            if dw_u * 2 <= sw_u {
+                let (top, bottom) = (&src[r0..r0 + dw_u * 2], &src[r1..r1 + dw_u * 2]);
+                for (texel, (a, b)) in level_row.iter_mut().zip(top.chunks_exact(2).zip(bottom.chunks_exact(2))) {
+                    *texel = average(a[0], a[1], b[0], b[1]);
+                }
+                continue;
+            }
+            for (x, texel) in level_row.iter_mut().enumerate() {
+                let sx0 = (x * 2).min(sw_u - 1);
+                let sx1 = (x * 2 + 1).min(sw_u - 1);
+                *texel = average(src[r0 + sx0], src[r0 + sx1], src[r1 + sx0], src[r1 + sx1]);
+            }
+        }
+    });
+}
+
 /// Incrementally updates `rect` of mip `(dw, dh)` from the previous mip `(sw, sh)` using a 2x2 box filter
 /// (strictly 4 source texel reads per dirty output texel — O(dirty_rect) across the entire mip chain, zero u32 overflow).
 #[allow(clippy::too_many_arguments)]
@@ -2181,6 +2375,39 @@ mod tests {
         large.fill(0xFF00_0000);
         large[0] = 0xFF00_0100;
         assert!(has_non_black_rgb_slice(&large));
+    }
+
+    #[test]
+    fn scan_texture_flags_and_band_downsample_match_reference() {
+        assert_eq!(scan_texture_flags(&[]), (false, true));
+        assert_eq!(scan_texture_flags(&[0xFF00_0000; 17]), (false, true));
+        assert_eq!(scan_texture_flags(&[0xFF80_80FF; 17]), (true, true));
+        let mut mixed = vec![0xFF00_0000u32; PARALLEL_MIP_TEXELS + 257];
+        assert_eq!(scan_texture_flags(&mixed), (false, true));
+        mixed[PARALLEL_MIP_TEXELS + 256] = 0x7F00_0000;
+        assert_eq!(scan_texture_flags(&mixed), (false, false));
+        mixed[PARALLEL_MIP_TEXELS + 100] = 0xFF00_0001;
+        assert_eq!(scan_texture_flags(&mixed), (true, false));
+
+        let mut uni_non_black = vec![0xFF80_80FFu32; PARALLEL_MIP_TEXELS + 13];
+        assert_eq!(scan_texture_flags(&uni_non_black), (true, true));
+        uni_non_black[PARALLEL_MIP_TEXELS + 12] = 0xFF80_80FE;
+        assert_eq!(scan_texture_flags(&uni_non_black), (true, false));
+
+        for (sw, sh) in [(601u32, 523u32), (256, 128), (3, 1)] {
+            let src: Vec<u32> = (0..sw * sh).map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 7)).collect();
+            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+            for average in [Averaging::Plain, Averaging::Light] {
+                let expected = downsample_box_argb(&src, sw, sh, dw, dh, average);
+                let mut band_out = vec![0u32; (dw * dh) as usize];
+                let mid = (dh / 2).max(1);
+                downsample_box_band_argb(&src, sw, sh, &mut band_out, dw, dh, 0, mid, average);
+                if mid < dh {
+                    downsample_box_band_argb(&src, sw, sh, &mut band_out, dw, dh, mid, dh, average);
+                }
+                assert_eq!(band_out, expected, "band {sw}x{sh} {average:?}");
+            }
+        }
     }
 
     #[test]

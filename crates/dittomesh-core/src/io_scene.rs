@@ -514,7 +514,7 @@ fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
 /// The material slot of every triangle.
 fn triangle_slots(mesh: &Mesh) -> Vec<u32> {
     let tc = mesh.geom.tri_count();
-    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    let of_face = crate::dynamesh::paint::face_slots_cow(&mesh.attrs);
     if of_face.is_empty() {
         return vec![0; tc];
     }
@@ -1138,7 +1138,7 @@ fn has_materials(mesh: &Mesh) -> bool {
     if !mesh.material_names.is_empty() {
         return true;
     }
-    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    let of_face = crate::dynamesh::paint::face_slots_cow(&mesh.attrs);
     if of_face.is_empty() {
         return false;
     }

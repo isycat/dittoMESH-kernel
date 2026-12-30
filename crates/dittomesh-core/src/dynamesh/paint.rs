@@ -2240,9 +2240,9 @@ impl Remap {
         &self,
         blank: T,
         copies: bool,
-        place: &(dyn Fn([f32; 2]) -> (f32, f32) + Sync),
-        copy: &(dyn Fn(usize) -> T + Sync),
-        sample: &(dyn Fn(f32, f32) -> T + Sync),
+        place: impl Fn([f32; 2]) -> (f32, f32) + Sync,
+        copy: impl Fn(usize) -> T + Sync,
+        sample: impl Fn(f32, f32) -> T + Sync,
     ) -> Vec<T> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let (old_w, old_h) = (self.old_size.0 as usize, self.old_size.1 as usize);
@@ -2300,6 +2300,14 @@ fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] 
     let p10 = map[y0 * w + x1];
     let p01 = map[y1 * w + x0];
     let p11 = map[y1 * w + x1];
+    if p00 == p10 && p00 == p01 && p00 == p11 {
+        return [
+            ((p00 >> 24) & 0xFF) as f32,
+            ((p00 >> 16) & 0xFF) as f32,
+            ((p00 >> 8) & 0xFF) as f32,
+            (p00 & 0xFF) as f32,
+        ];
+    }
     let lerp_ch = |shift: u32| -> f32 {
         let a = ((p00 >> shift) & 0xFF) as f32;
         let b = ((p10 >> shift) & 0xFF) as f32;
@@ -2314,7 +2322,7 @@ fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] 
 
 /// One set of maps from those of the material slots. `source` tells for each texel where it lies in
 /// a texture of the same size, and its slot.
-fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> Option<([f32; 2], u32)> + Sync)) -> PackedPbrMaps {
+fn join(slots: &SlotMaps, (w, h): (u32, u32), source: impl Fn(usize, usize) -> Option<([f32; 2], u32)> + Sync) -> PackedPbrMaps {
     let (w_us, h_us) = (w as usize, h as usize);
     let (inv_w, inv_h) = (1.0 / w as f32, 1.0 / h as f32);
     let plane = |(of, blank): PackedPlane, inv_glow: Option<f32>| -> Vec<u32> {
@@ -2444,7 +2452,7 @@ impl MaterialLayerStack {
         }
         // The texture set may have tiles, and the maps repeat in each.
         let (tw, th) = (w / self.udim_cols.max(1) as usize, h / self.udim_rows.max(1) as usize);
-        let maps = join(&slots, (self.width, self.height), &|x, y| {
+        let maps = join(&slots, (self.width, self.height), |x, y| {
             let slot = owner[y * w + x].load(Ordering::Relaxed);
             let along = |c: usize, tile: usize, size: usize| ((c % tile) as f32 + 0.5) / tile as f32 * size as f32;
             (slot != FREE).then(|| ([along(x, tw, w), along(y, th, h)], slot))
@@ -2481,9 +2489,9 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap, slots: Option<&Slo
     uv_fills(&stack.layers, &mut fills);
     if let Some(slots) = slots {
         fills.retain(|fill| fill.id != slots.layer || fill.mask_effect.is_some());
-        let mut joined = join(slots, remap.size, &|x, y| {
+        let mut joined = join(slots, remap.size, |x, y| {
             let i = remap.src.index(x, y)?;
-            let at = remap.src.at(x, y);
+            let at = remap.src.texels[i];
             (!at[0].is_nan()).then(|| (at, remap.slots.get(i).copied().unwrap_or(0)))
         });
         remap.turn_packed(&mut joined.normal);
