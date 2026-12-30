@@ -742,13 +742,18 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
     }
 
     let mut chosen_role: Option<Vec<u8>> = None;
+    let mut role = vec![0u8; vc]; // 0=unknown, 1=face_center, 2=edge_mid, 3=original
+    let mut queue = Vec::with_capacity(vc);
     for (seed, seed_role) in candidates {
-        let mut role = vec![0u8; vc]; // 0=unknown, 1=face_center, 2=edge_mid, 3=original
+        role.fill(0);
         role[seed] = seed_role;
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(seed);
+        queue.clear();
+        queue.push(seed);
+        let mut head = 0usize;
         let mut ok = true;
-        while let Some(u) = queue.pop_front() {
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
             let ru = role[u];
             let u_quads = vq_slice(u);
             if ru == 1 && u_quads.len() != 4 {
@@ -764,22 +769,22 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
                 match ru {
                     1 => {
                         for w in [adj1, adj2] {
-                            if role[w] == 0 { role[w] = 2; queue.push_back(w); }
+                            if role[w] == 0 { role[w] = 2; queue.push(w); }
                             else if role[w] != 2 { ok = false; }
                         }
-                        if role[opp] == 0 { role[opp] = 3; queue.push_back(opp); }
+                        if role[opp] == 0 { role[opp] = 3; queue.push(opp); }
                         else if role[opp] != 3 { ok = false; }
                     }
                     3 => {
                         for w in [adj1, adj2] {
-                            if role[w] == 0 { role[w] = 2; queue.push_back(w); }
+                            if role[w] == 0 { role[w] = 2; queue.push(w); }
                             else if role[w] != 2 { ok = false; }
                         }
-                        if role[opp] == 0 { role[opp] = 1; queue.push_back(opp); }
+                        if role[opp] == 0 { role[opp] = 1; queue.push(opp); }
                         else if role[opp] != 1 { ok = false; }
                     }
                     2 => {
-                        if role[opp] == 0 { role[opp] = 2; queue.push_back(opp); }
+                        if role[opp] == 0 { role[opp] = 2; queue.push(opp); }
                         else if role[opp] != 2 { ok = false; }
                     }
                     _ => {}
@@ -789,7 +794,7 @@ fn coarsen_quad_grid_once(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Option<C
             if !ok { break; }
         }
         if ok && role.iter().all(|&r| r != 0) && role.iter().filter(|&&r| r == 1).count() * 4 == fc {
-            chosen_role = Some(role);
+            chosen_role = Some(std::mem::take(&mut role));
             break;
         }
     }

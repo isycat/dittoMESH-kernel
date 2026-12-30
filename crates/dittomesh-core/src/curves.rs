@@ -298,21 +298,34 @@ pub fn bspline_basis(n_ctrl: usize, degree: usize, knots: &[f32], u: f32) -> Vec
     let u_max = knots[n_ctrl];
     let uc = u.clamp(u_min, u_max);
 
-    // Degree 0 basis
+    // Degree 0 basis; track active `[lo..=hi]` span so elevation stays `O(degree^2)` in place.
+    let mut lo = n_ctrl;
+    let mut hi = 0usize;
     for i in 0..n_ctrl {
         let in_span = (uc >= knots[i] && uc < knots[i + 1])
             || (uc == u_max && uc >= knots[i] && uc <= knots[i + 1] && knots[i] < knots[i + 1]);
-        n[i] = if in_span { 1.0 } else { 0.0 };
+        if in_span {
+            n[i] = 1.0;
+            if lo == n_ctrl {
+                lo = i;
+            }
+            hi = i;
+        }
     }
     // Special clamp at exact right endpoint u == u_max
-    if (uc - u_max).abs() < 1e-7 && n.iter().all(|&v| v == 0.0) {
+    if (uc - u_max).abs() < 1e-7 && lo == n_ctrl {
         n[n_ctrl - 1] = 1.0;
+        lo = n_ctrl - 1;
+        hi = n_ctrl - 1;
+    }
+    if lo == n_ctrl {
+        return n;
     }
 
-    // Elevate degree 1..=p
-    let mut next = vec![0.0f32; n_ctrl];
+    // Elevate degree 1..=p in place (ascending `i` reads `n[i]` and untouched `n[i + 1]`).
     for p in 1..=degree {
-        for i in 0..n_ctrl {
+        let start = lo.saturating_sub(p);
+        for i in start..=hi {
             let d1 = knots[i + p] - knots[i];
             let a = if d1.abs() > 1e-9 { (uc - knots[i]) / d1 * n[i] } else { 0.0 };
             let b = if i + 1 < n_ctrl {
@@ -321,11 +334,84 @@ pub fn bspline_basis(n_ctrl: usize, degree: usize, knots: &[f32], u: f32) -> Vec
             } else {
                 0.0
             };
-            next[i] = a + b;
+            n[i] = a + b;
         }
-        std::mem::swap(&mut n, &mut next);
     }
     n
+}
+
+/// Zero-allocation stack-backed evaluation of non-zero B-spline basis terms `(index, value)`.
+fn eval_bspline_nonzero(n_ctrl: usize, degree: usize, knots: &[f32], u: f32, mut emit: impl FnMut(usize, f32)) {
+    if n_ctrl == 0 || knots.len() < n_ctrl + degree + 1 {
+        return;
+    }
+    let u_min = knots[degree];
+    let u_max = knots[n_ctrl];
+    let uc = u.clamp(u_min, u_max);
+
+    let mut lo = n_ctrl;
+    let mut hi = 0usize;
+    for i in 0..n_ctrl {
+        let in_span = (uc >= knots[i] && uc < knots[i + 1])
+            || (uc == u_max && uc >= knots[i] && uc <= knots[i + 1] && knots[i] < knots[i + 1]);
+        if in_span {
+            if lo == n_ctrl {
+                lo = i;
+            }
+            hi = i;
+        }
+    }
+    let endpoint_fallback = (uc - u_max).abs() < 1e-7 && lo == n_ctrl;
+    if endpoint_fallback {
+        lo = n_ctrl - 1;
+        hi = n_ctrl - 1;
+    }
+    if lo == n_ctrl {
+        return;
+    }
+
+    let base = lo.saturating_sub(degree);
+    let span_len = hi - base + 1;
+    if span_len <= 32 {
+        let mut local = [0.0f32; 32];
+        if endpoint_fallback {
+            local[lo - base] = 1.0;
+        } else {
+            for i in lo..=hi {
+                let in_span = (uc >= knots[i] && uc < knots[i + 1])
+                    || (uc == u_max && uc >= knots[i] && uc <= knots[i + 1] && knots[i] < knots[i + 1]);
+                if in_span {
+                    local[i - base] = 1.0;
+                }
+            }
+        }
+        for p in 1..=degree {
+            let start = lo.saturating_sub(p);
+            for i in start..=hi {
+                let li = i - base;
+                let d1 = knots[i + p] - knots[i];
+                let a = if d1.abs() > 1e-9 { (uc - knots[i]) / d1 * local[li] } else { 0.0 };
+                let b = if i + 1 <= hi {
+                    let d2 = knots[i + p + 1] - knots[i + 1];
+                    if d2.abs() > 1e-9 { (knots[i + p + 1] - uc) / d2 * local[li + 1] } else { 0.0 }
+                } else {
+                    0.0
+                };
+                local[li] = a + b;
+            }
+        }
+        for (offset, &val) in local[..span_len].iter().enumerate() {
+            if val != 0.0 {
+                emit(base + offset, val);
+            }
+        }
+    } else {
+        for (i, val) in bspline_basis(n_ctrl, degree, knots, u).into_iter().enumerate() {
+            if val != 0.0 {
+                emit(i, val);
+            }
+        }
+    }
 }
 
 /// Rational NURBS 3D curve (homogeneous control points `[x, y, z, w]`).
@@ -349,17 +435,16 @@ impl NurbsCurve3D {
         if n == 0 {
             return [0.0; 3];
         }
-        let basis = bspline_basis(n, self.degree, &self.knots, u);
         let mut num = [0.0f32; 3];
         let mut den = 0.0f32;
-        for (i, &b) in basis.iter().enumerate() {
+        eval_bspline_nonzero(n, self.degree, &self.knots, u, |i, b| {
             let cp = self.control_points[i];
             let bw = b * cp[3].max(1e-6);
             num[0] += cp[0] * bw;
             num[1] += cp[1] * bw;
             num[2] += cp[2] * bw;
             den += bw;
-        }
+        });
         if den > 1e-9 {
             let inv = 1.0 / den;
             [num[0] * inv, num[1] * inv, num[2] * inv]
@@ -407,22 +492,30 @@ impl NurbsSurface3D {
         if self.nu == 0 || self.nv == 0 || self.grid.len() < self.nu * self.nv {
             return [0.0; 3];
         }
-        let bu = bspline_basis(self.nu, self.degree_u, &self.knots_u, u);
-        let bv = bspline_basis(self.nv, self.degree_v, &self.knots_v, v);
+        let mut bu = [(0usize, 0.0f32); 32];
+        let mut bu_len = 0usize;
+        let mut bu_overflow = Vec::new();
+        eval_bspline_nonzero(self.nu, self.degree_u, &self.knots_u, u, |i, b| {
+            if bu_len < bu.len() {
+                bu[bu_len] = (i, b);
+                bu_len += 1;
+            } else {
+                bu_overflow.push((i, b));
+            }
+        });
         let mut num = [0.0f32; 3];
         let mut den = 0.0f32;
-        for j in 0..self.nv {
-            if bv[j] == 0.0 { continue; }
-            for i in 0..self.nu {
-                if bu[i] == 0.0 { continue; }
-                let cp = self.grid[j * self.nu + i];
-                let w = bu[i] * bv[j] * cp[3].max(1e-6);
+        eval_bspline_nonzero(self.nv, self.degree_v, &self.knots_v, v, |j, bv_j| {
+            let row_off = j * self.nu;
+            for &(i, bu_i) in bu[..bu_len].iter().chain(&bu_overflow) {
+                let cp = self.grid[row_off + i];
+                let w = bu_i * bv_j * cp[3].max(1e-6);
                 num[0] += cp[0] * w;
                 num[1] += cp[1] * w;
                 num[2] += cp[2] * w;
                 den += w;
             }
-        }
+        });
         if den > 1e-9 {
             let inv = 1.0 / den;
             [num[0] * inv, num[1] * inv, num[2] * inv]
@@ -443,20 +536,20 @@ impl NurbsSurface3D {
         if valid {
             let bu_nz: Vec<Vec<(usize, f32)>> = (0..=su)
                 .map(|i| {
-                    bspline_basis(self.nu, self.degree_u, &self.knots_u, i as f32 * inv_su)
-                        .into_iter()
-                        .enumerate()
-                        .filter(|&(_, b)| b != 0.0)
-                        .collect()
+                    let mut terms = Vec::with_capacity(self.degree_u + 1);
+                    eval_bspline_nonzero(self.nu, self.degree_u, &self.knots_u, i as f32 * inv_su, |idx, b| {
+                        terms.push((idx, b));
+                    });
+                    terms
                 })
                 .collect();
             let bv_nz: Vec<Vec<(usize, f32)>> = (0..=sv)
                 .map(|j| {
-                    bspline_basis(self.nv, self.degree_v, &self.knots_v, j as f32 * inv_sv)
-                        .into_iter()
-                        .enumerate()
-                        .filter(|&(_, b)| b != 0.0)
-                        .collect()
+                    let mut terms = Vec::with_capacity(self.degree_v + 1);
+                    eval_bspline_nonzero(self.nv, self.degree_v, &self.knots_v, j as f32 * inv_sv, |idx, b| {
+                        terms.push((idx, b));
+                    });
+                    terms
                 })
                 .collect();
             let row_len = su + 1;
