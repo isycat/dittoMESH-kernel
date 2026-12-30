@@ -535,32 +535,31 @@ pub fn uv_unwrap_slim(
         ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, false);
     }
 
-    // Solve all islands in parallel across CPU cores!
-    let island_results: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
-        let slots: Vec<std::sync::Mutex<Vec<[f32; 2]>>> = (0..islands.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
-        crate::pool::parallel_for(islands.len(), 1, |s, e| {
-            for idx in s..e {
-                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations);
-                *slots[idx].lock().unwrap() = solved;
-            }
-        });
-        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
-    } else {
-        islands
-            .iter()
-            .map(|isl| solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations))
-            .collect()
-    };
-
-    for (island, isl_uvs) in islands.iter().zip(island_results.iter()) {
+    // Solve all islands in parallel across CPU cores and write directly into each island's disjoint corner slots!
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    let write_island = |island: &UvIsland, isl_uvs: &[[f32; 2]]| unsafe {
+        let dst = cuv_p as *mut [f32; 2];
         for (lt, &gt) in island.tris.iter().enumerate() {
             let tb = gt as usize * 3;
             let lb = lt * 3;
             if lb + 2 < isl_uvs.len() {
-                corner_uvs[tb] = isl_uvs[lb];
-                corner_uvs[tb + 1] = isl_uvs[lb + 1];
-                corner_uvs[tb + 2] = isl_uvs[lb + 2];
+                *dst.add(tb) = isl_uvs[lb];
+                *dst.add(tb + 1) = isl_uvs[lb + 1];
+                *dst.add(tb + 2) = isl_uvs[lb + 2];
             }
+        }
+    };
+    if islands.len() >= 2 {
+        crate::pool::parallel_for(islands.len(), 1, |s, e| {
+            for idx in s..e {
+                let solved = solve_slim_island(geom, &islands[idx], &seam_edges, &attrs.uv_pinned, iterations);
+                write_island(&islands[idx], &solved);
+            }
+        });
+    } else {
+        for isl in &islands {
+            let solved = solve_slim_island(geom, isl, &seam_edges, &attrs.uv_pinned, iterations);
+            write_island(isl, &solved);
         }
     }
 
@@ -606,8 +605,20 @@ pub fn uv_unwrap_pelt(
         ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, true);
     }
 
-    let island_results: Vec<Vec<[f32; 2]>> = if islands.len() >= 2 {
-        let slots: Vec<std::sync::Mutex<Vec<[f32; 2]>>> = (0..islands.len()).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let cuv_p = corner_uvs.as_mut_ptr() as usize;
+    let write_island = |island: &UvIsland, isl_uvs: &[[f32; 2]]| unsafe {
+        let dst = cuv_p as *mut [f32; 2];
+        for (lt, &gt) in island.tris.iter().enumerate() {
+            let tb = gt as usize * 3;
+            let lb = lt * 3;
+            if lb + 2 < isl_uvs.len() {
+                *dst.add(tb) = isl_uvs[lb];
+                *dst.add(tb + 1) = isl_uvs[lb + 1];
+                *dst.add(tb + 2) = isl_uvs[lb + 2];
+            }
+        }
+    };
+    if islands.len() >= 2 {
         crate::pool::parallel_for(islands.len(), 1, |s, e| {
             for idx in s..e {
                 let solved = solve_slim_island_with_options(
@@ -620,26 +631,13 @@ pub fn uv_unwrap_pelt(
                     true,
                     true,
                 );
-                *slots[idx].lock().unwrap() = solved;
+                write_island(&islands[idx], &solved);
             }
         });
-        slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
     } else {
-        islands
-            .iter()
-            .map(|isl| solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true))
-            .collect()
-    };
-
-    for (island, isl_uvs) in islands.iter().zip(island_results.iter()) {
-        for (lt, &gt) in island.tris.iter().enumerate() {
-            let tb = gt as usize * 3;
-            let lb = lt * 3;
-            if lb + 2 < isl_uvs.len() {
-                corner_uvs[tb] = isl_uvs[lb];
-                corner_uvs[tb + 1] = isl_uvs[lb + 1];
-                corner_uvs[tb + 2] = isl_uvs[lb + 2];
-            }
+        for isl in &islands {
+            let solved = solve_slim_island_with_options(geom, isl, &seam_edges, &attrs.uv_pinned, iterations, tension, true, true);
+            write_island(isl, &solved);
         }
     }
 
