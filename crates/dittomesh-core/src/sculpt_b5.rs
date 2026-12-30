@@ -479,22 +479,24 @@ pub fn sculpt_scene_project_dab(
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
                                 let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-                                if w > 1e-6 {
-                                    let d = fixed_dir.unwrap_or([-nx_ref[v], -ny_ref[v], -nz_ref[v]]);
-                                    let origin_back = [
-                                        vx - d[0] * half_max,
-                                        vy - d[1] * half_max,
-                                        vz - d[2] * half_max,
-                                    ];
-                                    if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
-                                        vx += (hit.position[0] - vx) * w;
-                                        vy += (hit.position[1] - vy) * w;
-                                        vz += (hit.position[2] - vz) * w;
-                                        *px.add(v) = vx;
-                                        *py.add(v) = vy;
-                                        *pz.add(v) = vz;
-                                        leaf_mod += 1;
+                                if m < 1.0 {
+                                    let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                    if w > 1e-6 {
+                                        let d = fixed_dir.unwrap_or([-nx_ref[v], -ny_ref[v], -nz_ref[v]]);
+                                        let origin_back = [
+                                            vx - d[0] * half_max,
+                                            vy - d[1] * half_max,
+                                            vz - d[2] * half_max,
+                                        ];
+                                        if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
+                                            vx += (hit.position[0] - vx) * w;
+                                            vy += (hit.position[1] - vy) * w;
+                                            vz += (hit.position[2] - vz) * w;
+                                            *px.add(v) = vx;
+                                            *py.add(v) = vy;
+                                            *pz.add(v) = vz;
+                                            leaf_mod += 1;
+                                        }
                                     }
                                 }
                             }
@@ -557,6 +559,9 @@ pub fn sculpt_scene_project_dab(
                 continue;
             }
             let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+            if m >= 1.0 {
+                continue;
+            }
             let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
             if w <= 1e-6 {
                 continue;
@@ -687,21 +692,23 @@ pub fn sculpt_multi_plane_scrape_dab(
                             let dz = vz - center[2];
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
-                                let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
-                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-                                if w > 1e-6 {
-                                    let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
-                                    let pn = if s_coord >= 0.0 { n_right } else { n_left };
-                                    let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
-                                    if signed_dist > 0.0 {
-                                        let push = signed_dist * w;
-                                        vx -= pn[0] * push;
-                                        vy -= pn[1] * push;
-                                        vz -= pn[2] * push;
-                                        *px.add(v) = vx;
-                                        *py.add(v) = vy;
-                                        *pz.add(v) = vz;
-                                        leaf_mod += 1;
+                                let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
+                                let pn = if s_coord >= 0.0 { n_right } else { n_left };
+                                let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
+                                if signed_dist > 0.0 {
+                                    let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
+                                    if m < 1.0 {
+                                        let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                        if w > 1e-6 {
+                                            let push = signed_dist * w;
+                                            vx -= pn[0] * push;
+                                            vy -= pn[1] * push;
+                                            vz -= pn[2] * push;
+                                            *px.add(v) = vx;
+                                            *py.add(v) = vy;
+                                            *pz.add(v) = vz;
+                                            leaf_mod += 1;
+                                        }
                                     }
                                 }
                             }
@@ -761,21 +768,22 @@ pub fn sculpt_multi_plane_scrape_dab(
             if d2 > r2 {
                 continue;
             }
-            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-            let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-            if w <= 1e-6 {
-                continue;
-            }
             let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
             let pn = if s_coord >= 0.0 { n_right } else { n_left };
             let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
             // Scrape removes material strictly above the tilted plane (`signed_dist > 0`).
             if signed_dist > 0.0 {
-                let push = signed_dist * w;
-                geom.px[v] -= pn[0] * push;
-                geom.py[v] -= pn[1] * push;
-                geom.pz[v] -= pn[2] * push;
-                modified += 1;
+                let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                if m < 1.0 {
+                    let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                    if w > 1e-6 {
+                        let push = signed_dist * w;
+                        geom.px[v] -= pn[0] * push;
+                        geom.py[v] -= pn[1] * push;
+                        geom.pz[v] -= pn[2] * push;
+                        modified += 1;
+                    }
+                }
             }
         }
         if modified > 0 {

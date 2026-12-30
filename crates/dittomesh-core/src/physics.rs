@@ -608,11 +608,14 @@ fn collide_point(col: &Collider, prev: [f32; 3], p: [f32; 3], thick: f32) -> Opt
                     p[2] - bmin[2],
                     bmax[2] - p[2],
                 ];
-                let (best_i, _) = dists
-                    .iter()
-                    .enumerate()
-                    .min_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap();
+                let mut best_i = 0usize;
+                let mut best_d = dists[0];
+                for (i, &d) in dists.iter().enumerate().skip(1) {
+                    if d < best_d {
+                        best_d = d;
+                        best_i = i;
+                    }
+                }
                 let mut out = p;
                 let n = match best_i {
                     0 => { out[0] = bmin[0]; [-1.0, 0.0, 0.0] }
@@ -630,8 +633,9 @@ fn collide_point(col: &Collider, prev: [f32; 3], p: [f32; 3], thick: f32) -> Opt
         Collider::StaticMesh { bvh, geom, thickness, friction } => {
             let eff_thick = thick + *thickness;
             let move_v = sub3(p, prev);
-            let move_len = len3(move_v);
-            if move_len > 1e-6 {
+            let move_len_sq = dot3(move_v, move_v);
+            if move_len_sq > 1e-12 {
+                let move_len = move_len_sq.sqrt();
                 let dir = scale3(move_v, 1.0 / move_len);
                 if let Some(hit) = bvh.raycast(geom, prev, dir, move_len + eff_thick) {
                     let ti = hit.tri_index as usize;

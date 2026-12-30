@@ -223,9 +223,15 @@ impl PackedPbrMaps {
     }
 
     #[inline]
-    fn base_with(&self, lut: &[f32; 256], i: usize) -> [f32; 4] {
+    fn base3_with(&self, lut: &[f32; 256], i: usize) -> [f32; 3] {
         let px = self.base[i];
-        [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize], 1.0]
+        [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize]]
+    }
+
+    #[inline]
+    fn base_with(&self, lut: &[f32; 256], i: usize) -> [f32; 4] {
+        let [r, g, b] = self.base3_with(lut, i);
+        [r, g, b, 1.0]
     }
 
     /// AO, roughness, metallic and height.
@@ -235,16 +241,28 @@ impl PackedPbrMaps {
     }
 
     #[inline]
-    fn emissive_at(&self, i: usize) -> [f32; 4] {
-        self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| {
+    fn emissive3_at(&self, i: usize) -> [f32; 3] {
+        self.emissive.get(i).map_or([0.0, 0.0, 0.0], |px| {
             let lit = |shift: u32| byte(px >> shift) * self.glow;
-            [lit(16), lit(8), lit(0), 1.0]
+            [lit(16), lit(8), lit(0)]
         })
     }
 
     #[inline]
+    fn emissive_at(&self, i: usize) -> [f32; 4] {
+        let [r, g, b] = self.emissive3_at(i);
+        [r, g, b, 1.0]
+    }
+
+    #[inline]
+    fn normal3_at(&self, i: usize) -> [f32; 3] {
+        self.normal.get(i).map_or([0.5, 0.5, 1.0], |px| [byte(px >> 16), byte(px >> 8), byte(*px)])
+    }
+
+    #[inline]
     fn normal_at(&self, i: usize) -> [f32; 4] {
-        self.normal.get(i).map_or(PbrTextureSet::DEFAULT_NORMAL, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+        let [x, y, z] = self.normal3_at(i);
+        [x, y, z, 1.0]
     }
 
     /// The normal, bilinear and wrapping. Straight up without a normal map.
@@ -320,11 +338,24 @@ impl PackedPbrMaps {
             ];
         }
         let taps = [upper + left, upper + right, lower + left, lower + right];
+        let [br, bg, bb] = bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty);
+        let em = if self.emissive.is_empty() {
+            PbrTextureSet::DEFAULT_EMISSIVE
+        } else {
+            let [er, eg, eb] = bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty);
+            [er, eg, eb, 1.0]
+        };
+        let nrm = if self.normal.is_empty() {
+            PbrTextureSet::DEFAULT_NORMAL
+        } else {
+            let [nx, ny, nz] = bilinear3(taps.map(|i| self.normal3_at(i)), tx, ty);
+            [nx, ny, nz, 1.0]
+        };
         [
-            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
+            [br, bg, bb, 1.0],
             if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
-            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
-            if self.normal.is_empty() { PbrTextureSet::DEFAULT_NORMAL } else { bilinear(taps.map(|i| self.normal_at(i)), tx, ty) },
+            em,
+            nrm,
         ]
     }
 
@@ -349,10 +380,10 @@ impl PackedPbrMaps {
         let exact = tx == 0.0 && ty == 0.0;
         let taps = [upper + left, upper + right, lower + left, lower + right];
         if (channels & FILL_BASE) != 0 {
-            let [r, g, b, _] = if exact {
-                self.base_with(lut, taps[0])
+            let [r, g, b] = if exact {
+                self.base3_with(lut, taps[0])
             } else {
-                bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty)
+                bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty)
             };
             out[0][s] += r * weight;
             out[1][s] += g * weight;
@@ -371,25 +402,23 @@ impl PackedPbrMaps {
             if (channels & FILL_METALLIC) != 0 { out[5][s] += met * weight; }
             if (channels & FILL_HEIGHT) != 0 { out[6][s] += h * weight; }
         }
-        if (channels & FILL_EMISSIVE) != 0 {
-            let [er, eg, eb, _] = if self.emissive.is_empty() {
-                self.emissive_at(0)
-            } else if exact {
-                self.emissive_at(taps[0])
+        if (channels & FILL_EMISSIVE) != 0 && !self.emissive.is_empty() {
+            let [er, eg, eb] = if exact {
+                self.emissive3_at(taps[0])
             } else {
-                bilinear(taps.map(|i| self.emissive_at(i)), tx, ty)
+                bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty)
             };
             out[7][s] += er * weight;
             out[8][s] += eg * weight;
             out[9][s] += eb * weight;
         }
         if let Some(nrm) = normal {
-            let [nx, ny, nz, _] = if self.normal.is_empty() {
-                PbrTextureSet::DEFAULT_NORMAL
+            let [nx, ny, nz] = if self.normal.is_empty() {
+                [0.5, 0.5, 1.0]
             } else if exact {
-                self.normal_at(taps[0])
+                self.normal3_at(taps[0])
             } else {
-                bilinear(taps.map(|i| self.normal_at(i)), tx, ty)
+                bilinear3(taps.map(|i| self.normal3_at(i)), tx, ty)
             };
             nrm[0][s] += nx * weight;
             nrm[1][s] += ny * weight;
@@ -410,10 +439,17 @@ impl PackedPbrMaps {
             return [self.base_with(lut, i), self.aorm_at(i), self.emissive_at(i)];
         }
         let taps = [upper + left, upper + right, lower + left, lower + right];
+        let [br, bg, bb] = bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty);
+        let em = if self.emissive.is_empty() {
+            PbrTextureSet::DEFAULT_EMISSIVE
+        } else {
+            let [er, eg, eb] = bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty);
+            [er, eg, eb, 1.0]
+        };
         [
-            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
+            [br, bg, bb, 1.0],
             if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
-            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
+            em,
         ]
     }
 
@@ -819,6 +855,15 @@ fn near_edge(coordinate: f32, edge_blend: f32) -> bool {
 
 #[inline]
 fn bilinear([c00, c10, c01, c11]: [[f32; 4]; 4], tx: f32, ty: f32) -> [f32; 4] {
+    std::array::from_fn(|k| {
+        let a = c00[k] + (c10[k] - c00[k]) * tx;
+        let b = c01[k] + (c11[k] - c01[k]) * tx;
+        a + (b - a) * ty
+    })
+}
+
+#[inline]
+fn bilinear3([c00, c10, c01, c11]: [[f32; 3]; 4], tx: f32, ty: f32) -> [f32; 3] {
     std::array::from_fn(|k| {
         let a = c00[k] + (c10[k] - c00[k]) * tx;
         let b = c01[k] + (c11[k] - c01[k]) * tx;

@@ -273,9 +273,11 @@ pub(crate) fn place_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, marked: &Bi
 
     let mut is_seam = vec![false; slots];
     mark_sharp_feature_seams(&data, angle_deg, &mut is_seam);
-    dissolve_noisy_micro_shards(&data, &mut is_seam);
-    prune_dead_end_seams(&data, &mut is_seam);
-    drop_creases_inside_charts(&data, &mut is_seam);
+    if is_seam.iter().any(|&s| s) {
+        dissolve_noisy_micro_shards(&data, &mut is_seam);
+        prune_dead_end_seams(&data, &mut is_seam);
+        drop_creases_inside_charts(&data, &mut is_seam);
+    }
     let mut kept = vec![false; slots];
     for e in marked.iter_ones().map(|e| e as usize).filter(|&e| e < slots && data.edge_alive[e]) {
         kept[e] = true;
