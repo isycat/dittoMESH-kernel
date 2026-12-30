@@ -6,7 +6,6 @@
 //! - Line Project (projects unmasked vertices onto a drawn half-space plane)
 //! - Dyntopo Detail Flood Fill (uniformly subdivides & collapses entire unmasked mesh to target edge length).
 
-use crate::det_hash::DetHashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::attr::{AttrDomain, AttributeStore, semantic};
@@ -872,6 +871,95 @@ pub fn sculpt_transform(
 
 /// Blender 5 **Mask Extract**: extracts masked triangles (`avg_mask >= threshold`) into a new standalone `Mesh`,
 /// optionally solidified with `thickness` (positive = outward along vertex normals) and closed rim walls!
+/// Marks each directed triangle half-edge `t * 3 + k` with `1` iff its undirected edge `(u, v)`
+/// occurs exactly once across `tris`, using O(V + T) lower-vertex bucketing (zero hash maps).
+fn mark_boundary_tri_edges(vc: usize, tris: &[[u32; 3]]) -> Vec<u8> {
+    let total = tris.len() * 3;
+    if total == 0 || vc == 0 {
+        return Vec::new();
+    }
+    let mut offsets = vec![0u32; vc + 1];
+    for &[a, b, c] in tris {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let lo = u.min(v) as usize;
+            offsets[lo + 1] += 1;
+        }
+    }
+    for i in 1..=vc {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut cur = offsets[..vc].to_vec();
+    let mut entries: Vec<(u32, u32)> = Vec::with_capacity(total);
+    // Every slot `0..total` is written once in the loop below.
+    let entries_ptr = entries.as_mut_ptr();
+    for (t, &[a, b, c]) in tris.iter().enumerate() {
+        let base = (t * 3) as u32;
+        for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+            let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+            let p = cur[lo] as usize;
+            cur[lo] = (p + 1) as u32;
+            unsafe {
+                entries_ptr.add(p).write((hi, base + k as u32));
+            }
+        }
+    }
+    unsafe {
+        entries.set_len(total);
+    }
+
+    let mut is_bnd = vec![0u8; total];
+    let mark_bucket = |slice: &mut [(u32, u32)], out: *mut u8| unsafe {
+        if slice.len() == 1 {
+            *out.add(slice[0].1 as usize) = 1;
+            return;
+        }
+        if slice.is_empty() {
+            return;
+        }
+        slice.sort_unstable_by_key(|&(hi, _)| hi);
+        let mut i = 0usize;
+        while i < slice.len() {
+            let hi = slice[i].0;
+            let mut j = i + 1;
+            while j < slice.len() && slice[j].0 == hi {
+                j += 1;
+            }
+            if j - i == 1 {
+                *out.add(slice[i].1 as usize) = 1;
+            }
+            i = j;
+        }
+    };
+
+    if vc >= 4096 {
+        let entries_p = entries.as_mut_ptr() as usize;
+        let bnd_p = is_bnd.as_mut_ptr() as usize;
+        let offs_ref = &offsets;
+        parallel_for(vc, 512, |vs, ve| unsafe {
+            let ep = entries_p as *mut (u32, u32);
+            let bp = bnd_p as *mut u8;
+            for lo in vs..ve {
+                let s = offs_ref[lo] as usize;
+                let e = offs_ref[lo + 1] as usize;
+                if s < e {
+                    let slice = std::slice::from_raw_parts_mut(ep.add(s), e - s);
+                    mark_bucket(slice, bp);
+                }
+            }
+        });
+    } else {
+        let bp = is_bnd.as_mut_ptr();
+        for lo in 0..vc {
+            let s = offsets[lo] as usize;
+            let e = offsets[lo + 1] as usize;
+            if s < e {
+                mark_bucket(&mut entries[s..e], bp);
+            }
+        }
+    }
+    is_bnd
+}
+
 pub fn mask_extract(
     geom: &GeometryStore,
     attrs: &AttributeStore,
@@ -921,37 +1009,54 @@ pub fn mask_extract(
     }
 
     let base_vc = positions.len();
-    // Find directed boundary edges of extracted sheet.
-    let mut edge_counts: DetHashMap<u64, u32> = DetHashMap::with_capacity_and_hasher(local_tris.len() * 2, Default::default());
-    for &[a, b, c] in &local_tris {
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-            *edge_counts.entry(key).or_insert(0) += 1;
-        }
-    }
+    // Find directed boundary edges of extracted sheet in O(V + T) without hashing.
+    let is_bnd = mark_boundary_tri_edges(base_vc, &local_tris);
     let mut boundary_edges = Vec::new();
-    let mut boundary_nbrs: DetHashMap<u32, Vec<u32>> = DetHashMap::default();
-    for &[a, b, c] in &local_tris {
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-            if edge_counts.get(&key).copied().unwrap_or(0) == 1 {
+    for (t, &[a, b, c]) in local_tris.iter().enumerate() {
+        let tb = t * 3;
+        for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+            if is_bnd[tb + k] != 0 {
                 boundary_edges.push((u, v));
-                boundary_nbrs.entry(u).or_default().push(v);
-                boundary_nbrs.entry(v).or_default().push(u);
             }
         }
     }
 
-    // Optional boundary smoothing (only reads/updates boundary vertices, zero per-iteration full clones).
-    if smooth_boundary_iters > 0 && !boundary_nbrs.is_empty() {
-        let bnd_list: Vec<(u32, Vec<u32>)> = boundary_nbrs.into_iter().collect();
-        let mut next_pos: Vec<[f32; 3]> = vec![[0.0; 3]; bnd_list.len()];
+    // Optional boundary smoothing (flat CSR over boundary vertices only, zero per-vertex Vec allocs).
+    if smooth_boundary_iters > 0 && !boundary_edges.is_empty() {
+        let mut bnd_deg = vec![0u32; base_vc];
+        for &(u, v) in &boundary_edges {
+            bnd_deg[u as usize] += 1;
+            bnd_deg[v as usize] += 1;
+        }
+        let mut vert_to_bnd = vec![NONE; base_vc];
+        let mut bnd_verts = Vec::new();
+        let mut bnd_offsets = vec![0u32];
+        for (v, &d) in bnd_deg.iter().enumerate() {
+            if d > 0 {
+                vert_to_bnd[v] = bnd_verts.len() as u32;
+                bnd_verts.push(v as u32);
+                bnd_offsets.push(*bnd_offsets.last().unwrap() + d);
+            }
+        }
+        let total_nbrs = *bnd_offsets.last().unwrap() as usize;
+        let mut bnd_cur = bnd_offsets[..bnd_verts.len()].to_vec();
+        let mut bnd_nbrs = vec![0u32; total_nbrs];
+        for &(u, v) in &boundary_edges {
+            let bu = vert_to_bnd[u as usize] as usize;
+            let pu = bnd_cur[bu] as usize;
+            bnd_cur[bu] = (pu + 1) as u32;
+            bnd_nbrs[pu] = v;
+
+            let bv = vert_to_bnd[v as usize] as usize;
+            let pv = bnd_cur[bv] as usize;
+            bnd_cur[bv] = (pv + 1) as u32;
+            bnd_nbrs[pv] = u;
+        }
+
+        let mut next_pos: Vec<[f32; 3]> = vec![[0.0; 3]; bnd_verts.len()];
         for _ in 0..smooth_boundary_iters {
-            for (idx, &(v, ref nbrs)) in bnd_list.iter().enumerate() {
-                if nbrs.is_empty() {
-                    next_pos[idx] = positions[v as usize];
-                    continue;
-                }
+            for (idx, &v) in bnd_verts.iter().enumerate() {
+                let nbrs = &bnd_nbrs[bnd_offsets[idx] as usize..bnd_offsets[idx + 1] as usize];
                 let (mut sx, mut sy, mut sz) = (0.0f32, 0.0f32, 0.0f32);
                 for &nb in nbrs {
                     let p = positions[nb as usize];
@@ -967,7 +1072,7 @@ pub fn mask_extract(
                     p[2] + (sz * inv - p[2]) * 0.4,
                 ];
             }
-            for (idx, &(v, _)) in bnd_list.iter().enumerate() {
+            for (idx, &v) in bnd_verts.iter().enumerate() {
                 positions[v as usize] = next_pos[idx];
             }
         }
@@ -1095,26 +1200,24 @@ pub fn mask_slice(
     carry.keep_verts(&kept);
 
     if fill_holes && !new_tris.is_empty() {
-        let mut edge_counts: DetHashMap<u64, u32> = DetHashMap::with_capacity_and_hasher(new_tris.len() * 2, Default::default());
-        for &[a, b, c] in &new_tris {
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-                *edge_counts.entry(key).or_insert(0) += 1;
-            }
-        }
-        let mut next_map: DetHashMap<u32, (u32, u32)> = DetHashMap::default();
-        for (&[a, b, c], &f) in new_tris.iter().zip(&from) {
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-                if edge_counts.get(&key).copied().unwrap_or(0) == 1 {
+        let vc_before_fill = ng.vertex_count();
+        let is_bnd = mark_boundary_tri_edges(vc_before_fill, &new_tris);
+        let mut next_edge = vec![(NONE, NONE); vc_before_fill];
+        let mut starts = Vec::new();
+        for (t, (&[a, b, c], &f)) in new_tris.iter().zip(&from).enumerate() {
+            let tb = t * 3;
+            for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+                if is_bnd[tb + k] != 0 {
                     // Reversed half-edge `(v -> u)` closes the hole with outward winding!
-                    next_map.insert(v, (u, f));
+                    if next_edge[v as usize].0 == NONE {
+                        starts.push(v);
+                    }
+                    next_edge[v as usize] = (u, f);
                 }
             }
         }
-        let mut visited = vec![false; ng.vertex_count()];
-        let keys: Vec<u32> = next_map.keys().copied().collect();
-        for start in keys {
+        let mut visited = vec![false; vc_before_fill];
+        for start in starts {
             if visited[start as usize] {
                 continue;
             }
@@ -1123,7 +1226,8 @@ pub fn mask_slice(
             while !visited[cur as usize] {
                 visited[cur as usize] = true;
                 loop_vs.push(cur);
-                if let Some(&(nx, _)) = next_map.get(&cur) {
+                let (nx, _) = next_edge[cur as usize];
+                if nx != NONE {
                     cur = nx;
                     if cur == start {
                         break;
@@ -1146,7 +1250,7 @@ pub fn mask_slice(
                     let a = loop_vs[i];
                     let b = loop_vs[(i + 1) % loop_vs.len()];
                     ng.push_triangle(a, b, center_v, fi);
-                    from.push(next_map.get(&a).map_or(NONE, |&(_, f)| f));
+                    from.push(next_edge[a as usize].1);
                     fi += 1;
                 }
             }
@@ -1253,17 +1357,46 @@ const MOST_FLOOD_FILL_TRIANGLES: f32 = 2_000_000.0;
 /// The finest edge a flood fill of the mesh goes to. The triangles come out about half as large as even ones
 /// with that edge, which the factor of two makes up for.
 fn least_flood_fill_edge(geom: &GeometryStore) -> f32 {
-    let at = |v: u32| [geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]];
-    let area: f64 = geom
-        .tri_indices
-        .chunks_exact(3)
-        .map(|tri| {
-            let [a, b, c] = [at(tri[0]), at(tri[1]), at(tri[2])];
-            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
-            let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-            0.5 * f64::from(cross.iter().map(|x| x * x).sum::<f32>().sqrt())
-        })
-        .sum();
+    let tc = geom.tri_count();
+    let tri_area = |t: usize| -> f64 {
+        let tb = t * 3;
+        let (a, b, c) = (
+            geom.tri_indices[tb] as usize,
+            geom.tri_indices[tb + 1] as usize,
+            geom.tri_indices[tb + 2] as usize,
+        );
+        let ux = geom.px[b] - geom.px[a];
+        let uy = geom.py[b] - geom.py[a];
+        let uz = geom.pz[b] - geom.pz[a];
+        let vx = geom.px[c] - geom.px[a];
+        let vy = geom.py[c] - geom.py[a];
+        let vz = geom.pz[c] - geom.pz[a];
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        0.5 * f64::from((cx * cx + cy * cy + cz * cz).sqrt())
+    };
+    let area: f64 = if tc >= 16_384 {
+        const BLOCK: usize = 8192;
+        let nb = tc.div_ceil(BLOCK);
+        let mut partials = vec![0.0f64; nb];
+        let pp = partials.as_mut_ptr() as usize;
+        parallel_for(nb, 1, |bb, be| unsafe {
+            let dst = pp as *mut f64;
+            for b in bb..be {
+                let s = b * BLOCK;
+                let e = (s + BLOCK).min(tc);
+                let mut sum = 0.0f64;
+                for t in s..e {
+                    sum += tri_area(t);
+                }
+                *dst.add(b) = sum;
+            }
+        });
+        partials.into_iter().sum()
+    } else {
+        (0..tc).map(tri_area).sum()
+    };
     let even = 3f32.sqrt() / 4.0;
     (2.0 * area as f32 / (even * MOST_FLOOD_FILL_TRIANGLES)).sqrt()
 }

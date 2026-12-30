@@ -225,7 +225,10 @@ impl VertEdgeCsr {
         for i in 2..=vc + 1 {
             deg[i] += deg[i - 1];
         }
-        let mut edges = vec![0u32; deg[vc + 1] as usize];
+        let total = deg[vc + 1] as usize;
+        let mut edges: Vec<u32> = Vec::with_capacity(total);
+        // Every slot `0..total` is written once in the loop below.
+        let edges_ptr = edges.as_mut_ptr();
         for e_u32 in topo.edge_alive.iter_ones() {
             let e = e_u32 as usize;
             if e >= ec { break; }
@@ -234,14 +237,15 @@ impl VertEdgeCsr {
             if v0 < vc {
                 let p = deg[v0 + 1] as usize;
                 deg[v0 + 1] = p as u32 + 1;
-                edges[p] = e_u32;
+                unsafe { edges_ptr.add(p).write(e_u32); }
             }
             if v1 < vc {
                 let p = deg[v1 + 1] as usize;
                 deg[v1 + 1] = p as u32 + 1;
-                edges[p] = e_u32;
+                unsafe { edges_ptr.add(p).write(e_u32); }
             }
         }
+        unsafe { edges.set_len(total); }
         Self { offsets: deg, edges }
     }
 
@@ -1902,10 +1906,10 @@ pub fn select_mirror(
                 return 0;
             }
             let mut items = Vec::with_capacity(topo.vert_count);
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) {
-                    items.push(([geom.px[v], geom.py[v], geom.pz[v]], v as u32));
-                }
+            for v_u32 in topo.vert_alive.iter_ones() {
+                let v = v_u32 as usize;
+                if v >= topo.vert_count { break; }
+                items.push(([geom.px[v], geom.py[v], geom.pz[v]], v_u32));
             }
             let tree = VertexKdTree::from_points(items);
             if !extend { attrs.vert_select.clear_all(); }
@@ -1945,18 +1949,18 @@ pub fn select_mirror(
             }
             let ec = topo.edge_v0.len();
             let mut items = Vec::with_capacity(ec);
-            for e in 0..ec {
-                if topo.edge_alive.get(e) {
-                    let (a, b) = (topo.edge_v0[e] as usize, topo.edge_v1[e] as usize);
-                    items.push((
-                        [
-                            0.5 * (geom.px[a] + geom.px[b]),
-                            0.5 * (geom.py[a] + geom.py[b]),
-                            0.5 * (geom.pz[a] + geom.pz[b]),
-                        ],
-                        e as u32,
-                    ));
-                }
+            for e_u32 in topo.edge_alive.iter_ones() {
+                let e = e_u32 as usize;
+                if e >= ec { break; }
+                let (a, b) = (topo.edge_v0[e] as usize, topo.edge_v1[e] as usize);
+                items.push((
+                    [
+                        0.5 * (geom.px[a] + geom.px[b]),
+                        0.5 * (geom.py[a] + geom.py[b]),
+                        0.5 * (geom.pz[a] + geom.pz[b]),
+                    ],
+                    e_u32,
+                ));
             }
             let tree = VertexKdTree::from_points(items);
             if !extend { attrs.edge_select.clear_all(); }
@@ -2005,14 +2009,29 @@ pub fn select_mirror(
                 return 0;
             }
             let fc = topo.face_first_he.len();
-            let mut items = Vec::with_capacity(fc);
             let mut centroids = vec![[0.0f32; 3]; fc];
-            for f in 0..fc {
-                if topo.face_alive.get(f) {
-                    let c = face_centroid(geom, topo, f);
-                    centroids[f] = c;
-                    items.push((c, f as u32));
+            if fc >= 4096 {
+                let cp = centroids.as_mut_ptr() as usize;
+                crate::pool::parallel_for(fc, 1024, |s, e| unsafe {
+                    let dst = cp as *mut [f32; 3];
+                    for f in s..e {
+                        if topo.face_alive.get(f) {
+                            *dst.add(f) = face_centroid(geom, topo, f);
+                        }
+                    }
+                });
+            } else {
+                for f_u32 in topo.face_alive.iter_ones() {
+                    let f = f_u32 as usize;
+                    if f >= fc { break; }
+                    centroids[f] = face_centroid(geom, topo, f);
                 }
+            }
+            let mut items = Vec::with_capacity(fc);
+            for f_u32 in topo.face_alive.iter_ones() {
+                let f = f_u32 as usize;
+                if f >= fc { break; }
+                items.push((centroids[f], f_u32));
             }
             let tree = VertexKdTree::from_points(items);
             if !extend { attrs.face_select.clear_all(); }
@@ -2243,6 +2262,65 @@ impl PlaneMatcher {
     }
 }
 
+/// Evaluates `pred(idx)` over every live, currently-unselected index in `0..limit`,
+/// setting matching bits in `select` in parallel per 64-bit word (zero extra allocation).
+fn select_where_unselected<F: Fn(usize) -> bool + Sync>(
+    alive: &BitSet,
+    select: &mut BitSet,
+    limit: usize,
+    pred: F,
+) {
+    let n = limit.min(alive.len()).min(select.len());
+    if n == 0 {
+        return;
+    }
+    let word_count = n.div_ceil(64);
+    let alive_words = alive.as_words();
+    let sel_words = select.as_words_mut();
+    let last_word = word_count - 1;
+    let rem = n % 64;
+    let last_mask = if rem == 0 { u64::MAX } else { (1u64 << rem) - 1 };
+
+    let eval_word = |w: usize, sel_w: u64| -> u64 {
+        let mut cand = alive_words[w] & !sel_w;
+        if w == last_word {
+            cand &= last_mask;
+        }
+        let base = w << 6;
+        let mut add = 0u64;
+        while cand != 0 {
+            let tz = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            if pred(base + tz) {
+                add |= 1u64 << tz;
+            }
+        }
+        sel_w | add
+    };
+
+    if n >= 4096 {
+        let sel_ptr = sel_words.as_mut_ptr() as usize;
+        crate::pool::parallel_for(word_count, 32, |ws, we| unsafe {
+            let dst = sel_ptr as *mut u64;
+            for w in ws..we {
+                let sw = *dst.add(w);
+                let nw = eval_word(w, sw);
+                if nw != sw {
+                    *dst.add(w) = nw;
+                }
+            }
+        });
+    } else {
+        for w in 0..word_count {
+            let sw = sel_words[w];
+            let nw = eval_word(w, sw);
+            if nw != sw {
+                sel_words[w] = nw;
+            }
+        }
+    }
+}
+
 /// **Complete Blender 5.3+ Select Similar (`Shift+G`)** across Vertex, Edge, and Face domains!
 #[allow(clippy::too_many_arguments)]
 pub fn select_similar(
@@ -2262,7 +2340,6 @@ pub fn select_similar(
             let seeds: Vec<u32> = attrs.vert_select.iter_ones().collect();
             if seeds.is_empty() { return 0; }
             let dot_lim = (1.0 - tol).clamp(-1.0, 1.0);
-            let mut added = 0u32;
             match kind {
                 SelectSimilarKind::VertNormal => {
                     let matcher = DirMatcher::build(
@@ -2272,59 +2349,45 @@ pub fn select_similar(
                         }),
                         false,
                     );
-                    for v in 0..topo.vert_count {
-                        if !topo.vert_alive.get(v) || attrs.vert_select.get(v) { continue; }
-                        if matcher.matches([geom.nx[v], geom.ny[v], geom.nz[v]], dot_lim) {
-                            attrs.vert_select.set(v, true);
-                            added += 1;
-                        }
-                    }
+                    select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, topo.vert_count, |v| {
+                        matcher.matches([geom.nx[v], geom.ny[v], geom.nz[v]], dot_lim)
+                    });
                 }
                 SelectSimilarKind::VertValence => {
                     let csr = VertEdgeCsr::build(topo);
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sv| csr.edges_of(sv).len() as f32));
-                    for v in 0..topo.vert_count {
-                        if !topo.vert_alive.get(v) || attrs.vert_select.get(v) { continue; }
-                        if matcher.matches(csr.edges_of(v as u32).len() as f32) {
-                            attrs.vert_select.set(v, true);
-                            added += 1;
-                        }
-                    }
+                    select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, topo.vert_count, |v| {
+                        matcher.matches(csr.edges_of(v as u32).len() as f32)
+                    });
                 }
                 SelectSimilarKind::VertAdjacentFaces => {
                     let mut cnt = vec![0u32; topo.vert_count];
-                    for f in 0..topo.face_first_he.len() {
-                        if !topo.face_alive.get(f) { continue; }
+                    let fc = topo.face_first_he.len();
+                    for f_u32 in topo.face_alive.iter_ones() {
+                        let f = f_u32 as usize;
+                        if f >= fc { break; }
                         for_each_face_he(topo, f, |he| {
                             let v = topo.he_origin[he as usize] as usize;
                             if v < cnt.len() { cnt[v] += 1; }
                         });
                     }
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sv| cnt[sv as usize] as f32));
-                    for v in 0..topo.vert_count {
-                        if !topo.vert_alive.get(v) || attrs.vert_select.get(v) { continue; }
-                        if matcher.matches(cnt[v] as f32) {
-                            attrs.vert_select.set(v, true);
-                            added += 1;
-                        }
-                    }
+                    select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, topo.vert_count, |v| {
+                        matcher.matches(cnt[v] as f32)
+                    });
                 }
                 SelectSimilarKind::VertVertexGroup => {
                     let key = (AttrDomain::Vertex, semantic::SKIN_INDICES4.to_string());
                     if let Some(AttrColumn::U16x4(si)) = attrs.columns.get(&key) {
                         let groups: DetHashSet<u16> = seeds.iter().map(|&sv| si[sv as usize][0]).collect();
-                        for v in 0..topo.vert_count {
-                            if !topo.vert_alive.get(v) || attrs.vert_select.get(v) { continue; }
-                            if groups.contains(&si[v][0]) {
-                                attrs.vert_select.set(v, true);
-                                added += 1;
-                            }
-                        }
+                        select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, topo.vert_count, |v| {
+                            groups.contains(&si[v][0])
+                        });
                     }
                 }
                 _ => {}
             }
-            added + seeds.len() as u32
+            attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
             let seeds: Vec<u32> = attrs.edge_select.iter_ones().collect();
@@ -2334,26 +2397,21 @@ pub fn select_similar(
             match kind {
                 SelectSimilarKind::EdgeLength => {
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&se| edge_len(geom, topo, se as usize)));
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_len(geom, topo, e)) { attrs.edge_select.set(e, true); }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(edge_len(geom, topo, e))
+                    });
                 }
                 SelectSimilarKind::EdgeDirection => {
                     let matcher = DirMatcher::build(seeds.iter().map(|&se| edge_dir_len(geom, topo, se as usize).0), true);
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_dir_len(geom, topo, e).0, dir_lim) {
-                            attrs.edge_select.set(e, true);
-                        }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(edge_dir_len(geom, topo, e).0, dir_lim)
+                    });
                 }
                 SelectSimilarKind::EdgeFaceCount => {
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&se| edge_face_count(topo, se as usize) as f32));
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_face_count(topo, e) as f32) { attrs.edge_select.set(e, true); }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(edge_face_count(topo, e) as f32)
+                    });
                 }
                 SelectSimilarKind::EdgeDihedralAngle => {
                     let face_normals = precompute_face_normals(geom, topo);
@@ -2362,12 +2420,9 @@ pub fn select_similar(
                         tol,
                         seeds.iter().map(|&se| edge_dihedral_from_normals(topo, &face_normals, se as usize)),
                     );
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        if matcher.matches(edge_dihedral_from_normals(topo, &face_normals, e)) {
-                            attrs.edge_select.set(e, true);
-                        }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(edge_dihedral_from_normals(topo, &face_normals, e))
+                    });
                 }
                 SelectSimilarKind::EdgeCrease => {
                     let key = (AttrDomain::Edge, semantic::EDGE_CREASE.to_string());
@@ -2380,11 +2435,9 @@ pub fn select_similar(
                         tol,
                         seeds.iter().map(|&se| crease.and_then(|c| c.get(se as usize).copied()).unwrap_or(0.0)),
                     );
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        let v = crease.and_then(|c| c.get(e).copied()).unwrap_or(0.0);
-                        if matcher.matches(v) { attrs.edge_select.set(e, true); }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(crease.and_then(|c| c.get(e).copied()).unwrap_or(0.0))
+                    });
                 }
                 SelectSimilarKind::EdgeBevelWeight => {
                     let key = (AttrDomain::Edge, semantic::BEVEL_WEIGHT.to_string());
@@ -2397,11 +2450,9 @@ pub fn select_similar(
                         tol,
                         seeds.iter().map(|&se| bevel.and_then(|c| c.get(se as usize).copied()).unwrap_or(0.0)),
                     );
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        let v = bevel.and_then(|c| c.get(e).copied()).unwrap_or(0.0);
-                        if matcher.matches(v) { attrs.edge_select.set(e, true); }
-                    }
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        matcher.matches(bevel.and_then(|c| c.get(e).copied()).unwrap_or(0.0))
+                    });
                 }
                 SelectSimilarKind::EdgeSeam => {
                     let mut want_t = false;
@@ -2411,11 +2462,11 @@ pub fn select_similar(
                         want_t |= s;
                         want_f |= !s;
                     }
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        let s = e < attrs.edge_seam.len() && attrs.edge_seam.get(e);
-                        if (s && want_t) || (!s && want_f) { attrs.edge_select.set(e, true); }
-                    }
+                    let seam = &attrs.edge_seam;
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        let s = e < seam.len() && seam.get(e);
+                        (s && want_t) || (!s && want_f)
+                    });
                 }
                 SelectSimilarKind::EdgeSharp => {
                     let mut want_t = false;
@@ -2425,11 +2476,11 @@ pub fn select_similar(
                         want_t |= s;
                         want_f |= !s;
                     }
-                    for e in 0..ec {
-                        if !topo.edge_alive.get(e) || attrs.edge_select.get(e) { continue; }
-                        let s = e < attrs.edge_sharp.len() && attrs.edge_sharp.get(e);
-                        if (s && want_t) || (!s && want_f) { attrs.edge_select.set(e, true); }
-                    }
+                    let sharp = &attrs.edge_sharp;
+                    select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                        let s = e < sharp.len() && sharp.get(e);
+                        (s && want_t) || (!s && want_f)
+                    });
                 }
                 _ => {}
             }
@@ -2443,20 +2494,18 @@ pub fn select_similar(
             match kind {
                 SelectSimilarKind::FacePolygonSides => {
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| topo.face_vert_count[sf as usize] as f32));
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(topo.face_vert_count[f] as f32) { attrs.face_select.set(f, true); }
-                    }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
+                        matcher.matches(topo.face_vert_count[f] as f32)
+                    });
                 }
                 SelectSimilarKind::FaceMaterial => {
                     let key = (AttrDomain::Face, semantic::MATERIAL_SLOT.to_string());
                     let mat_col = match attrs.columns.get(&key) { Some(AttrColumn::U32(v)) => Some(v.as_slice()), _ => None };
                     let targets: DetHashSet<u32> = seeds.iter().map(|&sf| mat_col.and_then(|v| v.get(sf as usize).copied()).unwrap_or(0)).collect();
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
                         let m = mat_col.and_then(|v| v.get(f).copied()).unwrap_or(0);
-                        if targets.contains(&m) { attrs.face_select.set(f, true); }
-                    }
+                        targets.contains(&m)
+                    });
                 }
                 SelectSimilarKind::FaceSet => {
                     let key = (AttrDomain::Face, semantic::FACE_SET.to_string());
@@ -2465,47 +2514,38 @@ pub fn select_similar(
                         _ => None,
                     };
                     let targets: DetHashSet<i32> = seeds.iter().map(|&sf| fs_col.and_then(|v| v.get(sf as usize).copied()).unwrap_or(0)).collect();
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
                         let fs = fs_col.and_then(|v| v.get(f).copied()).unwrap_or(0);
-                        if targets.contains(&fs) { attrs.face_select.set(f, true); }
-                    }
+                        targets.contains(&fs)
+                    });
                 }
                 SelectSimilarKind::FaceNormal => {
                     let matcher = DirMatcher::build(seeds.iter().map(|&sf| face_normal_only(geom, topo, sf as usize)), false);
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_normal_only(geom, topo, f), dot_lim) {
-                            attrs.face_select.set(f, true);
-                        }
-                    }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
+                        matcher.matches(face_normal_only(geom, topo, f), dot_lim)
+                    });
                 }
                 SelectSimilarKind::FaceArea => {
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_area_only(geom, topo, sf as usize)));
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_area_only(geom, topo, f)) { attrs.face_select.set(f, true); }
-                    }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
+                        matcher.matches(face_area_only(geom, topo, f))
+                    });
                 }
                 SelectSimilarKind::FacePerimeter => {
                     let matcher = ScalarMatcher::build(compare, tol, seeds.iter().map(|&sf| face_perimeter_only(geom, topo, sf as usize)));
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
-                        if matcher.matches(face_perimeter_only(geom, topo, f)) { attrs.face_select.set(f, true); }
-                    }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
+                        matcher.matches(face_perimeter_only(geom, topo, f))
+                    });
                 }
                 SelectSimilarKind::FaceCoplanar => {
                     let matcher = PlaneMatcher::build(seeds.iter().map(|&sf| {
                         let (n, c, _) = face_normal_centroid_area(geom, topo, sf as usize);
                         (n, c)
                     }));
-                    for f in 0..fc {
-                        if !topo.face_alive.get(f) || attrs.face_select.get(f) { continue; }
+                    select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
                         let (n, c, _) = face_normal_centroid_area(geom, topo, f);
-                        if matcher.matches(n, c, dot_lim, tol) {
-                            attrs.face_select.set(f, true);
-                        }
-                    }
+                        matcher.matches(n, c, dot_lim, tol)
+                    });
                 }
                 _ => {}
             }
@@ -2530,74 +2570,52 @@ pub fn select_by_trait(
     match kind {
         SelectTraitKind::NonManifold => {
             attrs.edge_select.clear_all();
-            for e_u32 in topo.edge_alive.iter_ones() {
-                let e = e_u32 as usize;
-                if e >= ec { break; }
-                if edge_face_count_capped(topo, e, 3) != 2 {
-                    attrs.edge_select.set(e, true);
-                }
-            }
+            select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                edge_face_count_capped(topo, e, 3) != 2
+            });
             attrs.edge_select.count_ones() as u32
         }
         SelectTraitKind::BoundaryRim => {
             attrs.edge_select.clear_all();
-            for e_u32 in topo.edge_alive.iter_ones() {
-                let e = e_u32 as usize;
-                if e >= ec { break; }
-                if edge_face_count_capped(topo, e, 2) == 1 {
-                    attrs.edge_select.set(e, true);
-                }
-            }
+            select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
+                edge_face_count_capped(topo, e, 2) == 1
+            });
             attrs.edge_select.count_ones() as u32
         }
         SelectTraitKind::Loose => {
             attrs.vert_select.clear_all();
-            for v_u32 in topo.vert_alive.iter_ones() {
-                let v = v_u32 as usize;
-                if v >= vc { break; }
-                if topo.vert_he[v] == NONE {
-                    attrs.vert_select.set(v, true);
-                }
-            }
+            select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, vc, |v| {
+                topo.vert_he[v] == NONE
+            });
             attrs.vert_select.count_ones() as u32
         }
         SelectTraitKind::InteriorFaces => {
             attrs.face_select.clear_all();
-            for f_u32 in topo.face_alive.iter_ones() {
-                let f = f_u32 as usize;
-                if f >= fc { break; }
+            select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
                 let start = topo.face_first_he[f];
-                if start == NONE { continue; }
-                let mut all_ge3 = true;
+                if start == NONE { return false; }
                 let mut cur = start;
                 let mut guard = 0u32;
                 loop {
                     if edge_face_count_capped(topo, topo.he_edge[cur as usize] as usize, 3) < 3 {
-                        all_ge3 = false;
-                        break;
+                        return false;
                     }
                     cur = topo.he_next[cur as usize];
                     guard += 1;
                     if cur == start || cur == NONE || guard > 256 { break; }
                 }
-                if all_ge3 {
-                    attrs.face_select.set(f, true);
-                }
-            }
+                true
+            });
             attrs.face_select.count_ones() as u32
         }
         SelectTraitKind::Poles => {
             let min_val = (param.round() as usize).max(3);
             let csr = VertEdgeCsr::build(topo);
             attrs.vert_select.clear_all();
-            for v_u32 in topo.vert_alive.iter_ones() {
-                let v = v_u32 as usize;
-                if v >= vc { break; }
-                let deg = csr.edges_of(v_u32).len();
-                if deg != 4 && deg >= min_val {
-                    attrs.vert_select.set(v, true);
-                }
-            }
+            select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, vc, |v| {
+                let deg = csr.edges_of(v as u32).len();
+                deg != 4 && deg >= min_val
+            });
             attrs.vert_select.count_ones() as u32
         }
         SelectTraitKind::SharpEdges => {
@@ -2605,18 +2623,16 @@ pub fn select_by_trait(
             let cos_lim = ang.cos();
             let face_normals = precompute_face_normals(geom, topo);
             attrs.edge_select.clear_all();
-            for e_u32 in topo.edge_alive.iter_ones() {
-                let e = e_u32 as usize;
-                if e >= ec { break; }
+            select_where_unselected(&topo.edge_alive, &mut attrs.edge_select, ec, |e| {
                 if let Some((f0, f1)) = edge_exact_two_faces(topo, e) {
                     let n0 = face_normals[f0];
                     let n1 = face_normals[f1];
                     let dot = (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0);
-                    if dot <= cos_lim {
-                        attrs.edge_select.set(e, true);
-                    }
+                    dot <= cos_lim
+                } else {
+                    false
                 }
-            }
+            });
             attrs.edge_select.count_ones() as u32
         }
         SelectTraitKind::SeamEdges => {
@@ -2630,18 +2646,15 @@ pub fn select_by_trait(
         }
         SelectTraitKind::Ngons | SelectTraitKind::Tris | SelectTraitKind::Quads => {
             attrs.face_select.clear_all();
-            for f_u32 in topo.face_alive.iter_ones() {
-                let f = f_u32 as usize;
-                if f >= fc { break; }
+            select_where_unselected(&topo.face_alive, &mut attrs.face_select, fc, |f| {
                 let n = topo.face_vert_count[f];
-                let hit = match kind {
+                match kind {
                     SelectTraitKind::Tris => n == 3,
                     SelectTraitKind::Quads => n == 4,
                     SelectTraitKind::Ngons => n >= 5,
                     _ => false,
-                };
-                if hit { attrs.face_select.set(f, true); }
-            }
+                }
+            });
             attrs.face_select.count_ones() as u32
         }
         SelectTraitKind::UngroupedVerts => {
@@ -2651,14 +2664,10 @@ pub fn select_by_trait(
                 Some(AttrColumn::Vec4(w)) => Some(w.as_slice()),
                 _ => None,
             };
-            for v_u32 in topo.vert_alive.iter_ones() {
-                let v = v_u32 as usize;
-                if v >= vc { break; }
+            select_where_unselected(&topo.vert_alive, &mut attrs.vert_select, vc, |v| {
                 let sum: f32 = weights.and_then(|w| w.get(v)).map(|w| w.iter().sum()).unwrap_or(0.0);
-                if sum <= 1e-6 {
-                    attrs.vert_select.set(v, true);
-                }
-            }
+                sum <= 1e-6
+            });
             attrs.vert_select.count_ones() as u32
         }
     }
