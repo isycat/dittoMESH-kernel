@@ -180,7 +180,9 @@ impl PackedPbrMaps {
                     lut[(bpx & 0xFF) as usize],
                     1.0,
                 ];
-                if has_aorm {
+            }
+            if has_aorm {
+                for i in beg..end {
                     let apx = aorm_src[i];
                     let a = byte(apx >> 16);
                     let r = byte(apx >> 8);
@@ -190,24 +192,29 @@ impl PackedPbrMaps {
                     *d_rgh.add(i) = [r, r, r, 1.0];
                     *d_met.add(i) = [m, m, m, 1.0];
                     *d_hgt.add(i) = [h, h, h, 1.0];
-                } else {
-                    *d_ao.add(i) = [1.0, 1.0, 1.0, 1.0];
-                    *d_rgh.add(i) = [0.5, 0.5, 0.5, 1.0];
-                    *d_met.add(i) = [0.0, 0.0, 0.0, 1.0];
-                    *d_hgt.add(i) = [0.5, 0.5, 0.5, 1.0];
                 }
-                if has_emis {
+            } else {
+                let len = end - beg;
+                std::slice::from_raw_parts_mut(d_ao.add(beg), len).fill([1.0, 1.0, 1.0, 1.0]);
+                std::slice::from_raw_parts_mut(d_rgh.add(beg), len).fill([0.5, 0.5, 0.5, 1.0]);
+                std::slice::from_raw_parts_mut(d_met.add(beg), len).fill([0.0, 0.0, 0.0, 1.0]);
+                std::slice::from_raw_parts_mut(d_hgt.add(beg), len).fill([0.5, 0.5, 0.5, 1.0]);
+            }
+            if has_emis {
+                for i in beg..end {
                     let epx = emis_src[i];
                     *d_ems.add(i) = [byte(epx >> 16) * glow, byte(epx >> 8) * glow, byte(epx) * glow, 1.0];
-                } else {
-                    *d_ems.add(i) = PbrTextureSet::DEFAULT_EMISSIVE;
                 }
-                if has_norm {
+            } else {
+                std::slice::from_raw_parts_mut(d_ems.add(beg), end - beg).fill(PbrTextureSet::DEFAULT_EMISSIVE);
+            }
+            if has_norm {
+                for i in beg..end {
                     let npx = norm_src[i];
                     *d_nrm.add(i) = [byte(npx >> 16), byte(npx >> 8), byte(npx), 1.0];
-                } else {
-                    *d_nrm.add(i) = PbrTextureSet::DEFAULT_NORMAL;
                 }
+            } else {
+                std::slice::from_raw_parts_mut(d_nrm.add(beg), end - beg).fill(PbrTextureSet::DEFAULT_NORMAL);
             }
         });
         PbrTextureSet {
@@ -764,7 +771,11 @@ fn even_glow(mut map: Vec<u32>) -> (Vec<u32>, f32) {
     let lit = map.iter().filter(|&px| px & 0x00FF_FFFF != 0);
     let Some(strongest) = lit.map(|px| glow_of(px >> 24)).reduce(f32::max) else { return (Vec::new(), 1.0) };
     if strongest > 1.0 {
-        map.iter_mut().for_each(|px| *px = dimmed(*px, glow_of(*px >> 24) / strongest));
+        for px in &mut map {
+            if (*px & 0x00FF_FFFF) != 0 {
+                *px = dimmed(*px, glow_of(*px >> 24) / strongest);
+            }
+        }
     }
     (map, strongest)
 }

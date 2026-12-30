@@ -51,14 +51,15 @@ impl Mixed {
 
     fn lay(&mut self, painted: &TileAmounts, opacity: f32) {
         let side = 1 << DIRTY_TILE_SHIFT;
-        for texel in painted.rows.0 * side..(painted.rows.1 + 1) * side {
-            let amount = painted.amounts[texel] * opacity;
-            if amount.is_nan() || amount <= 0.0 {
-                continue;
-            }
-            let kept = self.amounts[texel] * (1.0 - amount);
-            let covered = amount + kept;
-            if let (Some(mixed), Some(new)) = (&mut self.colors, &painted.colors) {
+        let range = painted.rows.0 * side..(painted.rows.1 + 1) * side;
+        if let (Some(mixed), Some(new)) = (self.colors.as_deref_mut(), painted.colors.as_deref()) {
+            for texel in range {
+                let amount = painted.amounts[texel] * opacity;
+                if amount.is_nan() || amount <= 0.0 {
+                    continue;
+                }
+                let kept = self.amounts[texel] * (1.0 - amount);
+                let covered = amount + kept;
                 let dst = &mut mixed[texel];
                 let src = new[texel];
                 if kept > 0.0 {
@@ -69,8 +70,17 @@ impl Mixed {
                 } else {
                     *dst = src;
                 }
+                self.amounts[texel] = covered;
             }
-            self.amounts[texel] = covered;
+        } else {
+            for texel in range {
+                let amount = painted.amounts[texel] * opacity;
+                if amount.is_nan() || amount <= 0.0 {
+                    continue;
+                }
+                let kept = self.amounts[texel] * (1.0 - amount);
+                self.amounts[texel] = amount + kept;
+            }
         }
     }
 }

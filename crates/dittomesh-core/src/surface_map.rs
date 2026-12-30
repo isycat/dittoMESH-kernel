@@ -436,7 +436,7 @@ impl Patch {
         let groups = source.mesh.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
         let (right, bottom) = (left + SIDE as i32 - 1, top + SIDE as i32 - 1);
         let mut patch = Self::default();
-        let mut missed: Vec<(usize, bool)> = Vec::new();
+        let mut missed: Vec<(usize, bool, Part)> = Vec::new();
         let mut placed_tris: Vec<(u32, Placed, [f32; 3])> = Vec::with_capacity(tris.len());
         const HOLD_CLIP_EPS: f32 = -1.1e-4;
         for &tri in tris {
@@ -481,15 +481,15 @@ impl Patch {
             }
             let pidx = placed_tris.len();
             let needs_loose = is_missed || has_tips(placed.corners);
-            placed_tris.push((tri, placed, part.own));
+            let own = part.own;
+            placed_tris.push((tri, placed, own));
             if needs_loose {
-                missed.push((pidx, !is_missed));
+                missed.push((pidx, !is_missed, part));
             }
         }
         // Triangles that lie between the centers of texels. Those with a center of their own come first.
-        for (pidx, hit_here) in missed {
-            let (tri, ref placed, _) = placed_tris[pidx];
-            let part = Part::of(geom, groups, tri, placed);
+        for (pidx, hit_here, part) in missed {
+            let (_, ref placed, _) = placed_tris[pidx];
             let mut face = None;
             let holds_any = hit_here || placed.holds_any();
             loose_texels(placed.corners, source.size, holds_any, |[x, y], point| {
@@ -1487,9 +1487,7 @@ impl SurfaceMap {
         });
         self.work_pool = pool.into_inner().unwrap();
         self.held = held.into_inner();
-        let mut painted: Vec<Painted> = slots.into_iter().flatten().collect();
-        painted.sort_unstable_by_key(|tile| tile.tile);
-        painted
+        slots.into_iter().flatten().collect()
     }
 }
 

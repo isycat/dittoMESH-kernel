@@ -126,6 +126,11 @@ impl DirtyTileGrid {
                 *last = (1u64 << rem) - 1;
             }
         }
+        if (self.width & (DIRTY_TILE_SIZE - 1)) == 0 && (self.height & (DIRTY_TILE_SIZE - 1)) == 0 {
+            let tile = DIRTY_TILE_SIZE as u8;
+            self.tile_bounds_px.fill([0, 0, tile, tile]);
+            return;
+        }
         for ty in 0..self.rows {
             let y0 = ty << DIRTY_TILE_SHIFT;
             let th = (self.height - y0).min(DIRTY_TILE_SIZE) as u8;
@@ -641,12 +646,14 @@ impl BelowLayerCache {
 
     /// Drops the tiles unused for longest when there are too many. Those of this step stay.
     pub(crate) fn trim(&mut self) {
-        let mut old: Vec<usize> = (0..self.tiles.len()).filter(|&tile| self.tiles[tile].is_some()).collect();
-        let surplus = old.len().saturating_sub(self.capacity);
+        let live = self.tiles.iter().filter(|t| t.is_some()).count();
+        let surplus = live.saturating_sub(self.capacity);
         if surplus == 0 {
             return;
         }
-        old.retain(|&tile| self.used[tile] != self.step);
+        let mut old: Vec<usize> = (0..self.tiles.len())
+            .filter(|&tile| self.tiles[tile].is_some() && self.used[tile] != self.step)
+            .collect();
         old.sort_unstable_by_key(|&tile| self.step.wrapping_sub(self.used[tile]));
         for &tile in old.iter().rev().take(surplus) {
             self.tiles[tile] = None;
