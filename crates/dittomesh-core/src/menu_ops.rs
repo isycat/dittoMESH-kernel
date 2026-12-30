@@ -19,7 +19,7 @@
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, semantic};
 use crate::carry::Carry;
-use crate::det_hash::{DetHashMap, det_map_with_capacity};
+use crate::det_hash::DetHashMap;
 use crate::dirty::DirtyFlags;
 use crate::edit::EditResult;
 use crate::edit_b5;
@@ -1076,7 +1076,7 @@ pub fn split_selection(mesh: &mut Mesh) -> EditResult {
             }
         }
     }
-    let mut dup_map: DetHashMap<u32, u32> = DetHashMap::default();
+    let mut dup_map = vec![NONE; verts.len()];
     for (pi, &fid) in faces.iter().enumerate() {
         if mesh.attrs.face_select.get(fid as usize) {
             let s = offsets[pi] as usize;
@@ -1084,12 +1084,14 @@ pub fn split_selection(mesh: &mut Mesh) -> EditResult {
             for v in &mut corners[s..e] {
                 if used_unsel[*v as usize] {
                     let old_v = *v;
-                    *v = *dup_map.entry(old_v).or_insert_with(|| {
-                        let id = verts.len() as u32;
+                    let mut nv = dup_map[old_v as usize];
+                    if nv == NONE {
+                        nv = verts.len() as u32;
                         verts.push(verts[old_v as usize]);
-                        carry.vert(id, &[(old_v, 1.0)]);
-                        id
-                    });
+                        carry.vert(nv, &[(old_v, 1.0)]);
+                        dup_map[old_v as usize] = nv;
+                    }
+                    *v = nv;
                 }
             }
         }
@@ -1117,20 +1119,49 @@ pub fn separate_by_loose_parts(mesh: &Mesh) -> Vec<Mesh> {
         let r = find(&mut parent, a);
         if r != c { parent[c as usize] = r; }
     }
-    let mut groups: DetHashMap<u32, Vec<usize>> = DetHashMap::default();
+    // Flat CSR grouping of triangles by DSU root (zero hash maps, zero per-part Vec allocs).
+    let mut root_to_gid = vec![NONE; vc];
+    let mut g_counts: Vec<u32> = Vec::new();
+    let mut tri_gid: Vec<u32> = Vec::with_capacity(tc);
     for t in 0..tc {
-        let r = find(&mut parent, mesh.geom.tri_indices[t * 3]);
-        groups.entry(r).or_default().push(t);
+        let r = find(&mut parent, mesh.geom.tri_indices[t * 3]) as usize;
+        let mut gid = root_to_gid[r];
+        if gid == NONE {
+            gid = g_counts.len() as u32;
+            root_to_gid[r] = gid;
+            g_counts.push(0);
+        }
+        g_counts[gid as usize] += 1;
+        tri_gid.push(gid);
+    }
+    let ng = g_counts.len();
+    let mut g_off = vec![0u32; ng + 1];
+    for gi in 0..ng {
+        g_off[gi + 1] = g_off[gi] + g_counts[gi];
+    }
+    let mut g_cur = g_off[..ng].to_vec();
+    let mut g_tris: Vec<usize> = Vec::with_capacity(tc);
+    let gt_ptr = g_tris.as_mut_ptr();
+    for (t, &gid) in tri_gid.iter().enumerate() {
+        let p = g_cur[gid as usize] as usize;
+        g_cur[gid as usize] = (p + 1) as u32;
+        unsafe {
+            gt_ptr.add(p).write(t);
+        }
+    }
+    unsafe {
+        g_tris.set_len(tc);
     }
     let mut vert_remap = vec![0u32; vc];
     let mut vert_stamp = vec![0u32; vc];
     let mut stamp = 0u32;
-    let mut out = Vec::with_capacity(groups.len());
-    for (gi, (_, tris)) in groups.into_iter().enumerate() {
+    let mut out = Vec::with_capacity(ng);
+    for gi in 0..ng {
+        let tris = &g_tris[g_off[gi] as usize..g_off[gi + 1] as usize];
         out.push(extract_submesh_stamped(
             mesh,
             &format!("{}_part_{gi}", mesh.name),
-            &tris,
+            tris,
             &mut vert_remap,
             &mut vert_stamp,
             &mut stamp,
@@ -1639,7 +1670,38 @@ pub fn set_origin(mesh: &mut Mesh, mode: OriginMode) -> [f32; 3] {
     let origin = match mode {
         OriginMode::GeometryCentroid => {
             let (mut x, mut y, mut z) = (0.0f64, 0.0f64, 0.0f64);
-            for v in 0..vc { x += mesh.geom.px[v] as f64; y += mesh.geom.py[v] as f64; z += mesh.geom.pz[v] as f64; }
+            if vc >= 16_384 {
+                const BLOCK: usize = 8192;
+                let nb = vc.div_ceil(BLOCK);
+                let mut partials = vec![[0.0f64; 3]; nb];
+                let pp = partials.as_mut_ptr() as usize;
+                let (px, py, pz) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz);
+                parallel_for(nb, 1, |bb, be| unsafe {
+                    let dst = pp as *mut [f64; 3];
+                    for b in bb..be {
+                        let s = b * BLOCK;
+                        let e = (s + BLOCK).min(vc);
+                        let (mut lx, mut ly, mut lz) = (0.0f64, 0.0f64, 0.0f64);
+                        for v in s..e {
+                            lx += px[v] as f64;
+                            ly += py[v] as f64;
+                            lz += pz[v] as f64;
+                        }
+                        *dst.add(b) = [lx, ly, lz];
+                    }
+                });
+                for p in partials {
+                    x += p[0];
+                    y += p[1];
+                    z += p[2];
+                }
+            } else {
+                for v in 0..vc {
+                    x += mesh.geom.px[v] as f64;
+                    y += mesh.geom.py[v] as f64;
+                    z += mesh.geom.pz[v] as f64;
+                }
+            }
             let inv = 1.0 / vc as f64;
             [(x * inv) as f32, (y * inv) as f32, (z * inv) as f32]
         }
@@ -1649,19 +1711,56 @@ pub fn set_origin(mesh: &mut Mesh, mode: OriginMode) -> [f32; 3] {
             [c[0], mesh.geom.aabb.min[1], c[2]]
         }
         OriginMode::CenterOfMassVolume => {
+            let tc = mesh.geom.tri_count();
             let mut vol6 = 0.0f64;
             let mut com = [0.0f64; 3];
-            for t in 0..mesh.geom.tri_count() {
-                let tb = t * 3;
-                let (a, b, c) = (mesh.geom.tri_indices[tb] as usize, mesh.geom.tri_indices[tb + 1] as usize, mesh.geom.tri_indices[tb + 2] as usize);
-                let pa = [mesh.geom.px[a] as f64, mesh.geom.py[a] as f64, mesh.geom.pz[a] as f64];
-                let pb = [mesh.geom.px[b] as f64, mesh.geom.py[b] as f64, mesh.geom.pz[b] as f64];
-                let pc = [mesh.geom.px[c] as f64, mesh.geom.py[c] as f64, mesh.geom.pz[c] as f64];
-                let v6 = pa[0] * (pb[1] * pc[2] - pb[2] * pc[1])
-                    - pa[1] * (pb[0] * pc[2] - pb[2] * pc[0])
-                    + pa[2] * (pb[0] * pc[1] - pb[1] * pc[0]);
-                vol6 += v6;
-                for k in 0..3 { com[k] += v6 * 0.25 * (pa[k] + pb[k] + pc[k]); }
+            if tc >= 16_384 {
+                const BLOCK: usize = 8192;
+                let nb = tc.div_ceil(BLOCK);
+                let mut partials = vec![[0.0f64; 4]; nb];
+                let pp = partials.as_mut_ptr() as usize;
+                let (px, py, pz, tris) = (&mesh.geom.px, &mesh.geom.py, &mesh.geom.pz, &mesh.geom.tri_indices);
+                parallel_for(nb, 1, |bb, be| unsafe {
+                    let dst = pp as *mut [f64; 4];
+                    for b in bb..be {
+                        let s = b * BLOCK;
+                        let e = (s + BLOCK).min(tc);
+                        let mut lv6 = 0.0f64;
+                        let mut lcom = [0.0f64; 3];
+                        for t in s..e {
+                            let tb = t * 3;
+                            let (a, b_i, c) = (tris[tb] as usize, tris[tb + 1] as usize, tris[tb + 2] as usize);
+                            let pa = [px[a] as f64, py[a] as f64, pz[a] as f64];
+                            let pb = [px[b_i] as f64, py[b_i] as f64, pz[b_i] as f64];
+                            let pc = [px[c] as f64, py[c] as f64, pz[c] as f64];
+                            let v6 = pa[0] * (pb[1] * pc[2] - pb[2] * pc[1])
+                                - pa[1] * (pb[0] * pc[2] - pb[2] * pc[0])
+                                + pa[2] * (pb[0] * pc[1] - pb[1] * pc[0]);
+                            lv6 += v6;
+                            for k in 0..3 { lcom[k] += v6 * 0.25 * (pa[k] + pb[k] + pc[k]); }
+                        }
+                        *dst.add(b) = [lv6, lcom[0], lcom[1], lcom[2]];
+                    }
+                });
+                for p in partials {
+                    vol6 += p[0];
+                    com[0] += p[1];
+                    com[1] += p[2];
+                    com[2] += p[3];
+                }
+            } else {
+                for t in 0..tc {
+                    let tb = t * 3;
+                    let (a, b, c) = (mesh.geom.tri_indices[tb] as usize, mesh.geom.tri_indices[tb + 1] as usize, mesh.geom.tri_indices[tb + 2] as usize);
+                    let pa = [mesh.geom.px[a] as f64, mesh.geom.py[a] as f64, mesh.geom.pz[a] as f64];
+                    let pb = [mesh.geom.px[b] as f64, mesh.geom.py[b] as f64, mesh.geom.pz[b] as f64];
+                    let pc = [mesh.geom.px[c] as f64, mesh.geom.py[c] as f64, mesh.geom.pz[c] as f64];
+                    let v6 = pa[0] * (pb[1] * pc[2] - pb[2] * pc[1])
+                        - pa[1] * (pb[0] * pc[2] - pb[2] * pc[0])
+                        + pa[2] * (pb[0] * pc[1] - pb[1] * pc[0]);
+                    vol6 += v6;
+                    for k in 0..3 { com[k] += v6 * 0.25 * (pa[k] + pb[k] + pc[k]); }
+                }
             }
             if vol6.abs() > 1e-12 {
                 [(com[0] / vol6) as f32, (com[1] / vol6) as f32, (com[2] / vol6) as f32]
@@ -2011,12 +2110,40 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             .collect()
     };
 
-    // Inline edge incidence slots `(t0, t1, count)` reused across passes (zero per-edge Vec allocs).
-    let mut edge_tris: DetHashMap<u64, (u32, u32, u8)> = det_map_with_capacity(tc * 3 / 2 + 16);
+    // Zero-hash lower-vertex CSR of `(hi, tri)` half-edges reused across passes.
+    let vc = mesh.geom.vertex_count();
+    let mut deg = vec![0u32; vc];
+    let mut off = vec![0usize; vc + 1];
+    let mut cursor = vec![0usize; vc];
+    let mut hi_tri: Vec<(u32, u32)> = Vec::with_capacity(tc * 3);
     let mut flipped_tri = vec![false; tc];
 
     for _ in 0..max_passes.clamp(1, 16) {
-        edge_tris.clear();
+        deg.fill(0);
+        for t in 0..tc {
+            let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
+            if any_sel && !mesh.attrs.face_select.get(fid) { continue; }
+            let tb = t * 3;
+            let vs = [mesh.geom.tri_indices[tb], mesh.geom.tri_indices[tb + 1], mesh.geom.tri_indices[tb + 2]];
+            for k in 0..3 {
+                let lo = vs[k].min(vs[(k + 1) % 3]) as usize;
+                if lo < vc {
+                    deg[lo] += 1;
+                }
+            }
+        }
+        off[0] = 0;
+        for v in 0..vc {
+            off[v + 1] = off[v] + deg[v] as usize;
+        }
+        let total = off[vc];
+        hi_tri.clear();
+        if hi_tri.capacity() < total {
+            hi_tri.reserve(total - hi_tri.capacity());
+        }
+        // SAFETY: Every slot in `0..total` is written once below via `cursor`.
+        unsafe { hi_tri.set_len(total); }
+        cursor.copy_from_slice(&off[..vc]);
         for t in 0..tc {
             let fid = mesh.geom.tri_to_face.get(t).copied().unwrap_or(t as u32) as usize;
             if any_sel && !mesh.attrs.face_select.get(fid) { continue; }
@@ -2025,61 +2152,79 @@ pub fn beautify_fill(mesh: &mut Mesh, max_angle_rad: f32, max_passes: u32) -> u3
             for k in 0..3 {
                 let u = vs[k];
                 let v = vs[(k + 1) % 3];
-                let key = if u < v { ((u as u64) << 32) | v as u64 } else { ((v as u64) << 32) | u as u64 };
-                edge_tris
-                    .entry(key)
-                    .and_modify(|e| {
-                        if e.2 == 1 {
-                            e.1 = t as u32;
-                        }
-                        e.2 = e.2.saturating_add(1);
-                    })
-                    .or_insert((t as u32, NONE, 1));
+                let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                if lo < vc {
+                    let pos = cursor[lo];
+                    cursor[lo] = pos + 1;
+                    hi_tri[pos] = (hi, t as u32);
+                }
+            }
+        }
+        for lo in 0..vc {
+            let s = off[lo];
+            let e = off[lo + 1];
+            if e - s > 1 {
+                hi_tri[s..e].sort_unstable_by_key(|&(h, _)| h);
             }
         }
         flipped_tri.fill(false);
         let mut flips = 0u32;
-        for (&key, &(t0u, t1u, cnt)) in &edge_tris {
-            let (va, vb) = ((key >> 32) as u32, (key & 0xFFFF_FFFF) as u32);
-            if cnt != 2 { continue; }
-            let (t0, t1) = (t0u as usize, t1u as usize);
-            if flipped_tri[t0] || flipped_tri[t1] { continue; }
-            let n0 = tri_nrms[t0];
-            let n1 = tri_nrms[t1];
-            if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
-            let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
-            let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
-            let mut u = va;
-            let mut v = vb;
-            let mut c0 = NONE;
-            for k in 0..3 {
-                if (vs0[k] == va && vs0[(k + 1) % 3] == vb) || (vs0[k] == vb && vs0[(k + 1) % 3] == va) {
-                    u = vs0[k];
-                    v = vs0[(k + 1) % 3];
-                    c0 = vs0[(k + 2) % 3];
-                    break;
+        for lo in 0..vc {
+            let s = off[lo];
+            let e = off[lo + 1];
+            if s == e { continue; }
+            let va = lo as u32;
+            let mut i = s;
+            while i < e {
+                let vb = hi_tri[i].0;
+                let mut j = i + 1;
+                while j < e && hi_tri[j].0 == vb {
+                    j += 1;
                 }
-            }
-            let c1 = vs1.iter().copied().find(|&x| x != u && x != v).unwrap_or(NONE);
-            if c0 == NONE || c1 == NONE || c0 == c1 { continue; }
-            // Check proposed flip doesn't create an existing edge or invert normal!
-            let new_key = if c0 < c1 { ((c0 as u64) << 32) | c1 as u64 } else { ((c1 as u64) << 32) | c0 as u64 };
-            if edge_tris.contains_key(&new_key) { continue; }
-            let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
-            let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
-            if dot3(fn0, n0) < 0.7 || dot3(fn1, n1) < 0.7 { continue; }
-            // acos is strictly decreasing on [-1, 1]: reject non-improving flips without calling acos().
-            let cur_max_cos = max_corner_cos(&mesh.geom, u, v, c0).max(max_corner_cos(&mesh.geom, v, u, c1));
-            let new_max_cos = max_corner_cos(&mesh.geom, c0, u, c1).max(max_corner_cos(&mesh.geom, c1, v, c0));
-            if new_max_cos < cur_max_cos && new_max_cos.acos() > cur_max_cos.acos() + 1e-4 {
-                mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&[c0, u, c1]);
-                mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&[c1, v, c0]);
-                tri_nrms[t0] = fn0;
-                tri_nrms[t1] = fn1;
-                flipped_tri[t0] = true;
-                flipped_tri[t1] = true;
-                flips += 1;
-                flipped.push((t0, t1));
+                if j - i != 2 {
+                    i = j;
+                    continue;
+                }
+                let (t0, t1) = (hi_tri[i].1 as usize, hi_tri[i + 1].1 as usize);
+                i = j;
+                if flipped_tri[t0] || flipped_tri[t1] { continue; }
+                let n0 = tri_nrms[t0];
+                let n1 = tri_nrms[t1];
+                if dot3(n0, n1) < cos_lim { continue; } // Preserve sharp crease edges!
+                let vs0 = [mesh.geom.tri_indices[t0 * 3], mesh.geom.tri_indices[t0 * 3 + 1], mesh.geom.tri_indices[t0 * 3 + 2]];
+                let vs1 = [mesh.geom.tri_indices[t1 * 3], mesh.geom.tri_indices[t1 * 3 + 1], mesh.geom.tri_indices[t1 * 3 + 2]];
+                let mut u = va;
+                let mut v = vb;
+                let mut c0 = NONE;
+                for k in 0..3 {
+                    if (vs0[k] == va && vs0[(k + 1) % 3] == vb) || (vs0[k] == vb && vs0[(k + 1) % 3] == va) {
+                        u = vs0[k];
+                        v = vs0[(k + 1) % 3];
+                        c0 = vs0[(k + 2) % 3];
+                        break;
+                    }
+                }
+                let c1 = vs1.iter().copied().find(|&x| x != u && x != v).unwrap_or(NONE);
+                if c0 == NONE || c1 == NONE || c0 == c1 { continue; }
+                // Check proposed flip doesn't create an existing edge or invert normal!
+                let (nlo, nhi) = if c0 < c1 { (c0 as usize, c1) } else { (c1 as usize, c0) };
+                if nlo < vc && hi_tri[off[nlo]..off[nlo + 1]].iter().any(|&(h, _)| h == nhi) { continue; }
+                let fn0 = tri_nrm(&mesh.geom, c0, u, c1);
+                let fn1 = tri_nrm(&mesh.geom, c1, v, c0);
+                if dot3(fn0, n0) < 0.7 || dot3(fn1, n1) < 0.7 { continue; }
+                // acos is strictly decreasing on [-1, 1]: reject non-improving flips without calling acos().
+                let cur_max_cos = max_corner_cos(&mesh.geom, u, v, c0).max(max_corner_cos(&mesh.geom, v, u, c1));
+                let new_max_cos = max_corner_cos(&mesh.geom, c0, u, c1).max(max_corner_cos(&mesh.geom, c1, v, c0));
+                if new_max_cos < cur_max_cos && new_max_cos.acos() > cur_max_cos.acos() + 1e-4 {
+                    mesh.geom.tri_indices[t0 * 3..t0 * 3 + 3].copy_from_slice(&[c0, u, c1]);
+                    mesh.geom.tri_indices[t1 * 3..t1 * 3 + 3].copy_from_slice(&[c1, v, c0]);
+                    tri_nrms[t0] = fn0;
+                    tri_nrms[t1] = fn1;
+                    flipped_tri[t0] = true;
+                    flipped_tri[t1] = true;
+                    flips += 1;
+                    flipped.push((t0, t1));
+                }
             }
         }
         total_flips += flips;
@@ -2116,7 +2261,9 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
         for v in 0..vc {
             q_off[v + 1] += q_off[v];
         }
-        let mut q_idx = vec![0usize; q_off[vc] as usize];
+        let total_q = q_off[vc] as usize;
+        let mut q_idx: Vec<usize> = Vec::with_capacity(total_q);
+        let q_ptr = q_idx.as_mut_ptr();
         let mut q_cur = q_off[..vc].to_vec();
         for pi in 0..poly_count {
             let s = p_off[pi] as usize;
@@ -2126,9 +2273,14 @@ pub fn unsubdivide(mesh: &mut Mesh, iterations: u32) -> EditResult {
             }
             for &u in &p_corners[s..e] {
                 let slot = q_cur[u as usize] as usize;
-                q_idx[slot] = pi;
                 q_cur[u as usize] += 1;
+                unsafe {
+                    q_ptr.add(slot).write(pi);
+                }
             }
+        }
+        unsafe {
+            q_idx.set_len(total_q);
         }
         // BFS 2-color the regular quad grid; color 1 interior 4-valent vertices become collapsed quad centers!
         let mut color = vec![-1i8; vc];
@@ -2323,8 +2475,20 @@ pub fn mask_sharpen(mesh: &mut Mesh, contrast: f32) -> u32 {
     let vc = mesh.geom.vertex_count();
     let Some(AttrColumn::F32(m)) = mesh.attrs.get_mut(AttrDomain::Vertex, semantic::SCULPT_MASK) else { return 0; };
     let gain = 1.0 + contrast.clamp(-0.9, 5.0);
-    for v in m.iter_mut() {
-        *v = ((*v - 0.5) * gain + 0.5).clamp(0.0, 1.0);
+    if m.len() >= 16_384 {
+        let len = m.len();
+        let mp = m.as_mut_ptr() as usize;
+        parallel_for(len, 4096, |s, e| unsafe {
+            let dst = mp as *mut f32;
+            for i in s..e {
+                let v = *dst.add(i);
+                *dst.add(i) = ((v - 0.5) * gain + 0.5).clamp(0.0, 1.0);
+            }
+        });
+    } else {
+        for v in m.iter_mut() {
+            *v = ((*v - 0.5) * gain + 0.5).clamp(0.0, 1.0);
+        }
     }
     mesh.dirty.mark_vertex_range(0, vc as u32, DirtyFlags::MASK.union(DirtyFlags::RENDER_PACKED));
     vc as u32
@@ -2334,10 +2498,15 @@ pub fn mask_sharpen(mesh: &mut Mesh, contrast: f32) -> u32 {
 pub fn face_set_from_masked(mesh: &mut Mesh, threshold: f32, new_face_set_id: i32) -> u32 {
     mesh.ensure_topology();
     let fc = mesh.topo.as_ref().unwrap().face_first_he.len();
-    let mask = mesh.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).map(|s| s.to_vec()).unwrap_or_default();
+    mesh.attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::I32, fc);
+    let fs_key = (AttrDomain::Face, semantic::FACE_SET.to_string());
+    let Some(mut fs_col) = mesh.attrs.columns.remove(&fs_key) else {
+        return 0;
+    };
+    let mask = mesh.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).unwrap_or(&[]);
     let mut updated = 0u32;
     let topo = mesh.topo.as_ref().unwrap();
-    if let AttrColumn::I32(fs) = mesh.attrs.ensure_column(AttrDomain::Face, semantic::FACE_SET, AttrType::I32, fc) {
+    if let AttrColumn::I32(ref mut fs) = fs_col {
         for fid in topo.face_alive.iter_ones() {
             let f = fid as usize;
             let start = topo.face_first_he[f];
@@ -2362,6 +2531,7 @@ pub fn face_set_from_masked(mesh: &mut Mesh, threshold: f32, new_face_set_id: i3
             }
         }
     }
+    mesh.attrs.columns.insert(fs_key, fs_col);
     updated
 }
 

@@ -826,15 +826,18 @@ pub fn edit_solidify_faces(
         return rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, positions, out_offsets, out_corners, carry);
     }
 
-    // Collect boundary edges of target region & duplicate target vertices (dense O(1) remap, zero vertex hashing).
+    // Collect boundary edges of target region & duplicate target vertices (dense O(1) remap + O(V+C) lower-vertex bucketing).
     let orig_vc = positions.len();
-    let mut edge_cnt: DetHashMap<(u32, u32), u32> = crate::det_hash::det_map_with_capacity(target_faces.len() * 2);
     let mut dup_map = vec![u32::MAX; orig_vc];
+    let mut edge_offsets = vec![0u32; orig_vc + 1];
+    let mut total_target_corners = 0usize;
     for &(idx, _) in &target_faces {
         let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
-        for i in 0..poly.len() {
+        let n = poly.len();
+        total_target_corners += n;
+        for i in 0..n {
             let a = poly[i];
-            let b = poly[(i + 1) % poly.len()];
+            let b = poly[(i + 1) % n];
             let au = a as usize;
             if dup_map[au] == u32::MAX {
                 let id = positions.len() as u32;
@@ -846,11 +849,59 @@ pub fn edit_solidify_faces(
                 carry.vert(id, &[(a, 1.0)]);
                 dup_map[au] = id;
             }
-            let key = if a < b { (a, b) } else { (b, a) };
-            *edge_cnt.entry(key).or_insert(0) += 1;
+            edge_offsets[a.min(b) as usize + 1] += 1;
+        }
+    }
+    for i in 1..=orig_vc {
+        edge_offsets[i] += edge_offsets[i - 1];
+    }
+    let mut edge_cur = edge_offsets[..orig_vc].to_vec();
+    let mut edge_entries: Vec<(u32, u32)> = Vec::with_capacity(total_target_corners);
+    let edge_ptr = edge_entries.as_mut_ptr();
+    let mut seq = 0u32;
+    for &(idx, _) in &target_faces {
+        let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let (lo, hi) = if a < b { (a as usize, b) } else { (b as usize, a) };
+            let p = edge_cur[lo] as usize;
+            edge_cur[lo] = (p + 1) as u32;
+            unsafe {
+                edge_ptr.add(p).write((hi, seq));
+            }
+            seq += 1;
+        }
+    }
+    unsafe {
+        edge_entries.set_len(total_target_corners);
+    }
+    let mut is_bnd = vec![0u8; total_target_corners];
+    for lo in 0..orig_vc {
+        let s = edge_offsets[lo] as usize;
+        let e = edge_offsets[lo + 1] as usize;
+        if e - s == 1 {
+            is_bnd[edge_entries[s].1 as usize] = 1;
+        } else if e - s > 1 {
+            let slice = &mut edge_entries[s..e];
+            slice.sort_unstable_by_key(|&(hi, _)| hi);
+            let mut i = 0usize;
+            while i < slice.len() {
+                let hi = slice[i].0;
+                let mut j = i + 1;
+                while j < slice.len() && slice[j].0 == hi {
+                    j += 1;
+                }
+                if j - i == 1 {
+                    is_bnd[slice[i].1 as usize] = 1;
+                }
+                i = j;
+            }
         }
     }
 
+    let mut corner_seq = 0usize;
     for (idx, f) in target_faces {
         let poly = &corners[offsets[idx] as usize..offsets[idx + 1] as usize];
         let n = poly.len();
@@ -870,10 +921,11 @@ pub fn edit_solidify_faces(
         out_offsets.push(out_corners.len() as u32);
         // Rim quads on boundary edges
         for i in 0..n {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
-            let key = if a < b { (a, b) } else { (b, a) };
-            if edge_cnt.get(&key).copied().unwrap_or(0) == 1 {
+            let bnd = is_bnd[corner_seq] != 0;
+            corner_seq += 1;
+            if bnd {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
                 let a2 = dup_map[a as usize];
                 let b2 = dup_map[b as usize];
                 if thickness > 0.0 {

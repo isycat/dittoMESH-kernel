@@ -610,8 +610,29 @@ impl HalfEdgeMesh {
                 list.iter().for_each(|v| out.extend_from_slice(&v.to_le_bytes()));
             }
         }
+        const ONES: [u8; 64] = [1u8; 64];
+        const ZEROS: [u8; 64] = [0u8; 64];
         for alive in alives {
-            out.extend((0..alive.len()).map(|i| u8::from(alive.get(i))));
+            let total = alive.len();
+            let mut rem = total;
+            for &word in alive.as_words() {
+                let n = rem.min(64);
+                let full_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                if word == 0 {
+                    out.extend_from_slice(&ZEROS[..n]);
+                } else if (word & full_mask) == full_mask {
+                    out.extend_from_slice(&ONES[..n]);
+                } else {
+                    let mut buf = [0u8; 64];
+                    let mut w = word;
+                    for b in &mut buf[..n] {
+                        *b = (w & 1) as u8;
+                        w >>= 1;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                rem -= n;
+            }
         }
     }
 
@@ -625,14 +646,32 @@ impl HalfEdgeMesh {
         let mut topo = Self::new(0);
         for list in topo.lists() {
             let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
-            *list = take(len.checked_mul(4)?)?.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let raw = take(len.checked_mul(4)?)?;
+            if cfg!(target_endian = "little") {
+                let mut vec = Vec::<u32>::with_capacity(len);
+                // SAFETY: `vec` has capacity `len`, `raw.len() == len * 4`, and `u32` has no invalid bit patterns.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), vec.as_mut_ptr().cast::<u8>(), raw.len());
+                    vec.set_len(len);
+                }
+                *list = vec;
+            } else {
+                *list = raw.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            }
         }
         topo.vert_count = topo.vert_he.len();
         let (vertices, edges) = (topo.vert_count, topo.edge_v0.len());
         let (corners, faces) = (topo.he_origin.len(), topo.face_first_he.len());
         let mut flags = |len: usize| -> Option<BitSet> {
+            let raw = take(len)?;
             let mut set = BitSet::new(len);
-            take(len)?.iter().enumerate().for_each(|(i, &alive)| set.set(i, alive != 0));
+            for (word, chunk) in set.as_words_mut().iter_mut().zip(raw.chunks(64)) {
+                let mut w = 0u64;
+                for (bit, &alive) in chunk.iter().enumerate() {
+                    w |= u64::from(alive != 0) << bit;
+                }
+                *word = w;
+            }
             Some(set)
         };
         topo.vert_alive = flags(vertices)?;

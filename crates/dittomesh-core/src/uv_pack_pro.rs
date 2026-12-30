@@ -946,6 +946,17 @@ fn contact_bonus<const GRID: usize, const WORDS: usize>(
     bonus
 }
 
+fn disk_rx_table(margin_cells: usize) -> [usize; 25] {
+    let r = margin_cells.min(24);
+    let r2 = (r * r) as i32;
+    let mut rx_for_dy = [0usize; 25];
+    for dy in 0..=r {
+        let rem = (r2 - (dy * dy) as i32).max(0) as f32;
+        rx_for_dy[dy] = rem.sqrt().floor() as usize;
+    }
+    rx_for_dy
+}
+
 /// Stamps `mask` onto `occ_dilated` at `(ox, oy)` with exact **Euclidean disk** bitwise dilation
 /// and incrementally advances `row_first_free` so subsequent islands skip packed prefixes/full rows in O(1).
 #[allow(clippy::too_many_arguments)]
@@ -956,6 +967,7 @@ fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
     ox: usize,
     oy: usize,
     margin_cells: usize,
+    rx_for_dy: &[usize; 25],
     grid_w: usize,
     grid_h: usize,
 ) {
@@ -969,14 +981,7 @@ fn stamp_mask_dilated<const GRID: usize, const WORDS: usize>(
     let last_word = (grid_w - 1) >> 6;
     let last_mask = if (grid_w & 63) == 0 { !0u64 } else { (1u64 << (grid_w & 63)) - 1 };
 
-    // Precompute exact horizontal disk radius `rx(dy) = floor(sqrt(r^2 - dy^2))` for each `dy = 0..=r`.
     let r = margin_cells.min(24);
-    let r2 = (r * r) as i32;
-    let mut rx_for_dy = [0usize; 25];
-    for dy in 0..=r {
-        let rem = (r2 - (dy * dy) as i32).max(0) as f32;
-        rx_for_dy[dy] = rem.sqrt().floor() as usize;
-    }
 
     let w_lo = ox.saturating_sub(r) >> 6;
     let w_hi = ((ox + mask.w + r).saturating_sub(1) >> 6).min(last_word);
@@ -1197,6 +1202,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
     geoms: &[IslandGeom],
     scale: f32,
     margin_cells: usize,
+    rx_for_dy: &[usize; 25],
     grid_w: usize,
     grid_h: usize,
     cell_to_u: f32,
@@ -1213,6 +1219,7 @@ fn run_single_strategy<const GRID: usize, const WORDS: usize>(
                 geoms,
                 scale,
                 margin_cells,
+                rx_for_dy,
                 grid_w,
                 grid_h,
                 cell_to_u,
@@ -1241,6 +1248,7 @@ fn run_single_strategy_mode<const GRID: usize, const WORDS: usize, const MODE: u
     geoms: &[IslandGeom],
     scale: f32,
     margin_cells: usize,
+    rx_for_dy: &[usize; 25],
     grid_w: usize,
     grid_h: usize,
     cell_to_u: f32,
@@ -1363,7 +1371,7 @@ fn run_single_strategy_mode<const GRID: usize, const WORDS: usize, const MODE: u
             return Err((rank, i));
         };
         let (a_slot, rot_q, ref mask) = cands[ci];
-        stamp_mask_dilated(&mut occ_dilated, &mut row_first_free, mask, ox, oy, margin_cells, grid_w, grid_h);
+        stamp_mask_dilated(&mut occ_dilated, &mut row_first_free, mask, ox, oy, margin_cells, rx_for_dy, grid_w, grid_h);
         used_w = used_w.max(ox + mask.w);
         used_h = used_h.max(oy + mask.h);
 
@@ -1424,6 +1432,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
     let cell_to_u = usable_w / grid_w as f32;
     let cell_to_v = usable_h / grid_h as f32;
     let scale_to_cells = scale / cell_to_u.max(cell_to_v);
+    let rx_for_dy = disk_rx_table(margin_cells);
 
     // Step A: Pre-rasterize ALL islands' orientation masks ONCE in parallel across CPU cores!
     let masks_per_island: Vec<Vec<(usize, u8, IslandMask)>> = {
@@ -1490,6 +1499,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
             geoms,
             scale,
             margin_cells,
+            &rx_for_dy,
             grid_w,
             grid_h,
             cell_to_u,
@@ -1561,6 +1571,7 @@ fn try_scale_on_grid<const GRID: usize, const WORDS: usize>(
             geoms,
             scale,
             margin_cells,
+            &rx_for_dy,
             grid_w,
             grid_h,
             cell_to_u,
@@ -1594,7 +1605,6 @@ pub fn pack_islands_exact_raster(
     // 1. Exact rotating-calipers pre-orientation + 22.5°/45°/67.5° oblique measurements (16 orientations total!),
     // parallelized across islands with an exact-silhouette proxy for dense sculpt islands (`tris > 4096`)!
     let geoms: Vec<IslandGeom> = {
-        let slots: Vec<Mutex<Option<IslandGeom>>> = (0..n).map(|_| Mutex::new(None)).collect();
         let build_one = |i: usize| -> IslandGeom {
             let isl = islands[i];
             let ang0 = find_min_area_angle(&isl.tris, corner_uvs);
@@ -1652,12 +1662,15 @@ pub fn pack_islands_exact_raster(
             }
         };
         if n >= 64 || (n >= 2 && islands.iter().any(|isl| isl.tris.len() > 2048)) {
+            let mut out: Vec<Option<IslandGeom>> = (0..n).map(|_| None).collect();
+            let out_p = out.as_mut_ptr() as usize;
             parallel_for(n, 1, |s, e| {
+                let dst = out_p as *mut Option<IslandGeom>;
                 for i in s..e {
-                    *slots[i].lock().unwrap() = Some(build_one(i));
+                    unsafe { *dst.add(i) = Some(build_one(i)); }
                 }
             });
-            slots.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+            out.into_iter().map(Option::unwrap).collect()
         } else {
             (0..n).map(build_one).collect()
         }

@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use crate::attr::AttributeStore;
 use crate::carry::Carry;
-use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
+use crate::det_hash::DetHashMap;
 use crate::dirty::DirtyTracker;
 use crate::edit::{self, EditResult, finish_topo_edit};
 use crate::geometry::GeometryStore;
@@ -61,13 +61,29 @@ pub fn bisect_plane(
 
     let n = [plane_normal[0] / nlen, plane_normal[1] / nlen, plane_normal[2] / nlen];
     let eps = 1e-5f32;
-    let signed_dist = |p: [f32; 3]| -> f32 {
-        (p[0] - plane_origin[0]) * n[0]
-            + (p[1] - plane_origin[1]) * n[1]
-            + (p[2] - plane_origin[2]) * n[2]
-    };
 
     let orig_vc = geom.vertex_count();
+    // Precompute signed plane distances once per original vertex (parallel on dense meshes).
+    let mut vert_dist: Vec<f32> = Vec::with_capacity(orig_vc);
+    unsafe { vert_dist.set_len(orig_vc); }
+    if orig_vc >= 16_384 {
+        let vd_p = vert_dist.as_mut_ptr() as usize;
+        let (px, py, pz) = (&geom.px, &geom.py, &geom.pz);
+        crate::pool::parallel_for(orig_vc, 4096, |s, e| unsafe {
+            let dst = vd_p as *mut f32;
+            for v in s..e {
+                *dst.add(v) = (px[v] - plane_origin[0]) * n[0]
+                    + (py[v] - plane_origin[1]) * n[1]
+                    + (pz[v] - plane_origin[2]) * n[2];
+            }
+        });
+    } else {
+        for v in 0..orig_vc {
+            vert_dist[v] = (geom.px[v] - plane_origin[0]) * n[0]
+                + (geom.py[v] - plane_origin[1]) * n[1]
+                + (geom.pz[v] - plane_origin[2]) * n[2];
+        }
+    }
     let live_fc = topo.live_face_count();
     let mut cut_verts: DetHashMap<(u32, u32), u32> = DetHashMap::default();
     let mut raw_offsets: Vec<u32> = Vec::with_capacity(live_fc + 65);
@@ -87,6 +103,30 @@ pub fn bisect_plane(
         if k < 3 {
             continue;
         }
+        // Fast path: faces strictly on one side of the cut plane need zero edge cuts or cap rim checks.
+        let mut all_pos = true;
+        let mut all_neg = true;
+        for &v in &ring {
+            let d = vert_dist[v as usize];
+            all_pos &= d > eps;
+            all_neg &= d < -eps;
+        }
+        if all_pos {
+            if !clear_outer {
+                raw_verts.extend_from_slice(&ring);
+                raw_offsets.push(raw_verts.len() as u32);
+                raw_sources.push(f);
+            }
+            continue;
+        }
+        if all_neg {
+            if !clear_inner {
+                raw_verts.extend_from_slice(&ring);
+                raw_offsets.push(raw_verts.len() as u32);
+                raw_sources.push(f);
+            }
+            continue;
+        }
         pos_poly.clear();
         neg_poly.clear();
         let mut in_plane = true;
@@ -94,10 +134,8 @@ pub fn bisect_plane(
         for i in 0..k {
             let v0 = ring[i];
             let v1 = ring[(i + 1) % k];
-            let p0 = geom.vertex_pos(v0);
-            let p1 = geom.vertex_pos(v1);
-            let d0 = signed_dist(p0);
-            let d1 = signed_dist(p1);
+            let d0 = vert_dist[v0 as usize];
+            let d1 = vert_dist[v1 as usize];
             in_plane &= d0.abs() <= eps;
 
             if d0 >= -eps {
@@ -109,6 +147,8 @@ pub fn bisect_plane(
             if (d0 > eps && d1 < -eps) || (d0 < -eps && d1 > eps) {
                 let key = if v0 < v1 { (v0, v1) } else { (v1, v0) };
                 let mid_v = *cut_verts.entry(key).or_insert_with(|| {
+                    let p0 = geom.vertex_pos(v0);
+                    let p1 = geom.vertex_pos(v1);
                     let t = d0 / (d0 - d1);
                     let mp = [
                         p0[0] + (p1[0] - p0[0]) * t,
@@ -131,7 +171,7 @@ pub fn bisect_plane(
             let side = if clear_outer { &neg_poly } else { &pos_poly };
             for i in 0..if side.len() >= 3 { side.len() } else { 0 } {
                 let (v0, v1) = (side[i], side[(i + 1) % side.len()]);
-                let on_plane = |v: u32| v as usize >= orig_vc || signed_dist(geom.vertex_pos(v)).abs() <= eps;
+                let on_plane = |v: u32| v as usize >= orig_vc || vert_dist[v as usize].abs() <= eps;
                 if on_plane(v0) && on_plane(v1) {
                     let used = rim.entry((v0.min(v1), v0.max(v1))).or_insert((0, (v0, v1), f));
                     used.0 += 1;
@@ -518,32 +558,57 @@ pub fn bridge_selected_edge_loops(
         };
     }
 
-    let mut adj: DetHashMap<u32, Vec<u32>> = DetHashMap::default();
+    let vc = topo.vert_count.max(geom.vertex_count());
+    let mut deg = vec![0u32; vc + 1];
+    for &e in &candidate_edges {
+        let a = topo.edge_v0[e as usize] as usize;
+        let b = topo.edge_v1[e as usize] as usize;
+        if a < vc && b < vc {
+            deg[a + 1] += 1;
+            deg[b + 1] += 1;
+        }
+    }
+    for i in 1..=vc {
+        deg[i] += deg[i - 1];
+    }
+    let total_adj = deg[vc] as usize;
+    let mut cur_off = deg[..vc].to_vec();
+    let mut adj_flat: Vec<u32> = Vec::with_capacity(total_adj);
+    let adj_ptr = adj_flat.as_mut_ptr();
     for &e in &candidate_edges {
         let a = topo.edge_v0[e as usize];
         let b = topo.edge_v1[e as usize];
-        adj.entry(a).or_default().push(b);
-        adj.entry(b).or_default().push(a);
+        if (a as usize) < vc && (b as usize) < vc {
+            let pa = cur_off[a as usize] as usize;
+            cur_off[a as usize] = (pa + 1) as u32;
+            let pb = cur_off[b as usize] as usize;
+            cur_off[b as usize] = (pb + 1) as u32;
+            unsafe {
+                adj_ptr.add(pa).write(b);
+                adj_ptr.add(pb).write(a);
+            }
+        }
+    }
+    unsafe {
+        adj_flat.set_len(total_adj);
     }
 
-    let mut visited: DetHashSet<u32> = DetHashSet::default();
+    let mut visited = crate::bitset::BitSet::new(vc);
     let mut loops: Vec<Vec<u32>> = Vec::new();
-    let mut starts: Vec<u32> = adj.keys().copied().collect();
-    starts.sort_unstable();
-    for start in starts {
-        if visited.contains(&start) {
+    for start_u in 0..vc {
+        if deg[start_u] == deg[start_u + 1] || visited.get(start_u) {
             continue;
         }
+        let start = start_u as u32;
         let mut chain = vec![start];
-        visited.insert(start);
+        visited.set(start_u, true);
         let mut prev = NONE;
         let mut cur = start;
         loop {
-            let next = adj
-                .get(&cur)
-                .and_then(|nbs| nbs.iter().copied().find(|&nb| nb != prev && !visited.contains(&nb)));
+            let nbs = &adj_flat[deg[cur as usize] as usize..deg[cur as usize + 1] as usize];
+            let next = nbs.iter().copied().find(|&nb| nb != prev && !visited.get(nb as usize));
             let Some(nx) = next else { break };
-            visited.insert(nx);
+            visited.set(nx as usize, true);
             chain.push(nx);
             prev = cur;
             cur = nx;
@@ -1052,28 +1117,40 @@ pub fn proportional_translate(
 
     if connected_only {
         geom.ensure_adjacency();
-        let mut dist: DetHashMap<u32, f32> = det_map_with_capacity(selected.len() * 4);
-        let mut heap: BinaryHeap<DistNode> = BinaryHeap::new();
+        let mut dist = vec![f32::INFINITY; vc];
+        let mut touched: Vec<u32> = Vec::with_capacity(selected.len() * 4);
+        let mut heap: BinaryHeap<DistNode> = BinaryHeap::with_capacity(selected.len() * 4);
         for &v in &selected {
-            dist.insert(v, 0.0);
-            heap.push(DistNode { dist: 0.0, v });
+            let vu = v as usize;
+            if vu < vc && dist[vu] == f32::INFINITY {
+                dist[vu] = 0.0;
+                touched.push(v);
+                heap.push(DistNode { dist: 0.0, v });
+            }
         }
         while let Some(DistNode { dist: d, v }) = heap.pop() {
-            if d > dist.get(&v).copied().unwrap_or(f32::INFINITY) || d >= radius {
+            if d > dist[v as usize] || d >= radius {
                 continue;
             }
             let pv = geom.vertex_pos(v);
             for &nb in geom.adjacency.neighbors_of(v) {
+                let nbu = nb as usize;
                 let pn = geom.vertex_pos(nb);
-                let edge_len = ((pn[0] - pv[0]).powi(2) + (pn[1] - pv[1]).powi(2) + (pn[2] - pv[2]).powi(2)).sqrt();
-                let nd = d + edge_len;
-                if nd < radius && nd < dist.get(&nb).copied().unwrap_or(f32::INFINITY) {
-                    dist.insert(nb, nd);
+                let dx = pn[0] - pv[0];
+                let dy = pn[1] - pv[1];
+                let dz = pn[2] - pv[2];
+                let nd = d + (dx * dx + dy * dy + dz * dz).sqrt();
+                if nd < radius && nd < dist[nbu] {
+                    if dist[nbu] == f32::INFINITY {
+                        touched.push(nb);
+                    }
+                    dist[nbu] = nd;
                     heap.push(DistNode { dist: nd, v: nb });
                 }
             }
         }
-        for (v, d) in dist {
+        for v in touched {
+            let d = dist[v as usize];
             if d < radius {
                 let w = eval_falloff(d / radius, falloff);
                 if w > 0.0 {

@@ -78,11 +78,15 @@ impl Bake<'_> {
                 non_ray.push((1u16 << n, map, most));
             }
         }
-        let mut edges = vec![0u16; w * h];
+        let total = w * h;
+        let mut edges: Vec<u16> = Vec::with_capacity(total);
+        // SAFETY: `u16` is `Copy`; every slot `0..total` is written in `parallel_for` below.
+        unsafe { edges.set_len(total) };
         let out = edges.as_mut_ptr() as usize;
         let tris = &self.texels.tri;
         let sizes = &self.texels.size;
         parallel_for(h, 16, |y0, y1| {
+            let out_ptr = out as *mut u16;
             for y in y0..y1 {
                 let row = y * w;
                 let has_top = y > 0;
@@ -91,6 +95,8 @@ impl Bake<'_> {
                     let i = row + x;
                     let tri = tris[i];
                     if tri == NONE {
+                        // SAFETY: the texel is inside this call's own rows.
+                        unsafe { *out_ptr.add(i) = 0 };
                         continue;
                     }
                     let mut near = [0usize; 4];
@@ -112,6 +118,8 @@ impl Bake<'_> {
                         near_n += 1;
                     }
                     if near_n == 0 {
+                        // SAFETY: the texel is inside this call's own rows.
+                        unsafe { *out_ptr.add(i) = 0 };
                         continue;
                     }
                     let mut bits = 0u16;
@@ -139,10 +147,8 @@ impl Bake<'_> {
                             }
                         }
                     }
-                    if bits != 0 {
-                        // SAFETY: the texel is inside this call's own rows.
-                        unsafe { *(out as *mut u16).add(i) = bits };
-                    }
+                    // SAFETY: the texel is inside this call's own rows.
+                    unsafe { *out_ptr.add(i) = bits };
                 }
             }
         });

@@ -2064,7 +2064,8 @@ pub fn subdivide_simple(
             }
 
             let nvc = new_pos.len();
-            let mut next_geom = GeometryStore::with_capacity(nvc, face_verts.len() * 2);
+            let est_tris = face_verts.len().saturating_sub(2 * (face_offsets.len() - 1));
+            let mut next_geom = GeometryStore::with_capacity(nvc, est_tris);
             for p in &new_pos {
                 next_geom.push_vertex(*p);
             }
@@ -2097,51 +2098,242 @@ pub fn subdivide_simple(
             let vc = geom.vertex_count();
             let tc = geom.tri_count();
             let mut carry = Carry::new(geom, None, attrs);
-            let mut from: Vec<u32> = Vec::with_capacity(tc * 4);
-            let est_vc = vc + (tc * 3) / 2 + 16;
-            let mut next_geom = GeometryStore::with_capacity(est_vc, tc * 12);
-            next_geom.px.extend_from_slice(&geom.px);
-            next_geom.py.extend_from_slice(&geom.py);
-            next_geom.pz.extend_from_slice(&geom.pz);
-            let mut edge_mid = EdgeTable::with_capacity(tc * 3 / 2 + 16);
-            let mut new_tris: Vec<u32> = Vec::with_capacity(tc * 12);
-            let mut new_t2f: Vec<u32> = Vec::with_capacity(tc * 4);
-
-            for t in 0..tc {
-                let a = geom.tri_indices[t * 3];
-                let b = geom.tri_indices[t * 3 + 1];
-                let c = geom.tri_indices[t * 3 + 2];
-                let mut get_mid = |u: u32, v: u32| -> u32 {
-                    if let Some(id) = edge_mid.get(u, v) {
-                        return id;
+            let next_geom = if tc >= 4096 {
+                // O(V + T) zero-hash lower-vertex edge deduplication + parallel midpoint & triangle emission.
+                let total_he = tc * 3;
+                let mut offsets = vec![0u32; vc + 1];
+                for t in 0..tc {
+                    let tb = t * 3;
+                    let a = geom.tri_indices[tb];
+                    let b = geom.tri_indices[tb + 1];
+                    let c = geom.tri_indices[tb + 2];
+                    offsets[a.min(b) as usize + 1] += 1;
+                    offsets[b.min(c) as usize + 1] += 1;
+                    offsets[c.min(a) as usize + 1] += 1;
+                }
+                for i in 1..=vc {
+                    offsets[i] += offsets[i - 1];
+                }
+                let mut cur = offsets[..vc].to_vec();
+                let mut entries: Vec<(u32, u32)> = uninit_vec(total_he);
+                let ep = entries.as_mut_ptr();
+                for t in 0..tc {
+                    let tb = t * 3;
+                    let a = geom.tri_indices[tb];
+                    let b = geom.tri_indices[tb + 1];
+                    let c = geom.tri_indices[tb + 2];
+                    for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+                        let (lo, hi) = if u < v { (u as usize, v) } else { (v as usize, u) };
+                        let p = cur[lo] as usize;
+                        cur[lo] = (p + 1) as u32;
+                        unsafe {
+                            ep.add(p).write((hi, (tb + k) as u32));
+                        }
                     }
-                    let (ui, vi) = (u as usize, v as usize);
-                    let id = next_geom.px.len() as u32;
-                    next_geom.px.push(0.5 * (next_geom.px[ui] + next_geom.px[vi]));
-                    next_geom.py.push(0.5 * (next_geom.py[ui] + next_geom.py[vi]));
-                    next_geom.pz.push(0.5 * (next_geom.pz[ui] + next_geom.pz[vi]));
-                    carry.vert_between(id, u, v, 0.5);
-                    edge_mid.insert(u, v, id);
-                    id
-                };
-                let m0 = get_mid(a, b);
-                let m1 = get_mid(b, c);
-                let m2 = get_mid(c, a);
-                new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
-                let base_f = (new_t2f.len()) as u32;
-                new_t2f.extend_from_slice(&[base_f, base_f + 1, base_f + 2, base_f + 3]);
-                from.extend([geom.tri_to_face.get(t).copied().unwrap_or(t as u32); 4]);
-            }
+                }
+                // Sort each vertex's tiny bucket and count unique undirected edges in parallel.
+                let mut edge_off = vec![0u32; vc + 1];
+                let entries_p = entries.as_mut_ptr() as usize;
+                let eo_p = edge_off.as_mut_ptr() as usize;
+                let offs_ref = &offsets;
+                parallel_for(vc, 512, |vs, ve| unsafe {
+                    let ep = entries_p as *mut (u32, u32);
+                    let eop = eo_p as *mut u32;
+                    for lo in vs..ve {
+                        let s = offs_ref[lo] as usize;
+                        let e = offs_ref[lo + 1] as usize;
+                        if s == e {
+                            continue;
+                        }
+                        let slice = std::slice::from_raw_parts_mut(ep.add(s), e - s);
+                        slice.sort_unstable_by_key(|&(hi, _)| hi);
+                        let mut uniq = 1u32;
+                        let mut prev = slice[0].0;
+                        for &(hi, _) in &slice[1..] {
+                            if hi != prev {
+                                uniq += 1;
+                                prev = hi;
+                            }
+                        }
+                        *eop.add(lo + 1) = uniq;
+                    }
+                });
+                for i in 1..=vc {
+                    edge_off[i] += edge_off[i - 1];
+                }
+                let ec = edge_off[vc] as usize;
+                let nvc = vc + ec;
 
-            let nvc = next_geom.px.len();
-            next_geom.nx.resize(nvc, 0.0);
-            next_geom.ny.resize(nvc, 1.0);
-            next_geom.nz.resize(nvc, 0.0);
-            next_geom.tri_indices = new_tris;
-            next_geom.tri_to_face = new_t2f;
-            next_geom.recompute_normals_full();
-            next_geom.recompute_aabb();
-            carry.faces_from(from);
+                let mut px: Vec<f32> = uninit_vec(nvc);
+                let mut py: Vec<f32> = uninit_vec(nvc);
+                let mut pz: Vec<f32> = uninit_vec(nvc);
+                px[..vc].copy_from_slice(&geom.px);
+                py[..vc].copy_from_slice(&geom.py);
+                pz[..vc].copy_from_slice(&geom.pz);
+                let mut he_mid: Vec<u32> = uninit_vec(total_he);
+                let need_carry = carry.is_active();
+                let mut edge_ends: Vec<(u32, u32)> = if need_carry { uninit_vec(ec) } else { Vec::new() };
+
+                let px_p = px.as_mut_ptr() as usize;
+                let py_p = py.as_mut_ptr() as usize;
+                let pz_p = pz.as_mut_ptr() as usize;
+                let hm_p = he_mid.as_mut_ptr() as usize;
+                let ee_p = if need_carry { edge_ends.as_mut_ptr() as usize } else { 0usize };
+                let entries_ro = entries.as_ptr() as usize;
+                let edge_off_ref = &edge_off;
+                let (spx, spy, spz) = (&geom.px, &geom.py, &geom.pz);
+                parallel_for(vc, 512, |vs, ve| unsafe {
+                    let ep = entries_ro as *const (u32, u32);
+                    let dx = px_p as *mut f32;
+                    let dy = py_p as *mut f32;
+                    let dz = pz_p as *mut f32;
+                    let hm = hm_p as *mut u32;
+                    let ee = ee_p as *mut (u32, u32);
+                    for lo in vs..ve {
+                        let s = offs_ref[lo] as usize;
+                        let e = offs_ref[lo + 1] as usize;
+                        if s == e {
+                            continue;
+                        }
+                        let mut eid = edge_off_ref[lo] as usize;
+                        let mut i = s;
+                        let lx = spx[lo];
+                        let ly = spy[lo];
+                        let lz = spz[lo];
+                        while i < e {
+                            let hi = (*ep.add(i)).0;
+                            let hiu = hi as usize;
+                            let vid = (vc + eid) as u32;
+                            *dx.add(vc + eid) = 0.5 * (lx + spx[hiu]);
+                            *dy.add(vc + eid) = 0.5 * (ly + spy[hiu]);
+                            *dz.add(vc + eid) = 0.5 * (lz + spz[hiu]);
+                            if ee_p != 0 {
+                                *ee.add(eid) = (lo as u32, hi);
+                            }
+                            while i < e && (*ep.add(i)).0 == hi {
+                                *hm.add((*ep.add(i)).1 as usize) = vid;
+                                i += 1;
+                            }
+                            eid += 1;
+                        }
+                    }
+                });
+
+                if need_carry {
+                    for (eid, &(u, v)) in edge_ends.iter().enumerate() {
+                        carry.vert_between((vc + eid) as u32, u, v, 0.5);
+                    }
+                }
+
+                let mut new_tris: Vec<u32> = uninit_vec(tc * 12);
+                let mut new_t2f: Vec<u32> = uninit_vec(tc * 4);
+                let mut from: Vec<u32> = if need_carry { uninit_vec(tc * 4) } else { Vec::new() };
+                let nt_p = new_tris.as_mut_ptr() as usize;
+                let nf_p = new_t2f.as_mut_ptr() as usize;
+                let fr_p = if need_carry { from.as_mut_ptr() as usize } else { 0usize };
+                let ti_ref = &geom.tri_indices;
+                let t2f_ref = &geom.tri_to_face;
+                let hm_ref = &he_mid;
+                parallel_for(tc, 2048, |ts, te| unsafe {
+                    let tp = nt_p as *mut u32;
+                    let fp = nf_p as *mut u32;
+                    let fr = fr_p as *mut u32;
+                    for t in ts..te {
+                        let tb = t * 3;
+                        let a = ti_ref[tb];
+                        let b = ti_ref[tb + 1];
+                        let c = ti_ref[tb + 2];
+                        let m0 = hm_ref[tb];
+                        let m1 = hm_ref[tb + 1];
+                        let m2 = hm_ref[tb + 2];
+                        let ob = t * 12;
+                        *tp.add(ob) = a; *tp.add(ob + 1) = m0; *tp.add(ob + 2) = m2;
+                        *tp.add(ob + 3) = m0; *tp.add(ob + 4) = b; *tp.add(ob + 5) = m1;
+                        *tp.add(ob + 6) = m2; *tp.add(ob + 7) = m1; *tp.add(ob + 8) = c;
+                        *tp.add(ob + 9) = m0; *tp.add(ob + 10) = m1; *tp.add(ob + 11) = m2;
+                        let fb = t * 4;
+                        let base_f = fb as u32;
+                        *fp.add(fb) = base_f;
+                        *fp.add(fb + 1) = base_f + 1;
+                        *fp.add(fb + 2) = base_f + 2;
+                        *fp.add(fb + 3) = base_f + 3;
+                        if fr_p != 0 {
+                            let src_f = t2f_ref.get(t).copied().unwrap_or(t as u32);
+                            *fr.add(fb) = src_f;
+                            *fr.add(fb + 1) = src_f;
+                            *fr.add(fb + 2) = src_f;
+                            *fr.add(fb + 3) = src_f;
+                        }
+                    }
+                });
+                if need_carry {
+                    carry.faces_from(from);
+                }
+
+                let mut g = GeometryStore {
+                    px,
+                    py,
+                    pz,
+                    nx: vec![0.0; nvc],
+                    ny: vec![1.0; nvc],
+                    nz: vec![0.0; nvc],
+                    tri_indices: new_tris,
+                    tri_to_face: new_t2f,
+                    moonshine_vertices: Vec::new(),
+                    adjacency: Default::default(),
+                    aabb: Aabb::EMPTY,
+                };
+                g.recompute_normals_full();
+                g.recompute_aabb();
+                g
+            } else {
+                let mut from: Vec<u32> = Vec::with_capacity(tc * 4);
+                let est_vc = vc + (tc * 3) / 2 + 16;
+                let mut g = GeometryStore::with_capacity(est_vc, 0);
+                g.px.extend_from_slice(&geom.px);
+                g.py.extend_from_slice(&geom.py);
+                g.pz.extend_from_slice(&geom.pz);
+                let mut edge_mid = EdgeTable::with_capacity(tc * 3 / 2 + 16);
+                let mut new_tris: Vec<u32> = Vec::with_capacity(tc * 12);
+                let mut new_t2f: Vec<u32> = Vec::with_capacity(tc * 4);
+
+                for t in 0..tc {
+                    let a = geom.tri_indices[t * 3];
+                    let b = geom.tri_indices[t * 3 + 1];
+                    let c = geom.tri_indices[t * 3 + 2];
+                    let mut get_mid = |u: u32, v: u32| -> u32 {
+                        if let Some(id) = edge_mid.get(u, v) {
+                            return id;
+                        }
+                        let (ui, vi) = (u as usize, v as usize);
+                        let id = g.px.len() as u32;
+                        g.px.push(0.5 * (g.px[ui] + g.px[vi]));
+                        g.py.push(0.5 * (g.py[ui] + g.py[vi]));
+                        g.pz.push(0.5 * (g.pz[ui] + g.pz[vi]));
+                        carry.vert_between(id, u, v, 0.5);
+                        edge_mid.insert(u, v, id);
+                        id
+                    };
+                    let m0 = get_mid(a, b);
+                    let m1 = get_mid(b, c);
+                    let m2 = get_mid(c, a);
+                    new_tris.extend_from_slice(&[a, m0, m2, m0, b, m1, m2, m1, c, m0, m1, m2]);
+                    let base_f = (new_t2f.len()) as u32;
+                    new_t2f.extend_from_slice(&[base_f, base_f + 1, base_f + 2, base_f + 3]);
+                    from.extend([geom.tri_to_face.get(t).copied().unwrap_or(t as u32); 4]);
+                }
+
+                let nvc = g.px.len();
+                g.nx.resize(nvc, 0.0);
+                g.ny.resize(nvc, 1.0);
+                g.nz.resize(nvc, 0.0);
+                g.tri_indices = new_tris;
+                g.tri_to_face = new_t2f;
+                g.recompute_normals_full();
+                g.recompute_aabb();
+                carry.faces_from(from);
+                g
+            };
             carry.finish(&next_geom, None, attrs);
             *geom = next_geom;
         }
@@ -2162,7 +2354,8 @@ pub fn subdivide_simple(
 
 #[cfg(test)]
 mod selection_subdiv_tests {
-    use crate::primitives::make_cube;
+    use crate::attr::{AttrColumn, AttrDomain, semantic};
+    use crate::primitives::{make_cube, make_icosphere};
 
     #[test]
     fn subdivide_simple_only_subdivides_selected_face_and_leaves_opposite_face_untouched() {
@@ -2179,5 +2372,29 @@ mod selection_subdiv_tests {
         // transitions its 4 neighbors cleanly, and leaves opposite face completely untouched (1 quad).
         assert!(res.face_count < 24, "Selection subdivide must NOT subdivide entire cube (got {} faces)", res.face_count);
         assert_eq!(cube.attrs.face_select.count_ones(), 4, "Newly subdivided 4 child quads must stay selected");
+    }
+
+    #[test]
+    fn subdivide_simple_parallel_dense_triangle_mesh_preserves_manifold_and_attrs() {
+        let mut mesh = make_icosphere(1.0, 4);
+        mesh.topo = None;
+        let vc0 = mesh.geom.vertex_count();
+        let tc0 = mesh.geom.tri_count();
+        assert!(tc0 >= 4096, "icosphere subdiv 4 must trigger parallel path");
+        // Set linear mask = (px + 1.0) * 0.5 so exact midpoint interpolation stays exact!
+        let mask0: Vec<f32> = (0..vc0).map(|v| (mesh.geom.px[v] + 1.0) * 0.5).collect();
+        mesh.attrs.set_column(AttrDomain::Vertex, semantic::SCULPT_MASK, AttrColumn::F32(mask0));
+
+        let mut no_topo = None;
+        let res = super::subdivide_simple(&mut mesh.geom, &mut no_topo, &mut mesh.attrs, &mut mesh.pbvh, &mut mesh.dirty, None, 1);
+        assert_eq!(res.tri_count as usize, tc0 * 4);
+        // Closed manifold triangle mesh has E = 3*T/2 unique edges.
+        assert_eq!(res.vert_count as usize, vc0 + (tc0 * 3) / 2);
+        let mask1 = mesh.attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).expect("mask carried");
+        assert_eq!(mask1.len(), res.vert_count as usize);
+        for v in 0..res.vert_count as usize {
+            let expected = (mesh.geom.px[v] + 1.0) * 0.5;
+            assert!((mask1[v] - expected).abs() < 1e-5, "mask mismatch at v={v}: {} vs {expected}", mask1[v]);
+        }
     }
 }

@@ -154,46 +154,131 @@ pub fn compute_auto_mask(
             _ => {}
         }
         if has_face_sets {
-            for v in 0..vc {
-                if !allowed.get(v) {
-                    out[v] = 1.0;
+            if vc >= 8192 {
+                let allowed_ref = &allowed;
+                let out_p = out.as_mut_ptr() as usize;
+                parallel_for(vc, 4096, |beg, end| unsafe {
+                    let dst = out_p as *mut f32;
+                    for v in beg..end {
+                        if !allowed_ref.get(v) {
+                            *dst.add(v) = 1.0;
+                        }
+                    }
+                });
+            } else {
+                for v in 0..vc {
+                    if !allowed.get(v) {
+                        out[v] = 1.0;
+                    }
                 }
             }
         }
     }
 
-    // 4. Boundary-Edges auto-mask: protect vertices on open mesh boundaries (flat open-addressed edge table).
+    // 4. Boundary-Edges auto-mask: protect vertices on open mesh boundaries (O(V + T) zero-hash lower-vertex CSR).
     if flags.0 & AutoMaskFlags::BOUNDARY_EDGES.0 != 0 && geom.tri_count() > 0 {
-        let cap = (geom.tri_count() * 4).next_power_of_two().max(64);
-        let mask = cap - 1;
-        let mut keys = vec![u64::MAX; cap];
-        let mut counts = vec![0u16; cap];
+        let mut deg = vec![0u32; vc];
         for tri in geom.tri_indices.chunks_exact(3) {
             for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                let key = ((lo as u64) << 32) | (hi as u64);
-                let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
-                loop {
-                    if keys[slot] == u64::MAX {
-                        keys[slot] = key;
-                        counts[slot] = 1;
-                        break;
-                    }
-                    if keys[slot] == key {
-                        counts[slot] = counts[slot].saturating_add(1);
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
+                let (lo, hi) = if a < b { (a as usize, b as usize) } else { (b as usize, a as usize) };
+                if lo < vc && hi < vc {
+                    deg[lo] += 1;
                 }
             }
         }
-        for slot in 0..cap {
-            if counts[slot] == 1 {
-                let key = keys[slot];
-                let a = (key >> 32) as usize;
-                let b = (key & 0xFFFF_FFFF) as usize;
-                if a < vc { out[a] = 1.0; }
-                if b < vc { out[b] = 1.0; }
+        let mut off = vec![0usize; vc + 1];
+        for v in 0..vc {
+            off[v + 1] = off[v] + deg[v] as usize;
+        }
+        let total = off[vc];
+        let mut hi_flat: Vec<u32> = Vec::with_capacity(total);
+        // SAFETY: Every slot in `0..total` is written once before being read.
+        unsafe { hi_flat.set_len(total); }
+        let mut cursor = off[..vc].to_vec();
+        for tri in geom.tri_indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let (lo, hi) = if a < b { (a as usize, b) } else { (b as usize, a) };
+                if lo < vc && (hi as usize) < vc {
+                    let pos = cursor[lo];
+                    cursor[lo] = pos + 1;
+                    hi_flat[pos] = hi;
+                }
+            }
+        }
+        if vc >= 8192 {
+            let bnd: Vec<std::sync::atomic::AtomicU8> =
+                (0..vc).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+            let off_ref = &off;
+            let hi_p = hi_flat.as_mut_ptr() as usize;
+            let bnd_ref = &bnd;
+            parallel_for(vc, 2048, |beg, end| unsafe {
+                let hp = hi_p as *mut u32;
+                for lo in beg..end {
+                    let s = off_ref[lo];
+                    let e = off_ref[lo + 1];
+                    if s == e {
+                        continue;
+                    }
+                    let slice = std::slice::from_raw_parts_mut(hp.add(s), e - s);
+                    if slice.len() > 1 {
+                        slice.sort_unstable();
+                    }
+                    let mut i = 0usize;
+                    let mut lo_bnd = false;
+                    while i < slice.len() {
+                        let hi = slice[i];
+                        let mut j = i + 1;
+                        while j < slice.len() && slice[j] == hi {
+                            j += 1;
+                        }
+                        if j - i == 1 {
+                            lo_bnd = true;
+                            bnd_ref[hi as usize].store(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        i = j;
+                    }
+                    if lo_bnd {
+                        bnd_ref[lo].store(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+            let out_p = out.as_mut_ptr() as usize;
+            parallel_for(vc, 4096, |beg, end| unsafe {
+                let dst = out_p as *mut f32;
+                for v in beg..end {
+                    if bnd_ref[v].load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                        *dst.add(v) = 1.0;
+                    }
+                }
+            });
+        } else {
+            for lo in 0..vc {
+                let s = off[lo];
+                let e = off[lo + 1];
+                if s == e {
+                    continue;
+                }
+                let slice = &mut hi_flat[s..e];
+                if slice.len() > 1 {
+                    slice.sort_unstable();
+                }
+                let mut i = 0usize;
+                let mut lo_bnd = false;
+                while i < slice.len() {
+                    let hi = slice[i];
+                    let mut j = i + 1;
+                    while j < slice.len() && slice[j] == hi {
+                        j += 1;
+                    }
+                    if j - i == 1 {
+                        lo_bnd = true;
+                        out[hi as usize] = 1.0;
+                    }
+                    i = j;
+                }
+                if lo_bnd {
+                    out[lo] = 1.0;
+                }
             }
         }
     }
@@ -965,28 +1050,93 @@ pub fn cloth_sim_step(
     }
 
     // Extract unique edges touching at least one active vertex with their rest lengths.
-    let mut seen_edges: HashSet<u64> = det_set_with_capacity(active_verts.len() * 3);
     let mut constraints: Vec<(usize, usize, f32, f32, f32)> = Vec::with_capacity(active_verts.len() * 3);
-    for tri in geom.tri_indices.chunks_exact(3) {
-        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-            let ai = a as usize;
-            let bi = b as usize;
-            let wa = inv_mass[ai];
-            let wb = inv_mass[bi];
-            let wsum = wa + wb;
-            if wsum > 1e-8 {
-                let key = if a < b {
-                    ((a as u64) << 32) | (b as u64)
-                } else {
-                    ((b as u64) << 32) | (a as u64)
-                };
-                if seen_edges.insert(key) {
-                    let inv_w = 0.85 / wsum;
-                    let dx = geom.px[bi] - geom.px[ai];
-                    let dy = geom.py[bi] - geom.py[ai];
-                    let dz = geom.pz[bi] - geom.pz[ai];
-                    let rest = (dx * dx + dy * dy + dz * dz).sqrt();
-                    constraints.push((ai, bi, rest, wa * inv_w, wb * inv_w));
+    if geom.tri_count() >= 4096 && active_verts.len() >= 1024 {
+        let mut deg = vec![0u32; vc];
+        for tri in geom.tri_indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let ai = a as usize;
+                let bi = b as usize;
+                if inv_mass[ai] + inv_mass[bi] > 1e-8 {
+                    let lo = ai.min(bi);
+                    deg[lo] += 1;
+                }
+            }
+        }
+        let mut off = vec![0usize; vc + 1];
+        for v in 0..vc {
+            off[v + 1] = off[v] + deg[v] as usize;
+        }
+        let total = off[vc];
+        let mut hi_flat: Vec<u32> = Vec::with_capacity(total);
+        // SAFETY: Every slot in `0..total` is written once before being read.
+        unsafe { hi_flat.set_len(total); }
+        let mut cursor = off[..vc].to_vec();
+        for tri in geom.tri_indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let ai = a as usize;
+                let bi = b as usize;
+                if inv_mass[ai] + inv_mass[bi] > 1e-8 {
+                    let (lo, hi) = if ai < bi { (ai, b) } else { (bi, a) };
+                    let pos = cursor[lo];
+                    cursor[lo] = pos + 1;
+                    hi_flat[pos] = hi;
+                }
+            }
+        }
+        for lo in 0..vc {
+            let s = off[lo];
+            let e = off[lo + 1];
+            if s == e {
+                continue;
+            }
+            let slice = &mut hi_flat[s..e];
+            if slice.len() > 1 {
+                slice.sort_unstable();
+            }
+            let wa = inv_mass[lo];
+            let ax = geom.px[lo];
+            let ay = geom.py[lo];
+            let az = geom.pz[lo];
+            let mut prev = u32::MAX;
+            for &hi_u32 in slice.iter() {
+                if hi_u32 == prev {
+                    continue;
+                }
+                prev = hi_u32;
+                let bi = hi_u32 as usize;
+                let wb = inv_mass[bi];
+                let inv_w = 0.85 / (wa + wb);
+                let dx = geom.px[bi] - ax;
+                let dy = geom.py[bi] - ay;
+                let dz = geom.pz[bi] - az;
+                let rest = (dx * dx + dy * dy + dz * dz).sqrt();
+                constraints.push((lo, bi, rest, wa * inv_w, wb * inv_w));
+            }
+        }
+    } else {
+        let mut seen_edges: HashSet<u64> = det_set_with_capacity(active_verts.len() * 3);
+        for tri in geom.tri_indices.chunks_exact(3) {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                let ai = a as usize;
+                let bi = b as usize;
+                let wa = inv_mass[ai];
+                let wb = inv_mass[bi];
+                let wsum = wa + wb;
+                if wsum > 1e-8 {
+                    let key = if a < b {
+                        ((a as u64) << 32) | (b as u64)
+                    } else {
+                        ((b as u64) << 32) | (a as u64)
+                    };
+                    if seen_edges.insert(key) {
+                        let inv_w = 0.85 / wsum;
+                        let dx = geom.px[bi] - geom.px[ai];
+                        let dy = geom.py[bi] - geom.py[ai];
+                        let dz = geom.pz[bi] - geom.pz[ai];
+                        let rest = (dx * dx + dy * dy + dz * dz).sqrt();
+                        constraints.push((ai, bi, rest, wa * inv_w, wb * inv_w));
+                    }
                 }
             }
         }
@@ -1421,19 +1571,42 @@ pub fn box_mask(
     let vc = geom.vertex_count();
     let mask = attrs.ensure_sculpt_mask(vc);
     let val = value.clamp(0.0, 1.0);
-    let mut hit = 0u32;
-    for v in 0..vc {
-        if geom.px[v] >= min[0]
-            && geom.px[v] <= max[0]
-            && geom.py[v] >= min[1]
-            && geom.py[v] <= max[1]
-            && geom.pz[v] >= min[2]
-            && geom.pz[v] <= max[2]
-        {
-            mask[v] = val;
-            hit += 1;
+    let hit = if vc >= 8192 {
+        let hit_cnt = std::sync::atomic::AtomicU32::new(0);
+        let mask_p = mask.as_mut_ptr() as usize;
+        parallel_for(vc, 4096, |beg, end| unsafe {
+            let dst = mask_p as *mut f32;
+            let mut local = 0u32;
+            for v in beg..end {
+                let x = geom.px[v];
+                let y = geom.py[v];
+                let z = geom.pz[v];
+                if x >= min[0] && x <= max[0] && y >= min[1] && y <= max[1] && z >= min[2] && z <= max[2] {
+                    *dst.add(v) = val;
+                    local += 1;
+                }
+            }
+            if local > 0 {
+                hit_cnt.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        hit_cnt.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        let mut h = 0u32;
+        for v in 0..vc {
+            if geom.px[v] >= min[0]
+                && geom.px[v] <= max[0]
+                && geom.py[v] >= min[1]
+                && geom.py[v] <= max[1]
+                && geom.pz[v] >= min[2]
+                && geom.pz[v] <= max[2]
+            {
+                mask[v] = val;
+                h += 1;
+            }
         }
-    }
+        h
+    };
     if hit > 0 {
         dirty.mark_attribute_dirty(DirtyFlags::MASK, None);
     }

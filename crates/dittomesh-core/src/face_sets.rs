@@ -1,13 +1,12 @@
 //! Face groups: a number for each face, 0 for none, in the face column `FACE_SET`.
 
 use std::ops::Range;
-use std::sync::Mutex;
 
 use crate::attr::{AttrColumn, AttrDomain, AttrType, AttributeStore, semantic};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
 use crate::pbvh::Pbvh;
-use crate::pool::{map_parts, parallel_for};
+use crate::pool::parallel_for;
 use crate::topology::{HalfEdgeMesh, NONE};
 
 /// The face of each triangle.
@@ -190,8 +189,24 @@ pub fn isolate(geom: &GeometryStore, attrs: &mut AttributeStore, group: i32) -> 
 }
 
 /// Gives a group to the faces that lie inside with all their vertices.
-pub fn assign_inside(geom: &GeometryStore, attrs: &mut AttributeStore, group: i32, inside: impl Fn([f32; 3]) -> bool) -> u32 {
-    let is_in: Vec<bool> = (0..geom.vertex_count()).map(|v| inside([geom.px[v], geom.py[v], geom.pz[v]])).collect();
+pub fn assign_inside(geom: &GeometryStore, attrs: &mut AttributeStore, group: i32, inside: impl Fn([f32; 3]) -> bool + Sync) -> u32 {
+    let vc = geom.vertex_count();
+    let is_in: Vec<bool> = if vc >= 8_192 {
+        let mut flags = Vec::with_capacity(vc);
+        // SAFETY: `bool` is Copy; `parallel_for` writes every index `0..vc` before read.
+        unsafe { flags.set_len(vc) };
+        let dst_p = flags.as_mut_ptr() as usize;
+        let inside_ref = &inside;
+        parallel_for(vc, 2048, |beg, end| unsafe {
+            let dst = dst_p as *mut bool;
+            for v in beg..end {
+                *dst.add(v) = inside_ref([geom.px[v], geom.py[v], geom.pz[v]]);
+            }
+        });
+        flags
+    } else {
+        (0..vc).map(|v| inside([geom.px[v], geom.py[v], geom.pz[v]])).collect()
+    };
     let groups = groups_mut(geom, attrs);
     let mut whole = vec![true; groups.len()];
     for (face, triangle) in triangles(geom) {
@@ -269,18 +284,42 @@ pub fn fill(geom: &GeometryStore, attrs: &AttributeStore, group: i32, rgba: [f32
     let groups = groups(attrs);
     let inside = |triangles: Range<usize>| triangles.filter(|&t| group_of(groups, face_of(geom, t)) == group);
     let total = geom.tri_count();
-    let counts = map_parts(total, FILL_CHUNK, |triangles| vec![inside(triangles).count()]);
-    if let Some(mut rest) = out {
-        let mut parts = Vec::with_capacity(counts.len());
-        for &count in &counts {
-            let (part, after) = rest.split_at_mut(count.min(rest.len() / FILL_FLOATS) * FILL_FLOATS);
-            parts.push(Mutex::new(part));
-            rest = after;
-        }
-        parallel_for(parts.len(), 1, |first, last| {
-            for (chunk, part) in parts.iter().enumerate().take(last).skip(first) {
-                // No other thread asks for this part.
-                let mut part = part.lock().unwrap();
+    let n_chunks = total.div_ceil(FILL_CHUNK);
+    let mut counts = vec![0usize; n_chunks];
+    if n_chunks >= 2 {
+        let counts_p = counts.as_mut_ptr() as usize;
+        parallel_for(n_chunks, 1, |c0, c1| unsafe {
+            let dst = counts_p as *mut usize;
+            for chunk in c0..c1 {
+                let start = chunk * FILL_CHUNK;
+                *dst.add(chunk) = inside(start..(start + FILL_CHUNK).min(total)).count();
+            }
+        });
+    } else if n_chunks == 1 {
+        counts[0] = inside(0..total).count();
+    }
+    let mut offsets = Vec::with_capacity(n_chunks);
+    let mut sum = 0usize;
+    for &count in &counts {
+        offsets.push(sum);
+        sum += count;
+    }
+    if let Some(out) = out {
+        let cap_tris = out.len() / FILL_FLOATS;
+        let out_p = out.as_mut_ptr() as usize;
+        let counts_ref = &counts;
+        let offsets_ref = &offsets;
+        parallel_for(n_chunks, 1, |first, last| unsafe {
+            for chunk in first..last {
+                let off = offsets_ref[chunk];
+                if off >= cap_tris {
+                    continue;
+                }
+                let take = counts_ref[chunk].min(cap_tris - off);
+                if take == 0 {
+                    continue;
+                }
+                let part = std::slice::from_raw_parts_mut((out_p as *mut f32).add(off * FILL_FLOATS), take * FILL_FLOATS);
                 let start = chunk * FILL_CHUNK;
                 for (corners, t) in part.chunks_exact_mut(FILL_FLOATS).zip(inside(start..(start + FILL_CHUNK).min(total))) {
                     for (corner, &v) in corners.chunks_exact_mut(7).zip(&geom.tri_indices[t * 3..t * 3 + 3]) {
@@ -292,7 +331,7 @@ pub fn fill(geom: &GeometryStore, attrs: &AttributeStore, group: i32, rgba: [f32
             }
         });
     }
-    counts.iter().sum()
+    sum
 }
 
 #[cfg(test)]

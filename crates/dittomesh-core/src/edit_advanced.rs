@@ -136,15 +136,18 @@ pub fn bevel_selected_vertices(
             let tlen = (tx * tx + ty * ty + tz * tz).sqrt().max(1e-6);
             let u = [tx / tlen, ty / tlen, tz / tlen];
             let b = [vn[1] * u[2] - vn[2] * u[1], vn[2] * u[0] - vn[0] * u[2], vn[0] * u[1] - vn[1] * u[0]];
-            cap.sort_unstable_by(|&a, &c| {
-                let pa = geom.vertex_pos(a);
-                let pc = geom.vertex_pos(c);
-                let da = [pa[0] - vp[0], pa[1] - vp[1], pa[2] - vp[2]];
-                let dc = [pc[0] - vp[0], pc[1] - vp[1], pc[2] - vp[2]];
-                let aa = (da[0] * b[0] + da[1] * b[1] + da[2] * b[2]).atan2(da[0] * u[0] + da[1] * u[1] + da[2] * u[2]);
-                let ac = (dc[0] * b[0] + dc[1] * b[1] + dc[2] * b[2]).atan2(dc[0] * u[0] + dc[1] * u[1] + dc[2] * u[2]);
-                aa.total_cmp(&ac)
-            });
+            let mut keyed: Vec<(f32, u32)> = cap
+                .iter()
+                .map(|&id| {
+                    let p = geom.vertex_pos(id);
+                    let d = [p[0] - vp[0], p[1] - vp[1], p[2] - vp[2]];
+                    let angle = (d[0] * b[0] + d[1] * b[1] + d[2] * b[2]).atan2(d[0] * u[0] + d[1] * u[1] + d[2] * u[2]);
+                    (angle, id)
+                })
+                .collect();
+            keyed.sort_unstable_by(|a, c| a.0.total_cmp(&c.0));
+            cap.clear();
+            cap.extend(keyed.into_iter().map(|(_, id)| id));
             let around = vert_around.get(&v).map(Vec::as_slice).unwrap_or(&[]);
             carry.face_joining(topo.add_face(&cap), around);
         }
@@ -210,24 +213,54 @@ pub fn dissolve_selected_edges(
         return finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry);
     }
 
-    let mut clusters: DetHashMap<u32, Vec<u32>> = DetHashMap::default();
+    // Flat CSR grouping of touched faces by DSU root (zero hash maps, zero per-cluster Vec allocs).
+    let mut root_to_cid = vec![NONE; face_cap];
+    let mut c_counts: Vec<u32> = Vec::new();
+    let mut touched_pairs: Vec<(u32, u32)> = Vec::new();
     for f in touched_faces.iter_ones() {
-        let r = uf_find(&mut parent, f);
-        clusters.entry(r).or_default().push(f);
+        let r = uf_find(&mut parent, f) as usize;
+        let mut cid = root_to_cid[r];
+        if cid == NONE {
+            cid = c_counts.len() as u32;
+            root_to_cid[r] = cid;
+            c_counts.push(0);
+        }
+        c_counts[cid as usize] += 1;
+        touched_pairs.push((f, cid));
+    }
+    let nc = c_counts.len();
+    let mut c_off = vec![0u32; nc + 1];
+    for ci in 0..nc {
+        c_off[ci + 1] = c_off[ci] + c_counts[ci];
+    }
+    let mut c_cur = c_off[..nc].to_vec();
+    let mut c_faces: Vec<u32> = Vec::with_capacity(touched_pairs.len());
+    let cf_ptr = c_faces.as_mut_ptr();
+    for &(f, cid) in &touched_pairs {
+        let p = c_cur[cid as usize] as usize;
+        c_cur[cid as usize] = (p + 1) as u32;
+        unsafe {
+            cf_ptr.add(p).write(f);
+        }
+    }
+    unsafe {
+        c_faces.set_len(touched_pairs.len());
     }
 
     let old_face_smooth: Option<Vec<u32>> = attrs
         .get_u32(crate::attr::AttrDomain::Face, "face_smooth")
         .map(|s| s.to_vec());
-    let mut new_polys: Vec<(Vec<u32>, &Vec<u32>)> = Vec::new();
+    let mut new_polys: Vec<(Vec<u32>, usize)> = Vec::new();
     let mut new_poly_smooth: Vec<u32> = Vec::new();
     let mut ring = Vec::with_capacity(8);
     let mut deleted = BitSet::new(face_cap);
-    for faces in clusters.values() {
+    let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
+    for ci in 0..nc {
+        let faces = &c_faces[c_off[ci] as usize..c_off[ci + 1] as usize];
         if faces.len() < 2 {
             continue;
         }
-        let mut dir_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
+        dir_edges.clear();
         for &f in faces {
             topo.face_vertices(f, &mut ring);
             let n = ring.len();
@@ -252,7 +285,7 @@ pub fn dissolve_selected_edges(
                 deleted.set(f as usize, true);
             }
             for poly in stitched {
-                new_polys.push((poly, faces));
+                new_polys.push((poly, ci));
                 new_poly_smooth.push(cluster_smooth);
             }
         }
@@ -281,10 +314,11 @@ pub fn dissolve_selected_edges(
         }
     }
     carry.faces_from(from);
-    for (poly, joined) in new_polys {
+    for (poly, ci) in new_polys {
         if poly.len() < 3 {
             continue;
         }
+        let joined = &c_faces[c_off[ci] as usize..c_off[ci + 1] as usize];
         carry.face_joining((offsets.len() - 1) as u32, joined);
         corners.extend_from_slice(&poly);
         offsets.push(corners.len() as u32);
@@ -577,20 +611,22 @@ pub fn spin_extrude(
     let ax = [axis[0] / alen, axis[1] / alen, axis[2] / alen];
 
     let mut profile_verts: Vec<u32> = Vec::with_capacity(edges.len() * 2);
-    let mut vert_to_slot: DetHashMap<u32, usize> = det_map_with_capacity(edges.len() * 2);
+    let mut vert_to_slot = vec![NONE; geom.vertex_count()];
     let mut edge_slots: Vec<(usize, usize, u32)> = Vec::with_capacity(edges.len());
     for &(a, b, f) in &edges {
-        let sa = *vert_to_slot.entry(a).or_insert_with(|| {
-            let idx = profile_verts.len();
+        let mut sa = vert_to_slot[a as usize];
+        if sa == NONE {
+            sa = profile_verts.len() as u32;
+            vert_to_slot[a as usize] = sa;
             profile_verts.push(a);
-            idx
-        });
-        let sb = *vert_to_slot.entry(b).or_insert_with(|| {
-            let idx = profile_verts.len();
+        }
+        let mut sb = vert_to_slot[b as usize];
+        if sb == NONE {
+            sb = profile_verts.len() as u32;
+            vert_to_slot[b as usize] = sb;
             profile_verts.push(b);
-            idx
-        });
-        edge_slots.push((sa, sb, f));
+        }
+        edge_slots.push((sa as usize, sb as usize, f));
     }
 
     let inv_steps = 1.0 / steps as f32;
@@ -652,7 +688,7 @@ pub fn duplicate_selected_faces(
     }
     push_undo("Duplicate Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let mut vmap: DetHashMap<u32, u32> = det_map_with_capacity(selected.len() * 2);
+    let mut vmap = vec![NONE; geom.vertex_count()];
     let mut ring = Vec::with_capacity(8);
     let mut mapped = Vec::with_capacity(8);
     let mut new_faces = Vec::with_capacity(selected.len());
@@ -660,12 +696,13 @@ pub fn duplicate_selected_faces(
         topo.face_vertices(f, &mut ring);
         mapped.clear();
         for &v in &ring {
-            let nv = *vmap.entry(v).or_insert_with(|| {
-                let id = geom.push_vertex(geom.vertex_pos(v));
+            let mut nv = vmap[v as usize];
+            if nv == NONE {
+                nv = geom.push_vertex(geom.vertex_pos(v));
                 let _ = topo.add_vertex();
-                carry.vert(id, &[(v, 1.0)]);
-                id
-            });
+                carry.vert(nv, &[(v, 1.0)]);
+                vmap[v as usize] = nv;
+            }
             mapped.push(nv);
         }
         let nf = topo.add_face(&mapped);
@@ -692,21 +729,23 @@ pub fn separate_selected_faces(mesh: &mut Mesh) -> Option<Mesh> {
     if selected.is_empty() {
         return None;
     }
-    let mut vmap: DetHashMap<u32, u32> = DetHashMap::default();
-    let mut pos: Vec<[f32; 3]> = Vec::new();
-    let mut offsets: Vec<u32> = vec![0];
-    let mut verts: Vec<u32> = Vec::new();
+    let mut vmap = vec![NONE; mesh.geom.vertex_count()];
+    let mut pos: Vec<[f32; 3]> = Vec::with_capacity(selected.len() * 2);
+    let mut offsets: Vec<u32> = Vec::with_capacity(selected.len() + 1);
+    offsets.push(0);
+    let mut verts: Vec<u32> = Vec::with_capacity(selected.len() * 4);
     let mut ring = Vec::with_capacity(8);
     {
         let topo = mesh.topo.as_ref().unwrap();
         for &f in &selected {
             topo.face_vertices(f, &mut ring);
             for &v in &ring {
-                let nv = *vmap.entry(v).or_insert_with(|| {
-                    let id = pos.len() as u32;
+                let mut nv = vmap[v as usize];
+                if nv == NONE {
+                    nv = pos.len() as u32;
                     pos.push(mesh.geom.vertex_pos(v));
-                    id
-                });
+                    vmap[v as usize] = nv;
+                }
                 verts.push(nv);
             }
             offsets.push(verts.len() as u32);

@@ -1085,7 +1085,9 @@ pub fn weight_mirror_group(
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
         let n = vc.min(bones.len()).min(weights.len());
         let tree = VertexKdTree::build(geom);
-        let mut src_weights = vec![0.0f32; n];
+        let mut src_weights: Vec<f32> = Vec::with_capacity(n);
+        // SAFETY: `f32` is Copy; `parallel_for` initializes every index `0..n`.
+        unsafe { src_weights.set_len(n) };
         let sw_p = src_weights.as_mut_ptr() as usize;
         let tree_ref = &tree;
         let bones_ref: &[[u16; 4]] = bones;
@@ -1561,8 +1563,13 @@ pub fn weight_transfer(
     let Some(AttrColumn::Vec4(src_weights)) = src_attrs.get(AttrDomain::Vertex, semantic::SKIN_WEIGHTS4) else { return 0; };
 
     let tree = VertexKdTree::build(src_geom);
-    let mut out_bones = vec![[0u16; 4]; dvc];
-    let mut out_weights = vec![[0.0f32; 4]; dvc];
+    let mut out_bones: Vec<[u16; 4]> = Vec::with_capacity(dvc);
+    let mut out_weights: Vec<[f32; 4]> = Vec::with_capacity(dvc);
+    // SAFETY: `[u16; 4]` and `[f32; 4]` are Copy; `parallel_for` initializes every index `0..dvc`.
+    unsafe {
+        out_bones.set_len(dvc);
+        out_weights.set_len(dvc);
+    }
     let ob_p = out_bones.as_mut_ptr() as usize;
     let ow_p = out_weights.as_mut_ptr() as usize;
     let tree_ref = &tree;
@@ -1751,7 +1758,9 @@ pub fn weight_mirror_topology(
     let mut mirrored = 0u32;
     if let (AttrColumn::U16x4(bones), AttrColumn::Vec4(weights)) = (&mut b_col, &mut w_col) {
         let n = vc.min(bones.len()).min(weights.len());
-        let mut src_weights = vec![0.0f32; n];
+        let mut src_weights: Vec<f32> = Vec::with_capacity(n);
+        // SAFETY: `f32` is Copy; `parallel_for` initializes every index `0..n`.
+        unsafe { src_weights.set_len(n) };
         let sw_p = src_weights.as_mut_ptr() as usize;
         let bones_ref: &[[u16; 4]] = bones;
         let weights_ref: &[[f32; 4]] = weights;

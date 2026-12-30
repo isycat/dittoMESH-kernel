@@ -88,7 +88,7 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
     let vert_pos = |v: usize| [geom.px[v], geom.py[v], geom.pz[v]];
 
     // 1. Weld corners by value, not by index: an unwrapped mesh may or may not share vertices.
-    let mut welded = vec![0u32; tc * 3];
+    let mut welded = Vec::with_capacity(tc * 3);
     let mut ids: DetHashMap<[u32; 8], u32> = det_map_with_capacity(geom.vertex_count());
     for (corner, &uv) in tri_uvs.iter().enumerate() {
         let v = geom.tri_indices[corner] as usize;
@@ -96,7 +96,7 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
         let key = [geom.px[v], geom.py[v], geom.pz[v], n[0], n[1], n[2], uv[0], uv[1]]
             .map(|x| (x + 0.0).to_bits()); // `+ 0.0` turns -0.0 into 0.0
         let next = ids.len() as u32;
-        welded[corner] = *ids.entry(key).or_insert(next);
+        welded.push(*ids.entry(key).or_insert(next));
     }
     let weld_count = ids.len();
     drop(ids);
@@ -135,12 +135,17 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
     for i in 0..weld_count {
         start[i + 1] += start[i];
     }
-    let mut fill = start.clone();
-    let mut around = vec![0u32; tc * 3];
+    let mut fill = start[..weld_count].to_vec();
+    let mut around: Vec<u32> = Vec::with_capacity(tc * 3);
+    let around_p = around.as_mut_ptr();
     for (corner, &w) in welded.iter().enumerate() {
-        around[fill[w as usize] as usize] = corner as u32;
+        let slot = fill[w as usize] as usize;
         fill[w as usize] += 1;
+        // SAFETY: `start` prefix sums count exact occurrences of each `w` summing to `tc * 3`.
+        unsafe { around_p.add(slot).write(corner as u32); }
     }
+    // SAFETY: every slot `0..tc * 3` was written above.
+    unsafe { around.set_len(tc * 3); }
 
     // 4. Around a vertex, triangles that share an edge and a mirroring form a group. A group's tangent
     //    is the sum of its triangles' U directions weighted by the angle each one spans there.

@@ -406,11 +406,35 @@ impl<'a> Reader<'a> {
     }
 
     fn floats<const N: usize>(&mut self) -> Option<[f32; N]> {
+        let raw = self.take(N * 4)?;
         let mut all = [0.0; N];
-        for value in &mut all {
-            *value = self.float()?;
+        for (dst, bytes) in all.iter_mut().zip(raw.chunks_exact(4)) {
+            let value = f32::from_le_bytes(bytes.try_into().unwrap());
+            if !value.is_finite() {
+                return None;
+            }
+            *dst = value;
         }
         Some(all)
+    }
+
+    fn float_arrays<const N: usize>(&mut self) -> Option<Vec<[f32; N]>> {
+        let stride = N * 4;
+        let count = self.count(stride)?;
+        let raw = self.take(count * stride)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(stride) {
+            let mut arr = [0.0f32; N];
+            for (dst, bytes) in arr.iter_mut().zip(chunk.chunks_exact(4)) {
+                let value = f32::from_le_bytes(bytes.try_into().unwrap());
+                if !value.is_finite() {
+                    return None;
+                }
+                *dst = value;
+            }
+            out.push(arr);
+        }
+        Some(out)
     }
 
     /// How many things follow that take at least `size` bytes each.
@@ -487,8 +511,8 @@ impl<'a> Reader<'a> {
             kind @ (1 | 2) => Some(StrokeView { view: self.floats()?, projection: self.floats()?, mirror: if kind == 2 { Some(self.floats()?) } else { None } }),
             _ => return None,
         };
-        let points = (0..self.count(12)?).map(|_| self.floats()).collect::<Option<_>>()?;
-        let pressure = (0..self.count(8)?).map(|_| self.floats()).collect::<Option<_>>()?;
+        let points = self.float_arrays()?;
+        let pressure = self.float_arrays()?;
         Some(Stroke { points, pressure, view, seed })
     }
 

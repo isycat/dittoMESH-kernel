@@ -1471,14 +1471,16 @@ pub fn mesh_boolean_split(mesh_a: &Mesh, mesh_b: &Mesh) -> (Mesh, Mesh) {
 pub fn planar_slice_contour(geom: &GeometryStore, plane_origin: [f32; 3], plane_normal: [f32; 3]) -> Vec<Vec<[f32; 3]>> {
     let pn = norm3(plane_normal);
     let plane_d = dot3(plane_origin, pn);
-    let mut segs: Vec<([f32; 3], [f32; 3])> = Vec::new();
-
-    for t in 0..geom.tri_count() {
+    let tc = geom.tri_count();
+    let slice_tri = |t: usize| -> Option<([f32; 3], [f32; 3])> {
         let tb = t * 3;
+        let i0 = geom.tri_indices[tb] as usize;
+        let i1 = geom.tri_indices[tb + 1] as usize;
+        let i2 = geom.tri_indices[tb + 2] as usize;
         let pts = [
-            [geom.px[geom.tri_indices[tb] as usize], geom.py[geom.tri_indices[tb] as usize], geom.pz[geom.tri_indices[tb] as usize]],
-            [geom.px[geom.tri_indices[tb + 1] as usize], geom.py[geom.tri_indices[tb + 1] as usize], geom.pz[geom.tri_indices[tb + 1] as usize]],
-            [geom.px[geom.tri_indices[tb + 2] as usize], geom.py[geom.tri_indices[tb + 2] as usize], geom.pz[geom.tri_indices[tb + 2] as usize]],
+            [geom.px[i0], geom.py[i0], geom.pz[i0]],
+            [geom.px[i1], geom.py[i1], geom.pz[i1]],
+            [geom.px[i2], geom.py[i2], geom.pz[i2]],
         ];
         let d = [
             dot3(pts[0], pn) - plane_d,
@@ -1488,7 +1490,7 @@ pub fn planar_slice_contour(geom: &GeometryStore, plane_origin: [f32; 3], plane_
         let pos = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
         let pos_cnt = (pos[0] as u8) + (pos[1] as u8) + (pos[2] as u8);
         if pos_cnt == 0 || pos_cnt == 3 {
-            continue;
+            return None;
         }
         // Strictly one vertex on one side and two on the other -> exact single directed crossing!
         let mut p_enter = [0.0f32; 3];
@@ -1509,10 +1511,13 @@ pub fn planar_slice_contour(geom: &GeometryStore, plane_origin: [f32; 3], plane_
                 }
             }
         }
-        if dot3(sub3(p_exit, p_enter), sub3(p_exit, p_enter)) > 1e-10 {
-            segs.push((p_enter, p_exit));
-        }
-    }
+        (dot3(sub3(p_exit, p_enter), sub3(p_exit, p_enter)) > 1e-10).then_some((p_enter, p_exit))
+    };
+    let segs: Vec<([f32; 3], [f32; 3])> = if tc >= 8_192 {
+        map_parts(tc, 4096, |range| range.filter_map(&slice_tri).collect())
+    } else {
+        (0..tc).filter_map(slice_tri).collect()
+    };
     chain_segments_into_loops(&segs)
 }
 
@@ -1524,9 +1529,19 @@ fn chain_segments_into_loops(segs: &[([f32; 3], [f32; 3])]) -> Vec<Vec<[f32; 3]>
     let qkey = |p: [f32; 3]| -> (i32, i32, i32) {
         ((p[0] * inv_eps).round() as i32, (p[1] * inv_eps).round() as i32, (p[2] * inv_eps).round() as i32)
     };
-    let mut adj: DetHashMap<(i32, i32, i32), Vec<usize>> = det_map_with_capacity(segs.len());
+    let mut heads: DetHashMap<(i32, i32, i32), (usize, usize)> = det_map_with_capacity(segs.len());
+    let mut next_seg = vec![usize::MAX; segs.len()];
     for (idx, &(a, _)) in segs.iter().enumerate() {
-        adj.entry(qkey(a)).or_default().push(idx);
+        match heads.entry(qkey(a)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((idx, idx));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (_, tail) = slot.get_mut();
+                next_seg[*tail] = idx;
+                *tail = idx;
+            }
+        }
     }
     let mut used = vec![false; segs.len()];
     let mut loops = Vec::new();
@@ -1539,7 +1554,16 @@ fn chain_segments_into_loops(segs: &[([f32; 3], [f32; 3])]) -> Vec<Vec<[f32; 3]>
         let start_k = qkey(segs[start].0);
         let mut cur_k = qkey(segs[start].1);
         while cur_k != start_k {
-            let next_opt = adj.get(&cur_k).and_then(|list| list.iter().copied().find(|&i| !used[i]));
+            let mut next_opt = None;
+            if let Some(&(mut i, _)) = heads.get(&cur_k) {
+                while i != usize::MAX {
+                    if !used[i] {
+                        next_opt = Some(i);
+                        break;
+                    }
+                    i = next_seg[i];
+                }
+            }
             let Some(ni) = next_opt else { break; };
             used[ni] = true;
             let nb = segs[ni].1;

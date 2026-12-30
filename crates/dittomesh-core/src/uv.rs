@@ -31,6 +31,84 @@ pub struct UvIsland {
     pub area_3d: f32,
 }
 
+/// Parallel 256-bucket radix scatter by monotonic high-32-bit vertex key followed by parallel per-bucket sort.
+pub(crate) fn parallel_sort_by_u64_hi<T: Copy + Send + Sync>(items: &mut [T], max_hi: usize, key: impl Fn(&T) -> u64 + Sync) {
+    let n = items.len();
+    if n < 32_768 || max_hi == 0 {
+        items.sort_unstable_by_key(key);
+        return;
+    }
+    const B: usize = 256;
+    let blocks = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).clamp(1, 32);
+    let bsize = n.div_ceil(blocks);
+    let bucket_of = |item: &T| -> usize { ((((key(item) >> 32) as u64) * (B as u64)) / (max_hi as u64)).min((B - 1) as u64) as usize };
+
+    let mut hists = vec![[0u32; B]; blocks];
+    let items_ro = items.as_ptr() as usize;
+    let hists_p = hists.as_mut_ptr() as usize;
+    crate::pool::parallel_for(blocks, 1, |bb, be| unsafe {
+        let src = items_ro as *const T;
+        for bl in bb..be {
+            let h = &mut *(hists_p as *mut [u32; B]).add(bl);
+            let s = bl * bsize;
+            let e = (s + bsize).min(n);
+            for i in s..e {
+                h[bucket_of(&*src.add(i))] += 1;
+            }
+        }
+    });
+
+    let mut starts = [0usize; B + 1];
+    let mut run = 0usize;
+    for b in 0..B {
+        starts[b] = run;
+        for h in &mut hists {
+            let c = h[b] as usize;
+            h[b] = run as u32;
+            run += c;
+        }
+    }
+    starts[B] = run;
+
+    let mut scratch: Vec<T> = Vec::with_capacity(n);
+    let dst_p = scratch.as_mut_ptr() as usize;
+    crate::pool::parallel_for(blocks, 1, |bb, be| unsafe {
+        let src = items_ro as *const T;
+        let dst = dst_p as *mut T;
+        for bl in bb..be {
+            let h = &mut *(hists_p as *mut [u32; B]).add(bl);
+            let s = bl * bsize;
+            let e = (s + bsize).min(n);
+            for i in s..e {
+                let item = *src.add(i);
+                let bk = bucket_of(&item);
+                let pos = h[bk] as usize;
+                dst.add(pos).write(item);
+                h[bk] += 1;
+            }
+        }
+    });
+    // SAFETY: `parallel_for` scattered every element `0..n` into disjoint bucket offsets.
+    unsafe { scratch.set_len(n); }
+
+    let out_p = items.as_mut_ptr() as usize;
+    let scratch_p = scratch.as_mut_ptr() as usize;
+    crate::pool::parallel_for(B, 4, |bb, be| unsafe {
+        for bk in bb..be {
+            let s = starts[bk];
+            let e = starts[bk + 1];
+            let len = e - s;
+            if len > 1 {
+                let sl = std::slice::from_raw_parts_mut((scratch_p as *mut T).add(s), len);
+                sl.sort_unstable_by_key(&key);
+            }
+            if len > 0 {
+                std::ptr::copy_nonoverlapping((scratch_p as *const T).add(s), (out_p as *mut T).add(s), len);
+            }
+        }
+    });
+}
+
 /// Extracts seam-bounded UV islands from `geom` respecting `attrs.edge_seam`!
 pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, attrs: &AttributeStore) -> Vec<UvIsland> {
     let tc = geom.tri_count();
@@ -38,6 +116,7 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
         return Vec::new();
     }
 
+    let vc = geom.vertex_count();
     let mut seam_edges: DetHashSet<(u32, u32)> = DetHashSet::default();
     if let Some(t) = topo {
         for e in attrs.edge_seam.iter_ones() {
@@ -48,20 +127,35 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
             }
         }
     }
+    let seam_vert_mask = crate::uv_ext::build_seam_vert_mask(vc, &seam_edges);
 
     // Flat sorted half-edge CSR adjacency (zero per-edge HashMap/Vec allocations!).
     let mut he: Vec<(u64, u32)> = Vec::with_capacity(tc * 3);
-    for t in 0..tc {
-        let tb = t * 3;
-        let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
-        for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if seam_edges.is_empty() || !seam_edges.contains(&key) {
+    if seam_edges.is_empty() {
+        for t in 0..tc {
+            let tb = t * 3;
+            let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
+            for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
+                let key = if a < b { (a, b) } else { (b, a) };
                 he.push((((key.0 as u64) << 32) | (key.1 as u64), t as u32));
             }
         }
+    } else {
+        for t in 0..tc {
+            let tb = t * 3;
+            let (v0, v1, v2) = (geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]);
+            for (a, b) in [(v0, v1), (v1, v2), (v2, v0)] {
+                let key = if a < b { (a, b) } else { (b, a) };
+                if seam_vert_mask[key.0 as usize] == 0
+                    || seam_vert_mask[key.1 as usize] == 0
+                    || !seam_edges.contains(&key)
+                {
+                    he.push((((key.0 as u64) << 32) | (key.1 as u64), t as u32));
+                }
+            }
+        }
     }
-    he.sort_unstable_by_key(|&(k, _)| k);
+    parallel_sort_by_u64_hi(&mut he, vc, |&(k, _)| k);
 
     let mut deg = vec![0u32; tc];
     let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(tc * 3 / 2);
@@ -96,7 +190,10 @@ pub fn extract_uv_islands(geom: &GeometryStore, topo: Option<&HalfEdgeMesh>, att
     for t in 0..tc {
         adj_off[t + 1] = adj_off[t] + deg[t];
     }
-    let mut adj_flat = vec![0u32; adj_off[tc] as usize];
+    let total_adj = adj_off[tc] as usize;
+    let mut adj_flat: Vec<u32> = Vec::with_capacity(total_adj);
+    // SAFETY: Every slot in `0..total_adj` is written once below via `cursor`.
+    unsafe { adj_flat.set_len(total_adj); }
     let mut cursor = adj_off[..tc].to_vec();
     for (t0, t1) in pairs {
         adj_flat[cursor[t0 as usize] as usize] = t1;
@@ -192,8 +289,17 @@ pub fn uv_unwrap_lscm(
     }
 
     let islands = extract_uv_islands(geom, topo, attrs);
+    let mut seam_vert_mask = crate::uv_ext::build_seam_vert_mask(vc, &seam_edges);
     for island in &islands {
-        crate::uv_ext::ensure_island_topological_disk(geom, topo, attrs, &island.tris, &mut seam_edges, false);
+        crate::uv_ext::ensure_island_topological_disk(
+            geom,
+            topo,
+            attrs,
+            &island.tris,
+            &mut seam_edges,
+            &mut seam_vert_mask,
+            false,
+        );
     }
     let existing_vuv = attrs.get_vec2(AttrDomain::Vertex, semantic::UV0).map(|s| s.to_vec());
     let mut corner_uvs = vec![[0.0f32; 2]; tc * 3];
@@ -234,6 +340,8 @@ pub fn uv_unwrap_lscm(
         let n_corners = nt * 3;
         let mut uf: Vec<u32> = (0..n_corners as u32).collect();
         let mut non_seam_he: Vec<(u64, u32, u32)> = Vec::with_capacity(n_corners);
+        let seam_mask = &seam_vert_mask;
+        let has_seams = !seam_edges.is_empty();
         for (lt, &gt) in island.tris.iter().enumerate() {
             let tb = gt as usize * 3;
             let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -242,7 +350,11 @@ pub fn uv_unwrap_lscm(
                 let va = vs[e0];
                 let vb = vs[e1];
                 let key = if va < vb { (va, vb) } else { (vb, va) };
-                if seam_edges.contains(&key) {
+                if has_seams
+                    && seam_mask[key.0 as usize] != 0
+                    && seam_mask[key.1 as usize] != 0
+                    && seam_edges.contains(&key)
+                {
                     continue;
                 }
                 let ca = cb_base + e0 as u32;
@@ -251,7 +363,11 @@ pub fn uv_unwrap_lscm(
                 non_seam_he.push((((key.0 as u64) << 32) | (key.1 as u64), pa, pb));
             }
         }
-        non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+        if allow_inner_par {
+            parallel_sort_by_u64_hi(&mut non_seam_he, vc, |&(k, _, _)| k);
+        } else {
+            non_seam_he.sort_unstable_by_key(|&(k, _, _)| k);
+        }
         let mut ei = 0usize;
         while ei < non_seam_he.len() {
             let k = non_seam_he[ei].0;
@@ -357,7 +473,11 @@ pub fn uv_unwrap_lscm(
                 pin_count += 1;
             }
         }
-        local_he_keys.sort_unstable();
+        if allow_inner_par {
+            parallel_sort_by_u64_hi(&mut local_he_keys, nl, |&k| k);
+        } else {
+            local_he_keys.sort_unstable();
+        }
         let mut deg = vec![1u32; nl];
         let mut unique_edges: Vec<(u32, u32)> = Vec::with_capacity(local_he_keys.len() / 2 + 16);
         let mut candidates: Vec<usize> = Vec::new();
@@ -813,7 +933,8 @@ pub fn uv_smart_project(
     let pinned = std::mem::replace(&mut attrs.uv_pinned, BitSet::new(0));
     let islands = extract_uv_islands(geom, Some(topo), attrs);
     if is_dense {
-        let mut corner_uvs = vec![[0.0f32; 2]; geom.tri_count() * 3];
+        let corner_count = geom.tri_count() * 3;
+        let mut corner_uvs: Vec<[f32; 2]> = Vec::with_capacity(corner_count);
         let cuv_p = corner_uvs.as_mut_ptr() as usize;
         crate::pool::parallel_for(islands.len(), 1, |beg, end| {
             let dst = cuv_p as *mut [f32; 2];
@@ -822,6 +943,8 @@ pub fn uv_smart_project(
                 unsafe { project_island_raw(geom, &islands[idx].tris, dst) };
             }
         });
+        // SAFETY: `islands` partitions `0..tc`, so every slot in `0..corner_count` was written above.
+        unsafe { corner_uvs.set_len(corner_count); }
         uv_pack_corner_islands(geom, &islands, &mut corner_uvs, margin, [0.0, 0.0], [1.0, 1.0], true);
         crate::uv_ext::store_corner_uvs(geom, attrs, dirty, corner_uvs);
     } else {
@@ -886,12 +1009,8 @@ pub fn uv_pack_corner_islands(
         idx: usize,
         td_scale: f32,
     }
-    let mut boxes = Vec::with_capacity(islands.len());
-    for (idx, isl) in islands.iter().enumerate() {
-        if isl.tris.is_empty() {
-            continue;
-        }
-        let td_scale = if equalize_texel_density && isl.area_3d > 1e-10 {
+    let compute_td_scale = |isl: &UvIsland| -> f32 {
+        if equalize_texel_density && isl.area_3d > 1e-10 {
             let mut area_uv = 0.0f32;
             for &ti in &isl.tris {
                 let tb = ti as usize * 3;
@@ -907,9 +1026,33 @@ pub fn uv_pack_corner_islands(
             }
         } else {
             1.0
-        };
-        boxes.push(BoxInfo { idx, td_scale });
-    }
+        }
+    };
+    let boxes: Vec<BoxInfo> = if equalize_texel_density && islands.len() >= 2 && geom.tri_count() >= 16_384 {
+        let mut scales = vec![1.0f32; islands.len()];
+        let scales_p = scales.as_mut_ptr() as usize;
+        crate::pool::parallel_for(islands.len(), 1, |beg, end| unsafe {
+            let dst = scales_p as *mut f32;
+            for idx in beg..end {
+                if !islands[idx].tris.is_empty() {
+                    *dst.add(idx) = compute_td_scale(&islands[idx]);
+                }
+            }
+        });
+        islands
+            .iter()
+            .enumerate()
+            .filter(|(_, isl)| !isl.tris.is_empty())
+            .map(|(idx, _)| BoxInfo { idx, td_scale: scales[idx] })
+            .collect()
+    } else {
+        islands
+            .iter()
+            .enumerate()
+            .filter(|(_, isl)| !isl.tris.is_empty())
+            .map(|(idx, isl)| BoxInfo { idx, td_scale: compute_td_scale(isl) })
+            .collect()
+    };
     if boxes.is_empty() {
         return false;
     }

@@ -141,15 +141,32 @@ struct Moved {
 
 /// The numbers of the triangles for which `test` holds, in order.
 fn triangles_where(indices: &[u32], test: impl Fn(&[u32]) -> bool + Sync) -> Vec<u32> {
-    let found = std::sync::Mutex::new(Vec::new());
-    parallel_for(indices.len() / 3, 8192, |begin, end| {
-        let own: Vec<u32> = (begin..end).filter(|&t| test(&indices[t * 3..t * 3 + 3])).map(|t| t as u32).collect();
-        if !own.is_empty() {
-            found.lock().unwrap().extend(own);
+    const CHUNK: usize = 8192;
+    let tc = indices.len() / 3;
+    if tc <= CHUNK {
+        return (0..tc).filter(|&t| test(&indices[t * 3..t * 3 + 3])).map(|t| t as u32).collect();
+    }
+    let num_chunks = tc.div_ceil(CHUNK);
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_chunks];
+    let buckets_ptr = buckets.as_mut_ptr() as usize;
+    parallel_for(num_chunks, 1, |ci_start, ci_end| {
+        for ci in ci_start..ci_end {
+            let begin = ci * CHUNK;
+            let end = (begin + CHUNK).min(tc);
+            // SAFETY: each chunk index `ci` is owned exclusively by one iteration.
+            let own = unsafe { &mut *(buckets_ptr as *mut Vec<u32>).add(ci) };
+            for t in begin..end {
+                if test(&indices[t * 3..t * 3 + 3]) {
+                    own.push(t as u32);
+                }
+            }
         }
     });
-    let mut found = found.into_inner().unwrap();
-    found.sort_unstable();
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut found = Vec::with_capacity(total);
+    for bucket in buckets {
+        found.extend_from_slice(&bucket);
+    }
     found
 }
 
@@ -198,10 +215,10 @@ pub fn decimate_qem(
     let mut end_of: Vec<u32> = if carry.is_active() { (0..vc as u32).collect() } else { Vec::new() };
     let mut sources: Vec<u32> = if carry.is_active() { (0..orig_tc as u32).collect() } else { Vec::new() };
 
-    let mut px = geom.px.clone();
-    let mut py = geom.py.clone();
-    let mut pz = geom.pz.clone();
-    let mut indices = geom.tri_indices.clone();
+    let mut px = crate::geometry::copy_on_all_cores(&geom.px);
+    let mut py = crate::geometry::copy_on_all_cores(&geom.py);
+    let mut pz = crate::geometry::copy_on_all_cores(&geom.pz);
+    let mut indices = crate::geometry::copy_on_all_cores(&geom.tri_indices);
 
     // 1. Compute per-vertex error quadrics from face planes + flat open-addressed boundary edge detection.
     let mut quadrics = vec![Quadric::default(); vc];

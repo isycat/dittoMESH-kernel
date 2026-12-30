@@ -29,6 +29,19 @@ fn bytes_of_mut<T: Copy>(values: &mut [T]) -> &mut [u8] {
 fn differing_runs(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
     debug_assert_eq!(a.len(), b.len());
     let blocks = a.len().div_ceil(BLOCK);
+    if blocks < 4096 {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for block in 0..blocks {
+            let (start, end) = (block * BLOCK, ((block + 1) * BLOCK).min(a.len()));
+            if a[start..end] != b[start..end] {
+                match runs.last_mut() {
+                    Some((at, len)) if *at + *len == start => *len += end - start,
+                    _ => runs.push((start, end - start)),
+                }
+            }
+        }
+        return runs;
+    }
     let mut differs = vec![0u8; blocks];
     let out = differs.as_mut_ptr() as usize;
     parallel_for(blocks, 4096, |from, to| {
@@ -124,7 +137,11 @@ impl ArrayDelta {
     fn swap<T: Copy + Default>(&mut self, now: &mut Vec<T>) {
         let size = std::mem::size_of::<T>();
         let (now_len, then_len) = (now.len() * size, self.len * size);
-        let mut back = Self { len: now.len(), runs: Vec::with_capacity(self.runs.len() + 1), data: Vec::new() };
+        let mut back = Self {
+            len: now.len(),
+            runs: Vec::with_capacity(self.runs.len() + 1),
+            data: Vec::with_capacity(self.data.len() + now_len.saturating_sub(then_len)),
+        };
         {
             let now_bytes = bytes_of(now);
             for &(at, len) in &self.runs {

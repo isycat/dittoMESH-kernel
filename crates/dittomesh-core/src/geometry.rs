@@ -126,7 +126,11 @@ impl VertexAdjacency {
         for i in 1..=vert_count {
             self.vert_tri_offsets[i] += self.vert_tri_offsets[i - 1];
         }
-        self.vert_tris.resize(self.vert_tri_offsets[vert_count] as usize, 0);
+        let total = self.vert_tri_offsets[vert_count] as usize;
+        self.vert_tris.clear();
+        self.vert_tris.reserve(total);
+        // SAFETY: `u32` is `Copy`; every slot `0..total` is written once in the loop below.
+        unsafe { self.vert_tris.set_len(total) };
         let mut cursor = self.vert_tri_offsets[..vert_count].to_vec();
         for t in 0..tri_count {
             let base = t * 3;
@@ -551,7 +555,9 @@ impl GeometryStore {
         for v in 1..ends.len() {
             ends[v] += ends[v - 1];
         }
-        let mut uses = vec![(0u32, 0u32); corners];
+        let mut uses: Vec<(u32, u32)> = Vec::with_capacity(corners);
+        // SAFETY: `(u32, u32)` is `Copy`; every slot `0..corners` is written once below.
+        unsafe { uses.set_len(corners) };
         for (t, tri) in tris.chunks_exact(3).enumerate() {
             let face = self.face_of_tri(t);
             for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
@@ -561,9 +567,49 @@ impl GeometryStore {
                 *at += 1;
             }
         }
+        let vc = self.vertex_count();
+        if vc >= 16_384 {
+            const CHUNK: usize = 4096;
+            let num_chunks = vc.div_ceil(CHUNK);
+            let mut buckets: Vec<Vec<(u32, u32, bool)>> = vec![Vec::new(); num_chunks];
+            let uses_ptr = uses.as_mut_ptr() as usize;
+            let buckets_ptr = buckets.as_mut_ptr() as usize;
+            let ends_ref = &ends[..vc];
+            parallel_for(num_chunks, 1, |ci_start, ci_end| {
+                for ci in ci_start..ci_end {
+                    let v_start = ci * CHUNK;
+                    let v_end = (v_start + CHUNK).min(vc);
+                    // SAFETY: each chunk `ci` owns its bucket and its disjoint vertex spans in `uses`.
+                    let out = unsafe { &mut *(buckets_ptr as *mut Vec<(u32, u32, bool)>).add(ci) };
+                    let mut start = if v_start == 0 { 0 } else { ends_ref[v_start - 1] as usize };
+                    let chunk_end = ends_ref[v_end - 1] as usize;
+                    out.reserve((chunk_end - start) / 2 + 1);
+                    for (offset, &end) in ends_ref[v_start..v_end].iter().enumerate() {
+                        let a = (v_start + offset) as u32;
+                        let end = end as usize;
+                        // SAFETY: disjoint ranges in `uses` because `ends_ref` is monotonically non-decreasing.
+                        let around = unsafe { std::slice::from_raw_parts_mut((uses_ptr as *mut (u32, u32)).add(start), end - start) };
+                        around.sort_unstable();
+                        for edge in around.chunk_by(|x, y| x.0 == y.0) {
+                            let faces = edge.chunk_by(|x, y| x.1 == y.1).filter(|same_face| same_face.len() == 1).count();
+                            if faces > 0 {
+                                out.push((a, edge[0].0, faces == 1));
+                            }
+                        }
+                        start = end;
+                    }
+                }
+            });
+            let total: usize = buckets.iter().map(Vec::len).sum();
+            let mut edges = Vec::with_capacity(total);
+            for bucket in buckets {
+                edges.extend_from_slice(&bucket);
+            }
+            return edges;
+        }
         let mut edges = Vec::with_capacity(corners / 2 + 1);
         let mut start = 0usize;
-        for (a, &end) in ends[..self.vertex_count()].iter().enumerate() {
+        for (a, &end) in ends[..vc].iter().enumerate() {
             let around = &mut uses[start..end as usize];
             around.sort_unstable();
             for edge in around.chunk_by(|x, y| x.0 == y.0) {
@@ -1093,7 +1139,14 @@ impl GeometryStore {
         // those (dynamic topology does), every vertex is packed again.
         let shrink_is_marked = dirty.take_tracked_shrink(n as u32);
         if prev_len != n {
-            self.moonshine_vertices.resize(n, MoonshineVertex48::default());
+            if n < prev_len {
+                self.moonshine_vertices.truncate(n);
+            } else {
+                self.moonshine_vertices.reserve(n - prev_len);
+                // SAFETY: `MoonshineVertex48` is `Copy` (48 bytes, no padding); the dirty range marked below
+                // guarantees `dm_zig_pack_moonshine_vertices` initializes every slot in `prev_len..n` (or `0..n`).
+                unsafe { self.moonshine_vertices.set_len(n) };
+            }
             if prev_len == 0 || (n < prev_len && !shrink_is_marked) {
                 dirty.mark_all_dirty(n as u32);
             } else if n < prev_len {
@@ -1399,12 +1452,14 @@ fn recompute_normals_buffers(
         });
         return;
     }
-    nx.resize(n, 0.0);
-    ny.resize(n, 0.0);
-    nz.resize(n, 0.0);
-    nx.fill(0.0);
-    ny.fill(0.0);
-    nz.fill(0.0);
+    for buf in [&mut *nx, &mut *ny, &mut *nz] {
+        if buf.len() == n {
+            buf.fill(0.0);
+        } else {
+            buf.clear();
+            buf.resize(n, 0.0);
+        }
+    }
     unsafe {
         dm_zig_accum_tri_normals(
             px.as_ptr(),
