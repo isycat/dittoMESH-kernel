@@ -177,7 +177,7 @@ impl Bake<'_> {
         let any_hit = samples.iter().flatten().any(|(.., hit)| hit.is_some());
         let mut means = [Mean::default(); 16];
         let mut ray_mean = ([0.0f32; 5], 0.0f32);
-        let mut id_cache = (0u32, id_to_color(0));
+        let mut id_cache = (u32::MAX, [0.0f32; 4]);
         let gather_taps = rays.filter(|_| self.spacing.is_some()).map(|r| {
             let (y_taps, y_count) = y_gather_taps(y, self.texels.height, r.grid);
             let (x_taps, x_count) = x_gather_taps(x, self.texels.width, x / r.grid.spacing, r.grid);

@@ -1123,9 +1123,9 @@ impl Piece {
                 } else {
                     None
                 };
-                let texels = plane.row(y, x0, x1);
+                let mut cached_texels = if own { Some(plane.row(y, x0, x1)) } else { None };
                 let weights = &mut source.weights[group as usize][..row.len];
-                let (any, full) = rules.weigh(group, weights, mask, cover, texels.colors().filter(|_| own));
+                let (any, full) = rules.weigh(group, weights, mask, cover, cached_texels.as_ref().and_then(|t| t.colors()));
                 if any {
                     let bit = 1u8 << (group as usize);
                     active_mask |= bit;
@@ -1137,16 +1137,24 @@ impl Piece {
                     } else {
                         None
                     };
-                    if count == 3 && component == 0 {
-                        if let Some(colors) = filtered {
+                    if let Some(colors) = filtered {
+                        if count == 3 && component == 0 {
                             let [p0, p1, p2, ..] = &mut source.planes[first..] else { unreachable!() };
                             for (s, color) in colors.iter().enumerate() {
                                 p0[s] = color[0];
                                 p1[s] = color[1];
                                 p2[s] = color[2];
                             }
-                            continue;
+                        } else {
+                            for k in 0..count {
+                                let lane = &mut source.planes[first + k][..row.len];
+                                lane.iter_mut().zip(colors).for_each(|(value, color)| *value = color[k]);
+                            }
                         }
+                        continue;
+                    }
+                    let texels = *cached_texels.get_or_insert_with(|| plane.row(y, x0, x1));
+                    if count == 3 && component == 0 {
                         if let Some(colors) = texels.colors() {
                             let [p0, p1, p2, ..] = &mut source.planes[first..] else { unreachable!() };
                             for (s, color) in colors[..row.len].iter().enumerate() {
@@ -1159,10 +1167,6 @@ impl Piece {
                     }
                     for k in 0..count {
                         let lane = &mut source.planes[first + k][..row.len];
-                        if let Some(colors) = filtered {
-                            lane.iter_mut().zip(colors).for_each(|(value, color)| *value = color[k]);
-                            continue;
-                        }
                         texels.zip(lane, component + k, |value, texel| *value = texel);
                     }
                 }
@@ -1565,19 +1569,21 @@ impl Canvas {
         }
         if gate & PACK_CH_AORM != 0 {
             for (dst, src) in [(metallic, METALLIC), (roughness, ROUGHNESS), (ao, AO)] {
+                let plane = plane(src);
                 self.rows(piece.rect, dst, |row: &mut [[f32; 1]], at| {
-                    row.iter_mut().zip(&plane(src)[at..]).for_each(|([old], new)| *old = *new);
+                    // SAFETY: `[f32; 1]` has the exact same layout as `f32`, and `plane` has at least `at + row.len()` elements.
+                    unsafe { std::ptr::copy_nonoverlapping(plane.as_ptr().add(at), row.as_mut_ptr().cast::<f32>(), row.len()) };
                 });
             }
         }
         if gate & PACK_CH_NORMAL != 0 {
             if relief != Relief::Normal {
+                let plane = plane(HEIGHT);
                 self.rows(piece.rect, height, |row: &mut [[f32; 1]], at| {
-                    let src = &plane(HEIGHT)[at..at + row.len()];
+                    let src = &plane[at..at + row.len()];
                     if height_changed {
-                        for ([old], &new) in row.iter_mut().zip(src) {
-                            *old = new;
-                        }
+                        // SAFETY: `[f32; 1]` has the exact same layout as `f32`.
+                        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), row.as_mut_ptr().cast::<f32>(), row.len()) };
                     } else {
                         for ([old], &new) in row.iter_mut().zip(src) {
                             height_changed |= (*old - new).abs() > 1e-6;

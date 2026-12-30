@@ -460,6 +460,82 @@ impl PackedPbrMaps {
         ]
     }
 
+    /// Decodes a contiguous 1:1 row slice directly without UV coordinate generation or gather indices.
+    fn decode_contiguous_row(
+        &self,
+        row_off: usize,
+        len: usize,
+        channels: u8,
+        out: &mut [&mut Lane; 10],
+        normal: Option<[&mut Lane; 3]>,
+    ) {
+        let n = len.min(SPAN);
+        let [r, g, b, ao, roughness, metallic, height, er, eg, eb] = out;
+        if (channels & FILL_BASE) != 0 {
+            let lut = srgb_to_linear();
+            let src = &self.base[row_off..row_off + n];
+            for s in 0..n {
+                let px = src[s];
+                r[s] = lut[(px >> 16 & 0xFF) as usize];
+                g[s] = lut[(px >> 8 & 0xFF) as usize];
+                b[s] = lut[(px & 0xFF) as usize];
+            }
+        }
+        if (channels & FILL_AORM_ALL) != 0 {
+            if self.aorm.is_empty() {
+                let [a0, r0, m0, h0] = self.aorm_at(0);
+                if (channels & FILL_AO) != 0 { ao[..n].fill(a0); }
+                if (channels & FILL_ROUGHNESS) != 0 { roughness[..n].fill(r0); }
+                if (channels & FILL_METALLIC) != 0 { metallic[..n].fill(m0); }
+                if (channels & FILL_HEIGHT) != 0 { height[..n].fill(h0); }
+            } else {
+                let src = &self.aorm[row_off..row_off + n];
+                if (channels & FILL_AORM_ALL) == FILL_AORM_ALL {
+                    for s in 0..n {
+                        let px = src[s];
+                        ao[s] = byte(px >> 16);
+                        roughness[s] = byte(px >> 8);
+                        metallic[s] = byte(px);
+                        height[s] = byte(px >> 24);
+                    }
+                } else {
+                    for s in 0..n {
+                        let px = src[s];
+                        if (channels & FILL_AO) != 0 { ao[s] = byte(px >> 16); }
+                        if (channels & FILL_ROUGHNESS) != 0 { roughness[s] = byte(px >> 8); }
+                        if (channels & FILL_METALLIC) != 0 { metallic[s] = byte(px); }
+                        if (channels & FILL_HEIGHT) != 0 { height[s] = byte(px >> 24); }
+                    }
+                }
+            }
+        }
+        if (channels & FILL_EMISSIVE) != 0 {
+            if self.emissive.is_empty() {
+                [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
+            } else {
+                let glow = self.glow;
+                let src = &self.emissive[row_off..row_off + n];
+                for s in 0..n {
+                    let px = src[s];
+                    er[s] = byte(px >> 16) * glow;
+                    eg[s] = byte(px >> 8) * glow;
+                    eb[s] = byte(px) * glow;
+                }
+            }
+        }
+        if (channels & FILL_NORMAL) != 0 && !self.normal.is_empty() {
+            if let Some([nx, ny, nz]) = normal {
+                let src = &self.normal[row_off..row_off + n];
+                for s in 0..n {
+                    let px = src[s];
+                    nx[s] = byte(px >> 16);
+                    ny[s] = byte(px >> 8);
+                    nz[s] = byte(px);
+                }
+            }
+        }
+    }
+
     /// [`Self::sample_wrap`] for a run of texels, with the same results (including normals when present).
     /// Only decodes and filters the channels selected in `channels`.
     /// When `const_v` is `Some(v0)`, all `len` lanes share the same V coordinate (e.g. unrotated UV fill rows),
@@ -1187,6 +1263,30 @@ impl FillSampler<'_> {
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
         let mut const_v: Option<f32> = None;
         if place.projection == ProjectionMode::Uv {
+            // Bit-exact 1:1 contiguous fast path for unrotated, unit-tiled, power-of-two UV fills.
+            if edge_blend <= 1e-4
+                && place.rotation == (0.0, 1.0)
+                && place.tiling == 1.0
+                && place.offset == [0.0, 0.0]
+                && tw == maps.width as usize
+                && th == maps.height as usize
+                && tw.is_power_of_two()
+                && th.is_power_of_two()
+            {
+                let tile_x = x0 & (tw - 1);
+                if tile_x + len <= tw {
+                    let has_normal = (channels & FILL_NORMAL) != 0 && !maps.normal.is_empty();
+                    maps.decode_contiguous_row(tile_y * tw + tile_x, len, channels, &mut out, has_normal.then_some(normal));
+                    if (channels & FILL_EMISSIVE) != 0 {
+                        for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
+                            if glow != 0.0 {
+                                lane[..len].iter_mut().for_each(|value| *value += glow);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             let inv_tw = 1.0 / tw as f32;
             let cv = (tile_y as f32 + 0.5) * (1.0 / th as f32);
             let (sin, cos) = place.rotation;
@@ -1195,19 +1295,21 @@ impl FillSampler<'_> {
                 const_v = Some(v_tr);
                 let scale_u = cos * place.tiling;
                 let base_u = 0.5 + place.offset[0];
+                let need_v = edge_blend > 1e-4;
                 if tw.is_power_of_two() {
                     let mask = tw - 1;
                     for s in 0..len {
                         let cu = (((x0 + s) & mask) as f32 + 0.5) * inv_tw - 0.5;
                         u[s] = cu * scale_u + base_u;
-                        v[s] = v_tr;
                     }
                 } else {
                     for s in 0..len {
                         let cu = (((x0 + s) % tw) as f32 + 0.5) * inv_tw - 0.5;
                         u[s] = cu * scale_u + base_u;
-                        v[s] = v_tr;
                     }
+                }
+                if need_v {
+                    v[..len].fill(v_tr);
                 }
             } else {
                 if tw.is_power_of_two() {
