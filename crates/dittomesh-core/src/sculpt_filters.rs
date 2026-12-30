@@ -897,11 +897,15 @@ pub fn cloth_sim_step(
         for &li in &touched_leaves {
             let leaf = pbvh.leaves[li as usize];
             let s = leaf.vert_start as usize;
-            let e = s + leaf.vert_count as usize;
-            let mut aabb = crate::geometry::Aabb::EMPTY;
-            for v in s..e {
-                aabb.expand_point([geom.px[v], geom.py[v], geom.pz[v]]);
-            }
+            let r = unsafe {
+                crate::zig_ffi::dm_zig_compute_aabb_range(
+                    geom.px.as_ptr().add(s),
+                    geom.py.as_ptr().add(s),
+                    geom.pz.as_ptr().add(s),
+                    leaf.vert_count as usize,
+                )
+            };
+            let mut aabb = crate::geometry::Aabb::from_zig(r);
             let bnd = pbvh.leaf_boundary_verts_slice(li as usize);
             for &bv in bnd {
                 let bi = bv as usize;

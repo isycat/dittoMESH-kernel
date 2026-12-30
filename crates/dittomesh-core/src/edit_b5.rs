@@ -1772,17 +1772,17 @@ pub fn bevel_edges_b5(
     // Clamp overlap: limit effective bevel width to <= 45% of the shortest edge incident to any beveled vertex!
     let mut eff_width = width.abs();
     if clamp_overlap {
-        let mut min_edge_len = f32::INFINITY;
+        let mut min_edge_len_sq = f32::INFINITY;
         for e in attrs.edge_select.iter_ones() {
             let a = topo.edge_v0[e as usize] as usize;
             let b = topo.edge_v1[e as usize] as usize;
             let dx = geom.px[b] - geom.px[a];
             let dy = geom.py[b] - geom.py[a];
             let dz = geom.pz[b] - geom.pz[a];
-            min_edge_len = min_edge_len.min((dx * dx + dy * dy + dz * dz).sqrt());
+            min_edge_len_sq = min_edge_len_sq.min(dx * dx + dy * dy + dz * dz);
         }
-        if min_edge_len.is_finite() {
-            eff_width = eff_width.min(min_edge_len * 0.45);
+        if min_edge_len_sq.is_finite() {
+            eff_width = eff_width.min(min_edge_len_sq.sqrt() * 0.45);
         }
     }
 
@@ -2324,17 +2324,39 @@ fn weld_spatial_vertex(
     inv_cell: f32,
     weld_tol2: f32,
 ) -> u32 {
-    // Cell size is `2 * weld_tol` (`inv_cell = 0.5 / weld_tol`), so any point within `weld_tol`
-    // lies in the 2×2×2 cell block anchored at `floor(p * inv_cell - 0.5)`.
-    let bx = (p[0] * inv_cell - 0.5).floor() as i32;
-    let by = (p[1] * inv_cell - 0.5).floor() as i32;
-    let bz = (p[2] * inv_cell - 0.5).floor() as i32;
+    let sx = p[0] * inv_cell;
+    let sy = p[1] * inv_cell;
+    let sz = p[2] * inv_cell;
+    let own_key = (sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
     let mut best_id = NONE;
     let mut best_d2 = weld_tol2;
+    if let Some(&head) = grid_head.get(&own_key) {
+        let mut vid = head;
+        while vid != NONE {
+            let d2 = dist_sq(welded_pos[vid as usize], p);
+            if d2 == 0.0 {
+                return vid;
+            }
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_id = vid;
+            }
+            vid = grid_next[vid as usize];
+        }
+    }
+    // Cell size is `2 * weld_tol` (`inv_cell = 0.5 / weld_tol`), so any point within `weld_tol`
+    // lies in the 2×2×2 cell block anchored at `floor(p * inv_cell - 0.5)`.
+    let bx = (sx - 0.5).floor() as i32;
+    let by = (sy - 0.5).floor() as i32;
+    let bz = (sz - 0.5).floor() as i32;
     for dx in 0..=1 {
         for dy in 0..=1 {
             for dz in 0..=1 {
-                if let Some(&head) = grid_head.get(&(bx + dx, by + dy, bz + dz)) {
+                let key = (bx + dx, by + dy, bz + dz);
+                if key == own_key {
+                    continue;
+                }
+                if let Some(&head) = grid_head.get(&key) {
                     let mut vid = head;
                     while vid != NONE {
                         let d2 = dist_sq(welded_pos[vid as usize], p);
@@ -2353,10 +2375,7 @@ fn weld_spatial_vertex(
     } else {
         let id = welded_pos.len() as u32;
         welded_pos.push(p);
-        let cx = (p[0] * inv_cell).floor() as i32;
-        let cy = (p[1] * inv_cell).floor() as i32;
-        let cz = (p[2] * inv_cell).floor() as i32;
-        let prev = grid_head.insert((cx, cy, cz), id).unwrap_or(NONE);
+        let prev = grid_head.insert(own_key, id).unwrap_or(NONE);
         grid_next.push(prev);
         id
     }

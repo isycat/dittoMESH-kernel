@@ -672,17 +672,52 @@ pub fn delete_loose(mesh: &mut Mesh) -> EditResult {
 pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
     mesh.ensure_topology();
     let any_sel = mesh.attrs.face_select.count_ones() > 0;
-    let mut target_polys: Vec<Vec<u32>> = Vec::new();
+    let vc = mesh.geom.vertex_count();
+    let mut poly_offsets: Vec<u32> = Vec::new();
+    let mut poly_corners: Vec<usize> = Vec::new();
+    let mut touched_verts: Vec<usize> = Vec::new();
+    let mut vert_to_local: DetHashMap<usize, usize> = DetHashMap::default();
     let mut ring = Vec::with_capacity(8);
     {
         let topo = mesh.topo.as_ref().unwrap();
+        let face_hint = if any_sel {
+            mesh.attrs.face_select.count_ones()
+        } else {
+            topo.face_alive.count_ones()
+        };
+        poly_offsets.reserve(face_hint + 1);
+        poly_offsets.push(0);
+        poly_corners.reserve(face_hint * 4);
+        touched_verts.reserve(face_hint.min(vc));
+        vert_to_local.reserve(face_hint.min(vc));
+
+        let mut push_ring = |ring: &[u32]| {
+            let start = poly_corners.len();
+            for &v in ring {
+                let vu = v as usize;
+                if vu < vc {
+                    let li = *vert_to_local.entry(vu).or_insert_with(|| {
+                        let id = touched_verts.len();
+                        touched_verts.push(vu);
+                        id
+                    });
+                    poly_corners.push(li);
+                }
+            }
+            if poly_corners.len() - start >= 4 {
+                poly_offsets.push(poly_corners.len() as u32);
+            } else {
+                poly_corners.truncate(start);
+            }
+        };
+
         if any_sel {
             for f in mesh.attrs.face_select.iter_ones() {
                 let fi = f as usize;
                 if fi < topo.face_alive.len() && topo.face_alive.get(fi) && topo.face_vert_count[fi] >= 4 {
                     topo.face_vertices(f, &mut ring);
                     if ring.len() >= 4 {
-                        target_polys.push(ring.clone());
+                        push_ring(&ring);
                     }
                 }
             }
@@ -691,41 +726,18 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
                 if topo.face_vert_count[f as usize] >= 4 {
                     topo.face_vertices(f, &mut ring);
                     if ring.len() >= 4 {
-                        target_polys.push(ring.clone());
+                        push_ring(&ring);
                     }
                 }
             }
         }
     }
-    if target_polys.is_empty() {
+    let poly_count = poly_offsets.len().saturating_sub(1);
+    if poly_count == 0 {
         return 0;
     }
     let f = factor.clamp(0.0, 1.0);
-    let vc = mesh.geom.vertex_count();
-    let mut touched_verts: Vec<usize> = Vec::with_capacity(target_polys.len() * 4);
-    for verts in &target_polys {
-        for &v in verts {
-            let vu = v as usize;
-            if vu < vc {
-                touched_verts.push(vu);
-            }
-        }
-    }
-    touched_verts.sort_unstable();
-    touched_verts.dedup();
     let k = touched_verts.len();
-    let mut local_polys: Vec<Vec<usize>> = Vec::with_capacity(target_polys.len());
-    for verts in &target_polys {
-        let mut lp = Vec::with_capacity(verts.len());
-        for &v in verts {
-            if let Ok(li) = touched_verts.binary_search(&(v as usize)) {
-                lp.push(li);
-            }
-        }
-        if lp.len() >= 4 {
-            local_polys.push(lp);
-        }
-    }
     let mut pos: Vec<[f32; 3]> = touched_verts
         .iter()
         .map(|&v| [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]])
@@ -737,13 +749,14 @@ pub fn make_planar_faces(mesh: &mut Mesh, factor: f32, iterations: u32) -> u32 {
     for _ in 0..iterations.clamp(1, 64) {
         acc.fill([0.0; 3]);
         cnt.fill(0);
-        for verts in &local_polys {
+        for p_idx in 0..poly_count {
+            let verts = &poly_corners[poly_offsets[p_idx] as usize..poly_offsets[p_idx + 1] as usize];
             let n = verts.len();
             let mut c = [0.0f32; 3];
             let mut nrm = [0.0f32; 3];
             for i in 0..n {
                 let pa = pos[verts[i]];
-                let pb = pos[verts[(i + 1) % n]];
+                let pb = pos[verts[if i + 1 < n { i + 1 } else { 0 }]];
                 c[0] += pa[0]; c[1] += pa[1]; c[2] += pa[2];
                 // Newell's method exact best-fit normal!
                 nrm[0] += (pa[1] - pb[1]) * (pa[2] + pb[2]);
@@ -1410,8 +1423,22 @@ pub fn flatten_selected_to_plane(mesh: &mut Mesh, plane_origin: [f32; 3], plane_
     let vc = mesh.geom.vertex_count();
     let pn = norm3(plane_normal);
     let f = factor.clamp(0.0, 1.0);
-    let any_sel = mesh.attrs.vert_select.count_ones() > 0;
-    let cnt = if vc >= 16_384 {
+    let sel_count = mesh.attrs.vert_select.count_ones();
+    let any_sel = sel_count > 0;
+    let cnt = if any_sel && sel_count < 16_384 {
+        let mut cnt = 0u32;
+        for vu in mesh.attrs.vert_select.iter_ones() {
+            let v = vu as usize;
+            if v >= vc { continue; }
+            let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
+            let d = dot3(sub3(p, plane_origin), pn) * f;
+            mesh.geom.px[v] -= pn[0] * d;
+            mesh.geom.py[v] -= pn[1] * d;
+            mesh.geom.pz[v] -= pn[2] * d;
+            cnt += 1;
+        }
+        cnt
+    } else if vc >= 16_384 {
         let pxp = mesh.geom.px.as_mut_ptr() as usize;
         let pyp = mesh.geom.py.as_mut_ptr() as usize;
         let pzp = mesh.geom.pz.as_mut_ptr() as usize;
@@ -1437,17 +1464,14 @@ pub fn flatten_selected_to_plane(mesh: &mut Mesh, plane_origin: [f32; 3], plane_
         });
         moved.into_inner()
     } else {
-        let mut cnt = 0u32;
         for v in 0..vc {
-            if any_sel && !mesh.attrs.vert_select.get(v) { continue; }
             let p = [mesh.geom.px[v], mesh.geom.py[v], mesh.geom.pz[v]];
             let d = dot3(sub3(p, plane_origin), pn) * f;
             mesh.geom.px[v] -= pn[0] * d;
             mesh.geom.py[v] -= pn[1] * d;
             mesh.geom.pz[v] -= pn[2] * d;
-            cnt += 1;
         }
-        cnt
+        vc as u32
     };
     mesh.geom.recompute_normals_full();
     mesh.geom.recompute_aabb();
@@ -2239,8 +2263,9 @@ pub fn select_side_of_active(
             let piv = coord(active_idx as usize);
             mesh.attrs.vert_select.resize(topo.vert_count, false);
             mesh.attrs.vert_select.clear_all();
-            for v in 0..topo.vert_count {
-                if topo.vert_alive.get(v) && matches(coord(v), piv) {
+            for vu in topo.vert_alive.iter_ones() {
+                let v = vu as usize;
+                if v < topo.vert_count && matches(coord(v), piv) {
                     mesh.attrs.vert_select.set(v, true);
                 }
             }
@@ -2252,8 +2277,9 @@ pub fn select_side_of_active(
             let piv = 0.5 * (coord(topo.edge_v0[active_idx as usize] as usize) + coord(topo.edge_v1[active_idx as usize] as usize));
             mesh.attrs.edge_select.resize(ec, false);
             mesh.attrs.edge_select.clear_all();
-            for e in 0..ec {
-                if !topo.edge_alive.get(e) { continue; }
+            for eu in topo.edge_alive.iter_ones() {
+                let e = eu as usize;
+                if e >= ec { break; }
                 let m = 0.5 * (coord(topo.edge_v0[e] as usize) + coord(topo.edge_v1[e] as usize));
                 if matches(m, piv) { mesh.attrs.edge_select.set(e, true); }
             }
@@ -2277,8 +2303,9 @@ pub fn select_side_of_active(
             let piv = face_c(active_idx as usize);
             mesh.attrs.face_select.resize(fc, false);
             mesh.attrs.face_select.clear_all();
-            for f in 0..fc {
-                if topo.face_alive.get(f) && matches(face_c(f), piv) {
+            for fu in topo.face_alive.iter_ones() {
+                let f = fu as usize;
+                if f < fc && matches(face_c(f), piv) {
                     mesh.attrs.face_select.set(f, true);
                 }
             }
