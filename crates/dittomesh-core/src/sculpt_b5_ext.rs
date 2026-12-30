@@ -231,7 +231,7 @@ pub fn sculpt_dab_textured(
     let half_inv_r = 0.5 * inv_r;
     let sign = if params.invert != 0 { -1.0 } else { 1.0 };
     let base_disp = sign * params.strength * r;
-    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
+    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).filter(|m| m.len() >= vc);
     let hidden = &attrs.vert_hide;
     let has_hidden = !hidden.is_empty();
     let sw = stamp.width as usize;
@@ -247,7 +247,7 @@ pub fn sculpt_dab_textured(
     let s_mid = stamp.mid_level;
     let s_data = stamp.data.as_slice();
 
-    let sym_masks = symmetry_sign_list(params.symmetry);
+    let (sym_buf, sym_len) = symmetry_sign_list(params.symmetry);
     let mut hits = Vec::new();
     let mut leaf_results: Vec<(u32, crate::geometry::Aabb)> = Vec::new();
     let mut dirty_ranges = Vec::new();
@@ -259,7 +259,7 @@ pub fn sculpt_dab_textured(
         .union(DirtyFlags::NORMALS)
         .union(DirtyFlags::RENDER_PACKED);
 
-    for sym in sym_masks {
+    for &sym in &sym_buf[..sym_len] {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = [normal[0] * sym[0], normal[1] * sym[1], normal[2] * sym[2]];
         let sd = [stroke_dir[0] * sym[0], stroke_dir[1] * sym[1], stroke_dir[2] * sym[2]];
@@ -318,7 +318,7 @@ pub fn sculpt_dab_textured(
                         continue;
                     }
                     let unmasked = match mask {
-                        Some(ms) => (1.0 - ms.get(v).copied().unwrap_or(0.0)).clamp(0.0, 1.0),
+                        Some(ms) => (1.0 - ms[v]).clamp(0.0, 1.0),
                         None => 1.0,
                     };
                     if unmasked <= 1e-6 {
@@ -451,7 +451,7 @@ pub fn sculpt_dab_vdm(
     let half_inv_r = 0.5 * inv_r;
     let sign = if params.invert != 0 { -1.0 } else { 1.0 };
     let base_w = sign * params.strength * r;
-    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
+    let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK).filter(|m| m.len() >= vc);
     let hidden = &attrs.vert_hide;
     let has_hidden = !hidden.is_empty();
     let vw = vdm.width as usize;
@@ -464,7 +464,7 @@ pub fn sculpt_dab_vdm(
     let max_xf = max_x as f32;
     let max_yf = max_y as f32;
     let vecs = vdm.vectors.as_slice();
-    let sym_masks = symmetry_sign_list(params.symmetry);
+    let (sym_buf, sym_len) = symmetry_sign_list(params.symmetry);
     let mut hits = Vec::new();
     let mut leaf_results: Vec<(u32, crate::geometry::Aabb)> = Vec::new();
     let mut dirty_ranges = Vec::new();
@@ -476,7 +476,7 @@ pub fn sculpt_dab_vdm(
         .union(DirtyFlags::NORMALS)
         .union(DirtyFlags::RENDER_PACKED);
 
-    for sym in sym_masks {
+    for &sym in &sym_buf[..sym_len] {
         let sc = [center[0] * sym[0], center[1] * sym[1], center[2] * sym[2]];
         let sn = [normal[0] * sym[0], normal[1] * sym[1], normal[2] * sym[2]];
         let sd = [stroke_dir[0] * sym[0], stroke_dir[1] * sym[1], stroke_dir[2] * sym[2]];
@@ -535,7 +535,7 @@ pub fn sculpt_dab_vdm(
                         continue;
                     }
                     let unmasked = match mask {
-                        Some(ms) => (1.0 - ms.get(v).copied().unwrap_or(0.0)).clamp(0.0, 1.0),
+                        Some(ms) => (1.0 - ms[v]).clamp(0.0, 1.0),
                         None => 1.0,
                     };
                     if unmasked <= 1e-6 {
@@ -1034,15 +1034,11 @@ pub fn mask_slice(
     threshold: f32,
     fill_holes: bool,
 ) -> EditResult {
-    if let Some(u) = undo {
-        u.push(UndoEntry::snapshot(if fill_holes { "Mask Slice & Fill Holes" } else { "Mask Slice" }, geom, topo.as_ref(), attrs));
-    }
-
     let mask = attrs.get_f32(AttrDomain::Vertex, semantic::SCULPT_MASK);
-    let mut kept_tris = Vec::new();
-    let mut from = Vec::new();
-    let mut carry = Carry::new(geom, topo.as_ref(), attrs);
-    for t in 0..geom.tri_count() {
+    let tc_before = geom.tri_count();
+    let mut kept_tris = Vec::with_capacity(tc_before);
+    let mut from = Vec::with_capacity(tc_before);
+    for t in 0..tc_before {
         let tb = t * 3;
         let a = geom.tri_indices[tb] as usize;
         let b = geom.tri_indices[tb + 1] as usize;
@@ -1058,6 +1054,18 @@ pub fn mask_slice(
             from.push(geom.tri_to_face.get(t).copied().unwrap_or(t as u32));
         }
     }
+    if kept_tris.len() == tc_before {
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or((tc_before * 3 / 2) as u32, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(tc_before as u32, |t| t.live_face_count() as u32),
+            tri_count: tc_before as u32,
+        };
+    }
+    if let Some(u) = undo {
+        u.push(UndoEntry::snapshot(if fill_holes { "Mask Slice & Fill Holes" } else { "Mask Slice" }, geom, topo.as_ref(), attrs));
+    }
+    let mut carry = Carry::new(geom, topo.as_ref(), attrs);
 
     let mut remap = vec![NONE; geom.vertex_count()];
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), kept_tris.len() + 64);
@@ -1296,19 +1304,21 @@ pub fn dyntopo_detail_flood_fill(
     }
 }
 
-fn symmetry_sign_list(sym: SymmetryFlags) -> Vec<[f32; 3]> {
+fn symmetry_sign_list(sym: SymmetryFlags) -> ([[f32; 3]; 8], usize) {
     let xs: &[f32] = if (sym.0 & SymmetryFlags::X.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
     let ys: &[f32] = if (sym.0 & SymmetryFlags::Y.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
     let zs: &[f32] = if (sym.0 & SymmetryFlags::Z.0) != 0 { &[1.0, -1.0] } else { &[1.0] };
-    let mut out = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    let mut out = [[1.0f32; 3]; 8];
+    let mut len = 0usize;
     for &x in xs {
         for &y in ys {
             for &z in zs {
-                out.push([x, y, z]);
+                out[len] = [x, y, z];
+                len += 1;
             }
         }
     }
-    out
+    (out, len)
 }
 
 /// Generates a built-in procedural 3D tangent-space VDM stamp (`0=Horn`, `1=Ear`, `2=Scale`, `3=Rivet`).

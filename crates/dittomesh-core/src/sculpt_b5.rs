@@ -1451,11 +1451,18 @@ pub fn sculpt_boundary_deform(
                         let li = refit_ref[i];
                         let leaf = pbvh_ref.leaves[li as usize];
                         let s = leaf.vert_start as usize;
-                        let e = s.saturating_add(leaf.vert_count as usize).min(vc);
-                        let mut aabb = crate::geometry::Aabb::EMPTY;
-                        for v in s..e {
-                            aabb.expand_point([g_ref.px[v], g_ref.py[v], g_ref.pz[v]]);
-                        }
+                        let count = (leaf.vert_count as usize).min(vc.saturating_sub(s));
+                        let mut aabb = if count > 0 {
+                            let r = crate::zig_ffi::dm_zig_compute_aabb_range(
+                                g_ref.px.as_ptr().add(s),
+                                g_ref.py.as_ptr().add(s),
+                                g_ref.pz.as_ptr().add(s),
+                                count,
+                            );
+                            crate::geometry::Aabb::from_zig(r)
+                        } else {
+                            crate::geometry::Aabb::EMPTY
+                        };
                         for &bv in pbvh_ref.leaf_boundary_verts_slice(li as usize) {
                             let bi = bv as usize;
                             if bi < vc {
@@ -1860,9 +1867,6 @@ pub fn lasso_trim(
     axis_v: [f32; 3],
     invert: bool,
 ) -> EditResult {
-    if let Some(u) = undo {
-        u.push(UndoEntry::snapshot("Lasso Trim", geom, topo.as_ref(), attrs));
-    }
     let poly = LassoPoly2d::new(poly_2d);
     let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
     for t in 0..geom.tri_count() {
@@ -1879,6 +1883,18 @@ pub fn lasso_trim(
         if inside == invert {
             keep_tris.push([a as u32, b as u32, c as u32]);
         }
+    }
+    if keep_tris.len() == geom.tri_count() {
+        let tc = geom.tri_count() as u32;
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or((tc as usize * 3 / 2) as u32, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(tc, |t| t.live_face_count() as u32),
+            tri_count: tc,
+        };
+    }
+    if let Some(u) = undo {
+        u.push(UndoEntry::snapshot("Lasso Trim", geom, topo.as_ref(), attrs));
     }
     let mut remap = vec![u32::MAX; geom.vertex_count()];
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), keep_tris.len());
@@ -1923,9 +1939,6 @@ pub fn box_trim(
     min: [f32; 3],
     max: [f32; 3],
 ) -> EditResult {
-    if let Some(u) = undo {
-        u.push(UndoEntry::snapshot("Box Trim", geom, topo.as_ref(), attrs));
-    }
     // Remove triangles whose centroids fall strictly inside `[min, max]`, then compact & cap holes!
     let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
     for t in 0..geom.tri_count() {
@@ -1940,6 +1953,18 @@ pub fn box_trim(
         if !inside {
             keep_tris.push([a as u32, b as u32, c as u32]);
         }
+    }
+    if keep_tris.len() == geom.tri_count() {
+        let tc = geom.tri_count() as u32;
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or((tc as usize * 3 / 2) as u32, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(tc, |t| t.live_face_count() as u32),
+            tri_count: tc,
+        };
+    }
+    if let Some(u) = undo {
+        u.push(UndoEntry::snapshot("Box Trim", geom, topo.as_ref(), attrs));
     }
     let mut remap = vec![u32::MAX; geom.vertex_count()];
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), keep_tris.len());

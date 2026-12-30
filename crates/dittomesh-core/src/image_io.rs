@@ -948,7 +948,28 @@ fn encode_exr_sources(
                 match src {
                     ExrChannelSrc::Slice(vals) => {
                         let row = y * wu;
-                        if use_half_float {
+                        if row + wu <= vals.len() {
+                            let row_vals = &vals[row..row + wu];
+                            if use_half_float {
+                                for &v in row_vals {
+                                    block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                                    pos += 2;
+                                }
+                            } else {
+                                #[cfg(target_endian = "little")]
+                                {
+                                    let byte_len = wu * 4;
+                                    let src_bytes = std::slice::from_raw_parts(row_vals.as_ptr().cast::<u8>(), byte_len);
+                                    block[pos..pos + byte_len].copy_from_slice(src_bytes);
+                                    pos += byte_len;
+                                }
+                                #[cfg(not(target_endian = "little"))]
+                                for &v in row_vals {
+                                    block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                                    pos += 4;
+                                }
+                            }
+                        } else if use_half_float {
                             for x in 0..wu {
                                 let v = vals.get(row + x).copied().unwrap_or(0.0);
                                 block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
@@ -965,7 +986,20 @@ fn encode_exr_sources(
                     ExrChannelSrc::Tex2D { data, stride, rows, comp, flip_v } => {
                         let src_y = if flip_v { rows.saturating_sub(1).saturating_sub(y) } else { y };
                         let row = src_y * stride;
-                        if use_half_float {
+                        if row + wu <= data.len() {
+                            let row_data = &data[row..row + wu];
+                            if use_half_float {
+                                for p in row_data {
+                                    block[pos..pos + 2].copy_from_slice(&f32_to_f16(p[comp]).to_le_bytes());
+                                    pos += 2;
+                                }
+                            } else {
+                                for p in row_data {
+                                    block[pos..pos + 4].copy_from_slice(&p[comp].to_le_bytes());
+                                    pos += 4;
+                                }
+                            }
+                        } else if use_half_float {
                             for x in 0..wu {
                                 let v = data.get(row + x).map_or(0.0, |p| p[comp]);
                                 block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
@@ -1312,6 +1346,16 @@ pub fn encode_hdr_rgbe(tex: &Tex2D) -> Vec<u8> {
                 *dst.add(base + 1) = 0;
                 *dst.add(base + 2) = 0;
                 *dst.add(base + 3) = 0;
+            } else if max_c.is_finite() {
+                // `max_c >= 1e-32` is a normal positive `f32`, so raw exponent lies in `21..=254`:
+                // `exp = floor(log2(max_c)) + 1 = raw_exp - 126` and `2^(-exp) * 256 = 2^(261 - raw_exp - 127)`.
+                let raw_exp = ((max_c.to_bits() >> 23) & 0xFF) as i32;
+                let exp = raw_exp - 126;
+                let scale = f32::from_bits(((261 - raw_exp) as u32) << 23);
+                *dst.add(base) = (r * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 1) = (g * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 2) = (b * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 3) = (exp + 128).clamp(0, 255) as u8;
             } else {
                 let exp = max_c.log2().floor() as i32 + 1;
                 let scale = 2.0f32.powi(-exp) * 256.0;
@@ -1355,7 +1399,8 @@ pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
     // SAFETY: `[f32; 4]` is Copy; every row `0..h` below writes all `w` pixels before returning.
     unsafe { data.set_len(npix); }
     let mut tex = Tex2D { width: w, height: h, data };
-    let mut scan = vec![[0u8; 4]; w as usize];
+    let wu = w as usize;
+    let mut planes = [vec![0u8; wu], vec![0u8; wu], vec![0u8; wu], vec![0u8; wu]];
     let exp_lut: [f32; 256] = std::array::from_fn(|e| if e == 0 { 0.0 } else { 2.0f32.powi(e as i32 - 128 - 8) });
     for y in 0..h as usize {
         if pos + 4 > bytes.len() {
@@ -1366,46 +1411,55 @@ pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
             && bytes[pos] == 2
             && bytes[pos + 1] == 2
             && (((bytes[pos + 2] as u32) << 8) | bytes[pos + 3] as u32) == w;
+        let row_dst = &mut tex.data[y * wu..(y + 1) * wu];
         if is_new_rle {
             pos += 4;
-            for ch in 0..4 {
+            for plane in &mut planes {
                 let mut x = 0usize;
-                while x < w as usize {
+                while x < wu {
                     if pos >= bytes.len() { return Err("truncated HDR RLE stream".into()); }
                     let code = bytes[pos];
                     pos += 1;
                     if code > 128 {
                         let count = (code - 128) as usize;
-                        if pos >= bytes.len() || x + count > w as usize { return Err("invalid HDR RLE run".into()); }
+                        if pos >= bytes.len() || x + count > wu { return Err("invalid HDR RLE run".into()); }
                         let val = bytes[pos];
                         pos += 1;
-                        for k in 0..count { scan[x + k][ch] = val; }
+                        plane[x..x + count].fill(val);
                         x += count;
                     } else {
                         let count = code as usize;
-                        if count == 0 || pos + count > bytes.len() || x + count > w as usize { return Err("invalid HDR RLE literal".into()); }
-                        for k in 0..count { scan[x + k][ch] = bytes[pos + k]; }
+                        if count == 0 || pos + count > bytes.len() || x + count > wu { return Err("invalid HDR RLE literal".into()); }
+                        plane[x..x + count].copy_from_slice(&bytes[pos..pos + count]);
                         pos += count;
                         x += count;
                     }
                 }
             }
+            let [pr, pg, pb, pe] = &planes;
+            for x in 0..wu {
+                let e = pe[x];
+                if e == 0 {
+                    row_dst[x] = [0.0, 0.0, 0.0, 1.0];
+                } else {
+                    let f = exp_lut[e as usize];
+                    row_dst[x] = [(pr[x] as f32 + 0.5) * f, (pg[x] as f32 + 0.5) * f, (pb[x] as f32 + 0.5) * f, 1.0];
+                }
+            }
         } else {
-            if pos + (w as usize) * 4 > bytes.len() {
+            let row_bytes = wu * 4;
+            if pos + row_bytes > bytes.len() {
                 return Err("truncated uncompressed Radiance HDR scanline".into());
             }
-            for x in 0..w as usize {
-                scan[x] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-                pos += 4;
-            }
-        }
-        let row_base = y * w as usize;
-        for (x, b) in scan.iter().enumerate() {
-            if b[3] == 0 {
-                tex.data[row_base + x] = [0.0, 0.0, 0.0, 1.0];
-            } else {
-                let f = exp_lut[b[3] as usize];
-                tex.data[row_base + x] = [(b[0] as f32 + 0.5) * f, (b[1] as f32 + 0.5) * f, (b[2] as f32 + 0.5) * f, 1.0];
+            let src = &bytes[pos..pos + row_bytes];
+            pos += row_bytes;
+            for (dst, b) in row_dst.iter_mut().zip(src.chunks_exact(4)) {
+                if b[3] == 0 {
+                    *dst = [0.0, 0.0, 0.0, 1.0];
+                } else {
+                    let f = exp_lut[b[3] as usize];
+                    *dst = [(b[0] as f32 + 0.5) * f, (b[1] as f32 + 0.5) * f, (b[2] as f32 + 0.5) * f, 1.0];
+                }
             }
         }
     }
