@@ -117,7 +117,9 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
             let area = u1 * v2 - u2 * v1;
             let upright = area > 0.0;
             let s = if upright { 1.0 } else { -1.0 };
-            let has_area = area != 0.0 && area.is_finite() && unit(cross(d1, d2)).is_some();
+            let n3 = cross(d1, d2);
+            let n3_len = dot(n3, n3).sqrt();
+            let has_area = area != 0.0 && area.is_finite() && n3_len > f32::MIN_POSITIVE && n3_len.is_finite();
             let tangent = has_area
                 .then(|| unit([0, 1, 2].map(|k| s * (v2 * d1[k] - v1 * d2[k]))))
                 .flatten();
@@ -153,9 +155,28 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
         let mut sums: Vec<V3> = Vec::new();
         for w in w0..w1 {
             let corners = &around[start[w] as usize..start[w + 1] as usize];
-            let other = |corner: u32, step: u32| welded[(corner / 3 * 3 + (corner % 3 + step) % 3) as usize];
             let frame = |corner: u32| &frames[corner as usize / 3];
             let n = unit(normals[corners[0] as usize]).unwrap_or([0.0, 1.0, 0.0]);
+            if corners.len() == 1 {
+                let c = corners[0];
+                let f = frame(c);
+                let (t, sign) = match f.tangent {
+                    Some(raw) => (
+                        on_plane(raw, n).unwrap_or_else(|| any_perpendicular(n)),
+                        if f.upright { 1.0 } else { -1.0 },
+                    ),
+                    None => (any_perpendicular(n), 1.0),
+                };
+                // SAFETY: every corner belongs to exactly one welded vertex, so no two threads write it.
+                unsafe { *dst.add(c as usize) = [t[0], t[1], t[2], sign] };
+                continue;
+            }
+            let other = |corner: u32, step: u32| {
+                let tri = corner / 3 * 3;
+                let local = corner - tri;
+                let next = local + step;
+                welded[(tri + if next >= 3 { next - 3 } else { next }) as usize]
+            };
 
             group.clear();
             group.extend(0..corners.len());
@@ -187,8 +208,13 @@ pub fn corner_tangents(geom: &GeometryStore, tri_uvs: &[[f32; 2]], normals: &[[f
             for (i, &c) in corners.iter().enumerate() {
                 let Some(t) = frame(c).tangent.and_then(|t| on_plane(t, n)) else { continue };
                 let tri = c / 3 * 3;
-                let p = |step: u32| vert_pos(geom.tri_indices[(tri + (c % 3 + step) % 3) as usize] as usize);
-                let (Some(e1), Some(e2)) = (on_plane(sub(p(1), p(0)), n), on_plane(sub(p(2), p(0)), n)) else { continue };
+                let local = c - tri;
+                let l1 = if local == 2 { 0 } else { local + 1 };
+                let l2 = if local == 0 { 2 } else { local - 1 };
+                let p0 = vert_pos(geom.tri_indices[c as usize] as usize);
+                let p1 = vert_pos(geom.tri_indices[(tri + l1) as usize] as usize);
+                let p2 = vert_pos(geom.tri_indices[(tri + l2) as usize] as usize);
+                let (Some(e1), Some(e2)) = (on_plane(sub(p1, p0), n), on_plane(sub(p2, p0), n)) else { continue };
                 let angle = dot(e1, e2).clamp(-1.0, 1.0).acos();
                 let g = root(&mut group, i);
                 for k in 0..3 {

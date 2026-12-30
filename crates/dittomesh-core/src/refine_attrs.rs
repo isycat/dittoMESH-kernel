@@ -568,10 +568,9 @@ pub fn with_changes(own: AttributeStore, then: &AttributeStore, now: AttributeSt
         if own.len() != now.len() || then.len() != now.len() {
             return now;
         }
-        for at in 0..now.len() {
-            if then.get(at) != now.get(at) {
-                own.set(at, now.get(at));
-            }
+        for ((o, &t), &n) in own.as_words_mut().iter_mut().zip(then.as_words()).zip(now.as_words()) {
+            let diff = t ^ n;
+            *o = (*o & !diff) | (n & diff);
         }
         own
     }

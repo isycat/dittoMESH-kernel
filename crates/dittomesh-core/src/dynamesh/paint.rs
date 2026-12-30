@@ -2240,9 +2240,9 @@ impl Remap {
         &self,
         blank: T,
         copies: bool,
-        place: &(dyn Fn([f32; 2]) -> (f32, f32) + Sync),
-        copy: &(dyn Fn(usize) -> T + Sync),
-        sample: &(dyn Fn(f32, f32) -> T + Sync),
+        place: impl Fn([f32; 2]) -> (f32, f32) + Sync,
+        copy: impl Fn(usize) -> T + Sync,
+        sample: impl Fn(f32, f32) -> T + Sync,
     ) -> Vec<T> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize);
         let (old_w, old_h) = (self.old_size.0 as usize, self.old_size.1 as usize);
@@ -2300,6 +2300,14 @@ fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] 
     let p10 = map[y0 * w + x1];
     let p01 = map[y1 * w + x0];
     let p11 = map[y1 * w + x1];
+    if p00 == p10 && p00 == p01 && p00 == p11 {
+        return [
+            ((p00 >> 24) & 0xFF) as f32,
+            ((p00 >> 16) & 0xFF) as f32,
+            ((p00 >> 8) & 0xFF) as f32,
+            (p00 & 0xFF) as f32,
+        ];
+    }
     let lerp_ch = |shift: u32| -> f32 {
         let a = ((p00 >> shift) & 0xFF) as f32;
         let b = ((p10 >> shift) & 0xFF) as f32;
@@ -2314,10 +2322,10 @@ fn packed_bilinear(map: &[u32], w: usize, h: usize, u: f32, v: f32) -> [f32; 4] 
 
 /// One set of maps from those of the material slots. `source` tells for each texel where it lies in
 /// a texture of the same size, and its slot.
-fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> Option<([f32; 2], u32)> + Sync)) -> PackedPbrMaps {
+fn join(slots: &SlotMaps, (w, h): (u32, u32), source: impl Fn(usize, usize) -> Option<([f32; 2], u32)> + Sync) -> PackedPbrMaps {
     let (w_us, h_us) = (w as usize, h as usize);
     let (inv_w, inv_h) = (1.0 / w as f32, 1.0 / h as f32);
-    let plane = |(of, blank): PackedPlane| -> Vec<u32> {
+    let plane = |(of, blank): PackedPlane, inv_glow: Option<f32>| -> Vec<u32> {
         if slots.maps.values().all(|maps| of(maps).is_empty()) {
             return Vec::new();
         }
@@ -2329,6 +2337,7 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
             let dst = dst_p;
             let mut cached_slot = u32::MAX;
             let mut cached_maps: Option<&PackedPbrMaps> = None;
+            let mut cached_scale = 1.0f32;
             for y in y0..y1 {
                 let row = y * w_us;
                 for x in 0..w_us {
@@ -2336,15 +2345,21 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
                         Some((at, slot)) => {
                             if slot != cached_slot {
                                 cached_slot = slot;
-                                cached_maps = slots.of(slot).filter(|maps| !of(maps).is_empty());
+                                let entry = slots.of(slot);
+                                cached_maps = entry.filter(|maps| !of(maps).is_empty());
+                                cached_scale = match inv_glow {
+                                    Some(ig) => entry.map_or(1.0, |maps| maps.glow * ig),
+                                    None => 1.0,
+                                };
                             }
-                            match cached_maps {
+                            let raw = match cached_maps {
                                 Some(maps) => {
                                     let texel = packed_bilinear(of(maps), maps.width as usize, maps.height as usize, at[0] * inv_w, at[1] * inv_h);
                                     texel.iter().fold(0u32, |p, c| p << 8 | (c + 0.5).clamp(0.0, 255.0) as u32)
                                 }
                                 None => blank,
-                            }
+                            };
+                            if inv_glow.is_some() { dimmed(raw, cached_scale) } else { raw }
                         }
                         None => blank,
                     };
@@ -2357,46 +2372,22 @@ fn join(slots: &SlotMaps, (w, h): (u32, u32), source: &(dyn Fn(usize, usize) -> 
     };
     // One strength for the glow of all slots.
     let glow = slots.maps.values().filter(|maps| !maps.emissive.is_empty()).map(|maps| maps.glow).fold(1.0, f32::max);
-    let mut emissive = plane(EMISSIVE_PLANE);
-    if glow > 1.0 && !emissive.is_empty() {
-        let inv_glow = 1.0 / glow;
-        let dst_p = SendPtr(emissive.as_mut_ptr());
-        parallel_for(h_us, 16, |y0, y1| {
-            let dst = dst_p;
-            let mut cached_slot = u32::MAX;
-            let mut cached_scale = 1.0f32;
-            for y in y0..y1 {
-                let row = y * w_us;
-                for x in 0..w_us {
-                    let scale = match source(x, y) {
-                        Some((_, slot)) => {
-                            if slot != cached_slot {
-                                cached_slot = slot;
-                                cached_scale = slots.of(slot).map_or(1.0, |maps| maps.glow * inv_glow);
-                            }
-                            cached_scale
-                        }
-                        None => 1.0,
-                    };
-                    // SAFETY: each row is written by one worker.
-                    unsafe {
-                        let px = dst.0.add(row + x);
-                        *px = dimmed(*px, scale);
-                    }
-                }
-            }
-        });
+    let emissive = plane(EMISSIVE_PLANE, (glow > 1.0).then(|| 1.0 / glow));
+    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE, None), aorm: plane(AORM_PLANE, None), emissive, glow, normal: plane(NORMAL_PLANE, None) }
+}
+
+/// The material slot of every face (borrowing zero-copy when stored as `U32`).
+pub(crate) fn face_slots_cow(attrs: &AttributeStore) -> std::borrow::Cow<'_, [u32]> {
+    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
+        Some(AttrColumn::U32(slots)) => std::borrow::Cow::Borrowed(slots.as_slice()),
+        Some(AttrColumn::I32(slots)) => std::borrow::Cow::Owned(slots.iter().map(|&s| s.max(0) as u32).collect()),
+        _ => std::borrow::Cow::Borrowed(&[]),
     }
-    PackedPbrMaps { width: w, height: h, base: plane(BASE_PLANE), aorm: plane(AORM_PLANE), emissive, glow, normal: plane(NORMAL_PLANE) }
 }
 
 /// The material slot of every face.
 pub(crate) fn face_slots(attrs: &AttributeStore) -> Vec<u32> {
-    match attrs.get(AttrDomain::Face, semantic::MATERIAL_SLOT) {
-        Some(AttrColumn::U32(slots)) => slots.clone(),
-        Some(AttrColumn::I32(slots)) => slots.iter().map(|&s| s.max(0) as u32).collect(),
-        _ => Vec::new(),
-    }
+    face_slots_cow(attrs).into_owned()
 }
 
 impl MaterialLayerStack {
@@ -2461,7 +2452,7 @@ impl MaterialLayerStack {
         }
         // The texture set may have tiles, and the maps repeat in each.
         let (tw, th) = (w / self.udim_cols.max(1) as usize, h / self.udim_rows.max(1) as usize);
-        let maps = join(&slots, (self.width, self.height), &|x, y| {
+        let maps = join(&slots, (self.width, self.height), |x, y| {
             let slot = owner[y * w + x].load(Ordering::Relaxed);
             let along = |c: usize, tile: usize, size: usize| ((c % tile) as f32 + 0.5) / tile as f32 * size as f32;
             (slot != FREE).then(|| ([along(x, tw, w), along(y, th, h)], slot))
@@ -2498,9 +2489,9 @@ fn remap_fills(stack: &mut MaterialLayerStack, remap: &Remap, slots: Option<&Slo
     uv_fills(&stack.layers, &mut fills);
     if let Some(slots) = slots {
         fills.retain(|fill| fill.id != slots.layer || fill.mask_effect.is_some());
-        let mut joined = join(slots, remap.size, &|x, y| {
+        let mut joined = join(slots, remap.size, |x, y| {
             let i = remap.src.index(x, y)?;
-            let at = remap.src.at(x, y);
+            let at = remap.src.texels[i];
             (!at[0].is_nan()).then(|| (at, remap.slots.get(i).copied().unwrap_or(0)))
         });
         remap.turn_packed(&mut joined.normal);

@@ -798,6 +798,24 @@ impl GeometryStore {
             && vc >= 65_536
             && dirty_count.saturating_add(precomputed_boundary.len()).saturating_mul(16) < vc / 64;
 
+        #[inline]
+        fn set_bit_range(words: &mut [u64], lo: usize, hi: usize) {
+            if lo >= hi {
+                return;
+            }
+            let w0 = lo >> 6;
+            let w1 = (hi - 1) >> 6;
+            let lo_mask = !0u64 << (lo & 63);
+            let hi_mask = !0u64 >> ((64 - (hi & 63)) & 63);
+            if w0 == w1 {
+                words[w0] |= lo_mask & hi_mask;
+            } else {
+                words[w0] |= lo_mask;
+                words[w0 + 1..w1].fill(!0u64);
+                words[w1] |= hi_mask;
+            }
+        }
+
         let mut target_global: Vec<u64> = Vec::new();
         let boundary_verts: Vec<u32> = if use_sparse {
             let in_dirty = |v: u32| {
@@ -826,9 +844,7 @@ impl GeometryStore {
             // vertices of the touched leaves. A bit test per triangle corner replaces two binary searches.
             target_global.resize(vc.div_ceil(64), 0);
             for r in dirty_ranges {
-                for v in (r.start as usize).min(vc)..(r.end() as usize).min(vc) {
-                    target_global[v >> 6] |= 1 << (v & 63);
-                }
+                set_bit_range(&mut target_global, (r.start as usize).min(vc), (r.end() as usize).min(vc));
             }
             // The outside vertices are wanted in index order. They are many after dynamic topology, so a
             // second set of bits gives them back in order where a sort of the list used to.
@@ -920,9 +936,7 @@ impl GeometryStore {
                         }
                         let lo = (r.start as usize).max(start) - start;
                         let hi = (r.end() as usize).min(end) - start;
-                        for local in lo..hi {
-                            leaf_target[local >> 6] |= 1 << (local & 63);
-                        }
+                        set_bit_range(&mut leaf_target, lo, hi);
                     }
                     let b_idx = boundary_ref.partition_point(|&u| (u as usize) < start);
                     for &u in &boundary_ref[b_idx..] {

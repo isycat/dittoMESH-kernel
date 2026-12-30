@@ -481,8 +481,14 @@ fn decode_vp8l_image_data(
                     color_cache[key] = argb;
                 }
                 idx += len;
-            } else if cache_size == 0 && dist >= len {
+            } else if dist >= len {
                 out.copy_within(idx - dist..idx - dist + len, idx);
+                if cache_size > 0 {
+                    for &argb in &out[idx..idx + len] {
+                        let key = (argb.wrapping_mul(0x1e35_a7bd) >> cache_shift) as usize;
+                        color_cache[key] = argb;
+                    }
+                }
                 idx += len;
             } else if cache_size == 0 {
                 let mut copied = 0usize;
@@ -538,8 +544,14 @@ fn decode_vp8l_image_data(
                     color_cache[key] = argb;
                 }
                 idx += len;
-            } else if cache_size == 0 && dist >= len {
+            } else if dist >= len {
                 out.copy_within(idx - dist..idx - dist + len, idx);
+                if cache_size > 0 {
+                    for &argb in &out[idx..idx + len] {
+                        let key = (argb.wrapping_mul(0x1e35_a7bd) >> cache_shift) as usize;
+                        color_cache[key] = argb;
+                    }
+                }
                 idx += len;
             } else if cache_size == 0 {
                 let mut copied = 0usize;

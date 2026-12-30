@@ -577,21 +577,30 @@ pub fn spin_extrude(
     let ax = [axis[0] / alen, axis[1] / alen, axis[2] / alen];
 
     let mut profile_verts: Vec<u32> = Vec::with_capacity(edges.len() * 2);
-    let mut prev_map: DetHashMap<u32, u32> = det_map_with_capacity(edges.len() * 2);
-    for &(a, b, _) in &edges {
-        if prev_map.insert(a, a).is_none() {
+    let mut vert_to_slot: DetHashMap<u32, usize> = det_map_with_capacity(edges.len() * 2);
+    let mut edge_slots: Vec<(usize, usize, u32)> = Vec::with_capacity(edges.len());
+    for &(a, b, f) in &edges {
+        let sa = *vert_to_slot.entry(a).or_insert_with(|| {
+            let idx = profile_verts.len();
             profile_verts.push(a);
-        }
-        if prev_map.insert(b, b).is_none() {
+            idx
+        });
+        let sb = *vert_to_slot.entry(b).or_insert_with(|| {
+            let idx = profile_verts.len();
             profile_verts.push(b);
-        }
+            idx
+        });
+        edge_slots.push((sa, sb, f));
     }
 
+    let inv_steps = 1.0 / steps as f32;
+    let mut prev_ring: Vec<u32> = profile_verts.clone();
+    let mut cur_ring: Vec<u32> = vec![0; profile_verts.len()];
     for s in 1..=steps {
-        let theta = angle_rad * (s as f32 / steps as f32);
+        let theta = angle_rad * (s as f32 * inv_steps);
         let (st, ct) = theta.sin_cos();
-        let mut cur_map: DetHashMap<u32, u32> = det_map_with_capacity(profile_verts.len());
-        for &v in &profile_verts {
+        let omc = 1.0 - ct;
+        for (slot, &v) in profile_verts.iter().enumerate() {
             let p = geom.vertex_pos(v);
             let r = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
             let dot = ax[0] * r[0] + ax[1] * r[1] + ax[2] * r[2];
@@ -601,19 +610,19 @@ pub fn spin_extrude(
                 ax[0] * r[1] - ax[1] * r[0],
             ];
             let np = [
-                center[0] + r[0] * ct + cr[0] * st + ax[0] * dot * (1.0 - ct),
-                center[1] + r[1] * ct + cr[1] * st + ax[1] * dot * (1.0 - ct),
-                center[2] + r[2] * ct + cr[2] * st + ax[2] * dot * (1.0 - ct),
+                center[0] + r[0] * ct + cr[0] * st + ax[0] * dot * omc,
+                center[1] + r[1] * ct + cr[1] * st + ax[1] * dot * omc,
+                center[2] + r[2] * ct + cr[2] * st + ax[2] * dot * omc,
             ];
             let nv = geom.push_vertex(np);
             let _ = topo.add_vertex();
             carry.vert(nv, &[(v, 1.0)]);
-            cur_map.insert(v, nv);
+            cur_ring[slot] = nv;
         }
-        for &(a, b, f) in &edges {
-            carry.face(topo.add_face(&[prev_map[&a], prev_map[&b], cur_map[&b], cur_map[&a]]), f);
+        for &(sa, sb, f) in &edge_slots {
+            carry.face(topo.add_face(&[prev_ring[sa], prev_ring[sb], cur_ring[sb], cur_ring[sa]]), f);
         }
-        prev_map = cur_map;
+        std::mem::swap(&mut prev_ring, &mut cur_ring);
     }
 
     finish_topo_edit(geom, topo, attrs, pbvh, dirty, carry)

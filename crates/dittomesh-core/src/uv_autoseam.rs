@@ -13,7 +13,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::attr::AttributeStore;
 use crate::bitset::BitSet;
-use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
+use crate::det_hash::{DetHashMap, det_map_with_capacity};
 use crate::geometry::GeometryStore;
 use crate::pool::{map_parts, parallel_for};
 use crate::topology::{HalfEdgeMesh, NONE};
@@ -273,9 +273,11 @@ pub(crate) fn place_seams(geom: &GeometryStore, topo: &HalfEdgeMesh, marked: &Bi
 
     let mut is_seam = vec![false; slots];
     mark_sharp_feature_seams(&data, angle_deg, &mut is_seam);
-    dissolve_noisy_micro_shards(&data, &mut is_seam);
-    prune_dead_end_seams(&data, &mut is_seam);
-    drop_creases_inside_charts(&data, &mut is_seam);
+    if is_seam.iter().any(|&s| s) {
+        dissolve_noisy_micro_shards(&data, &mut is_seam);
+        prune_dead_end_seams(&data, &mut is_seam);
+        drop_creases_inside_charts(&data, &mut is_seam);
+    }
     let mut kept = vec![false; slots];
     for e in marked.iter_ones().map(|e| e as usize).filter(|&e| e < slots && data.edge_alive[e]) {
         kept[e] = true;
@@ -930,7 +932,6 @@ fn analyze_chart_topo_with_scratch(
     let mut bnd_he: Vec<(usize, usize, u32, u32)> = Vec::new();
     let mut bnd_next: Vec<usize> = Vec::new();
     let mut bnd_head: DetHashMap<usize, (usize, usize)> = DetHashMap::default();
-    let mut bnd_verts: DetHashSet<u32> = DetHashSet::default();
 
     for (ci, &lf) in chart_faces.iter().enumerate() {
         let vs = data.face_verts_slice(lf);
@@ -956,8 +957,6 @@ fn analyze_chart_topo_with_scratch(
                         *tail = idx;
                     }
                 }
-                bnd_verts.insert(vs[k]);
-                bnd_verts.insert(vs[nk]);
             }
         }
     }
@@ -968,7 +967,7 @@ fn analyze_chart_topo_with_scratch(
     // Count distinct boundary cycles and assign loop IDs to boundary 3D vertices.
     let mut he_visited = vec![false; bnd_he.len()];
     let mut b_loops = 0usize;
-    let mut bnd_vert_loop: DetHashMap<u32, usize> = det_map_with_capacity(bnd_verts.len());
+    let mut bnd_vert_loop: DetHashMap<u32, usize> = det_map_with_capacity(bnd_he.len());
     for start in 0..bnd_he.len() {
         if he_visited[start] {
             continue;

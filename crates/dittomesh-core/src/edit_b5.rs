@@ -1772,17 +1772,17 @@ pub fn bevel_edges_b5(
     // Clamp overlap: limit effective bevel width to <= 45% of the shortest edge incident to any beveled vertex!
     let mut eff_width = width.abs();
     if clamp_overlap {
-        let mut min_edge_len = f32::INFINITY;
+        let mut min_edge_len_sq = f32::INFINITY;
         for e in attrs.edge_select.iter_ones() {
             let a = topo.edge_v0[e as usize] as usize;
             let b = topo.edge_v1[e as usize] as usize;
             let dx = geom.px[b] - geom.px[a];
             let dy = geom.py[b] - geom.py[a];
             let dz = geom.pz[b] - geom.pz[a];
-            min_edge_len = min_edge_len.min((dx * dx + dy * dy + dz * dz).sqrt());
+            min_edge_len_sq = min_edge_len_sq.min(dx * dx + dy * dy + dz * dz);
         }
-        if min_edge_len.is_finite() {
-            eff_width = eff_width.min(min_edge_len * 0.45);
+        if min_edge_len_sq.is_finite() {
+            eff_width = eff_width.min(min_edge_len_sq.sqrt() * 0.45);
         }
     }
 
@@ -2324,17 +2324,39 @@ fn weld_spatial_vertex(
     inv_cell: f32,
     weld_tol2: f32,
 ) -> u32 {
-    // Cell size is `2 * weld_tol` (`inv_cell = 0.5 / weld_tol`), so any point within `weld_tol`
-    // lies in the 2×2×2 cell block anchored at `floor(p * inv_cell - 0.5)`.
-    let bx = (p[0] * inv_cell - 0.5).floor() as i32;
-    let by = (p[1] * inv_cell - 0.5).floor() as i32;
-    let bz = (p[2] * inv_cell - 0.5).floor() as i32;
+    let sx = p[0] * inv_cell;
+    let sy = p[1] * inv_cell;
+    let sz = p[2] * inv_cell;
+    let own_key = (sx.floor() as i32, sy.floor() as i32, sz.floor() as i32);
     let mut best_id = NONE;
     let mut best_d2 = weld_tol2;
+    if let Some(&head) = grid_head.get(&own_key) {
+        let mut vid = head;
+        while vid != NONE {
+            let d2 = dist_sq(welded_pos[vid as usize], p);
+            if d2 == 0.0 {
+                return vid;
+            }
+            if d2 <= best_d2 {
+                best_d2 = d2;
+                best_id = vid;
+            }
+            vid = grid_next[vid as usize];
+        }
+    }
+    // Cell size is `2 * weld_tol` (`inv_cell = 0.5 / weld_tol`), so any point within `weld_tol`
+    // lies in the 2×2×2 cell block anchored at `floor(p * inv_cell - 0.5)`.
+    let bx = (sx - 0.5).floor() as i32;
+    let by = (sy - 0.5).floor() as i32;
+    let bz = (sz - 0.5).floor() as i32;
     for dx in 0..=1 {
         for dy in 0..=1 {
             for dz in 0..=1 {
-                if let Some(&head) = grid_head.get(&(bx + dx, by + dy, bz + dz)) {
+                let key = (bx + dx, by + dy, bz + dz);
+                if key == own_key {
+                    continue;
+                }
+                if let Some(&head) = grid_head.get(&key) {
                     let mut vid = head;
                     while vid != NONE {
                         let d2 = dist_sq(welded_pos[vid as usize], p);
@@ -2353,10 +2375,7 @@ fn weld_spatial_vertex(
     } else {
         let id = welded_pos.len() as u32;
         welded_pos.push(p);
-        let cx = (p[0] * inv_cell).floor() as i32;
-        let cy = (p[1] * inv_cell).floor() as i32;
-        let cz = (p[2] * inv_cell).floor() as i32;
-        let prev = grid_head.insert((cx, cy, cz), id).unwrap_or(NONE);
+        let prev = grid_head.insert(own_key, id).unwrap_or(NONE);
         grid_next.push(prev);
         id
     }
@@ -2423,12 +2442,29 @@ fn symmetrize_radial(
     let mut grid_head: DetHashMap<(i32, i32, i32), u32> = det_map_with_capacity(positions.len());
     let mut grid_next: Vec<u32> = Vec::with_capacity(positions.len());
 
+    #[derive(Hash, PartialEq, Eq)]
+    enum SmallFaceKey {
+        Tri([u32; 3]),
+        Quad([u32; 4]),
+        Poly(Vec<u32>),
+    }
+    impl SmallFaceKey {
+        #[inline]
+        fn from_sorted(sorted: &[u32]) -> Self {
+            match sorted.len() {
+                3 => Self::Tri([sorted[0], sorted[1], sorted[2]]),
+                4 => Self::Quad([sorted[0], sorted[1], sorted[2], sorted[3]]),
+                _ => Self::Poly(sorted.to_vec()),
+            }
+        }
+    }
+
     let est_faces = wedge_src.len() * radial_count as usize;
     let mut parts: Vec<Weights> = Vec::with_capacity(positions.len());
     let mut raw_corners: Vec<u32> = Vec::with_capacity(wedge_pts.len() * radial_count as usize);
     // (start, end, source_face, alive)
     let mut out_meta: Vec<(u32, u32, u32, bool)> = Vec::with_capacity(est_faces);
-    let mut face_map: DetHashMap<Vec<u32>, usize> = det_map_with_capacity(est_faces);
+    let mut face_map: DetHashMap<SmallFaceKey, usize> = det_map_with_capacity(est_faces);
     let mut ring: Vec<u32> = Vec::with_capacity(8);
     let mut uniq: Vec<u32> = Vec::with_capacity(8);
     let mut key_buf: Vec<u32> = Vec::with_capacity(8);
@@ -2470,12 +2506,13 @@ fn symmetrize_radial(
             key_buf.clear();
             key_buf.extend_from_slice(&uniq);
             key_buf.sort_unstable();
-            if let Some(&prev_idx) = face_map.get(&key_buf) {
+            let fkey = SmallFaceKey::from_sorted(&key_buf);
+            if let Some(&prev_idx) = face_map.get(&fkey) {
                 let (ps, pe, _, alive) = out_meta[prev_idx];
                 if alive && !same_cyclic_orientation(&raw_corners[ps as usize..pe as usize], &uniq) {
                     // Opposite-winding coincident seam faces cancel into a clean manifold interior!
                     out_meta[prev_idx].3 = false;
-                    face_map.remove(&key_buf);
+                    face_map.remove(&fkey);
                 }
             } else {
                 let idx = out_meta.len();
@@ -2483,7 +2520,7 @@ fn symmetrize_radial(
                 raw_corners.extend_from_slice(&uniq);
                 let end = raw_corners.len() as u32;
                 out_meta.push((start, end, faces[source], true));
-                face_map.insert(key_buf.clone(), idx);
+                face_map.insert(fkey, idx);
             }
         }
     }
@@ -2786,12 +2823,24 @@ pub fn convex_hull(
         u.push(UndoEntry::snapshot("Convex Hull", geom, Some(topo), attrs));
     }
     let use_sel = attrs.vert_select.count_ones() >= 4;
-    let pts: Vec<[f32; 3]> = (0..vc)
-        .filter(|&v| !use_sel || attrs.vert_select.get(v))
-        .map(|v| [geom.px[v], geom.py[v], geom.pz[v]])
-        .collect();
+    let mut pts: Vec<[f32; 3]> = Vec::with_capacity(if use_sel { attrs.vert_select.count_ones() } else { vc });
+    let mut src_ids: Vec<u32> = Vec::with_capacity(pts.capacity());
+    if use_sel {
+        for v in attrs.vert_select.iter_ones() {
+            let vi = v as usize;
+            if vi < vc {
+                pts.push([geom.px[vi], geom.py[vi], geom.pz[vi]]);
+                src_ids.push(v);
+            }
+        }
+    } else {
+        for v in 0..vc {
+            pts.push([geom.px[v], geom.py[v], geom.pz[v]]);
+            src_ids.push(v as u32);
+        }
+    }
 
-    let (hull_pos, hull_tris) = build_convex_hull_3d(&pts);
+    let (hull_pos, hull_tris, hull_src) = build_convex_hull_3d_indexed(&pts);
     let tri_count = hull_tris.len();
     let mut offsets = Vec::with_capacity(tri_count + 1);
     offsets.push(0u32);
@@ -2801,8 +2850,8 @@ pub fn convex_hull(
         offsets.push(corners.len() as u32);
     }
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let old_at: DetHashMap<[u32; 3], u32> = (0..vc as u32).map(|v| (geom.vertex_pos(v).map(f32::to_bits), v)).collect();
-    carry.verts_from(hull_pos.iter().map(|p| old_at.get(&p.map(f32::to_bits)).map(|&v| (v, 1.0)).into_iter().collect()).collect());
+    let kept: Vec<u32> = hull_src.into_iter().map(|i| src_ids[i]).collect();
+    carry.keep_verts(&kept);
     carry.faces_from(vec![NONE; tri_count]);
     rebuild_from_flat_polys(geom, topo, attrs, pbvh, dirty, hull_pos, offsets, corners, carry)
 }
@@ -2833,10 +2882,16 @@ fn make_hull_face(pts: &[[f32; 3]], mut v: [usize; 3], center: [f32; 3]) -> Opti
     Some(HullFace { v, normal: n, d, outside: Vec::new(), alive: true })
 }
 
+#[cfg(test)]
 fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let (pos, tris, _) = build_convex_hull_3d_indexed(pts);
+    (pos, tris)
+}
+
+fn build_convex_hull_3d_indexed(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>, Vec<usize>) {
     let n = pts.len();
     if n < 4 {
-        return (pts.to_vec(), Vec::new());
+        return (pts.to_vec(), Vec::new(), (0..n).collect());
     }
     // 1. Find extremal simplex (min/max X, furthest from line, furthest from plane) and scale tolerance.
     let (mut bmin, mut bmax) = (pts[0], pts[0]);
@@ -2876,7 +2931,7 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
         }
     }
     if best_vol < 1e-10 * diag * diag * diag {
-        return (pts.to_vec(), vec![[i0 as u32, i1 as u32, i2 as u32]]);
+        return (pts.to_vec(), vec![[i0 as u32, i1 as u32, i2 as u32]], (0..n).collect());
     }
 
     let center = [
@@ -2889,7 +2944,7 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let mut edge_face: DetHashMap<(usize, usize), usize> = det_map_with_capacity(192);
     for tri in [[i0, i1, i2], [i0, i1, i3], [i1, i2, i3], [i2, i0, i3]] {
         let Some(f) = make_hull_face(pts, tri, center) else {
-            return (pts.to_vec(), vec![[i0 as u32, i1 as u32, i2 as u32]]);
+            return (pts.to_vec(), vec![[i0 as u32, i1 as u32, i2 as u32]], (0..n).collect());
         };
         let fi = faces.len();
         for k in 0..3 {
@@ -2920,6 +2975,8 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let mut work: Vec<usize> = (0..faces.len()).filter(|&fi| !faces[fi].outside.is_empty()).collect();
     let mut vis_stamp: Vec<u32> = vec![0; faces.len()];
     let mut stamp = 0u32;
+    let mut horizon_seen: Vec<u32> = vec![0; n];
+    let mut h_stamp = 0u32;
     let mut bfs_stack: Vec<usize> = Vec::with_capacity(32);
     let mut vis_faces: Vec<usize> = Vec::with_capacity(32);
     let mut horizon: Vec<(usize, usize)> = Vec::with_capacity(32);
@@ -3007,15 +3064,21 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
             }
             if absorb.is_none() {
                 // Guard against a non-manifold horizon pinch (vertex with out-degree > 1).
-                let mut seen_start: DetHashSet<usize> = det_set_with_capacity(horizon.len());
+                h_stamp = h_stamp.wrapping_add(1);
+                if h_stamp == 0 {
+                    horizon_seen.fill(0);
+                    h_stamp = 1;
+                }
                 for &(a, b) in &horizon {
-                    if !seen_start.insert(a) {
+                    if horizon_seen[a] == h_stamp {
                         if let Some(&ni) = edge_face.get(&(b, a)) {
                             if faces[ni].alive && vis_stamp[ni] != stamp {
                                 absorb = Some(ni);
                                 break;
                             }
                         }
+                    } else {
+                        horizon_seen[a] = h_stamp;
                     }
                 }
             }
@@ -3081,6 +3144,7 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     // Compact strictly hull vertices from alive faces.
     let mut remap = vec![u32::MAX; n];
     let mut out_pos = Vec::new();
+    let mut out_src = Vec::new();
     let mut out_tris = Vec::with_capacity(faces.len());
     for f in faces {
         if !f.alive {
@@ -3092,12 +3156,13 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
             if remap[old] == u32::MAX {
                 remap[old] = out_pos.len() as u32;
                 out_pos.push(pts[old]);
+                out_src.push(old);
             }
             tri[k] = remap[old];
         }
         out_tris.push(tri);
     }
-    (out_pos, out_tris)
+    (out_pos, out_tris, out_src)
 }
 
 fn compute_face_normals(geom: &GeometryStore, topo: &HalfEdgeMesh) -> Vec<[f32; 3]> {

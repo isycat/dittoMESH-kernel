@@ -162,39 +162,53 @@ fn fill_many<T: Copy + Send>(textures: &mut [&mut [T]], part: Part, island: &[bo
     let ptrs: Vec<Shared<T>> = textures.iter_mut().map(|d| Shared(d.as_mut_ptr())).collect();
     parallel_for(h, 16, |from, to| {
         let ptrs = &ptrs;
-        // Columns that are the nearest ones to some texels of the row, and the first of these texels.
-        let mut spans: Vec<(usize, i64)> = Vec::with_capacity(w);
+        // Columns that are the nearest ones to some texels of the row, the first of these texels, and `dy^2`.
+        let mut spans: Vec<(usize, i64, i64)> = Vec::with_capacity(w);
         for y in from..to {
-            if island[y * w..][..w].iter().all(|&is_island| is_island) {
+            let island_row = &island[y * w..][..w];
+            if island_row.iter().all(|&is_island| is_island) {
                 continue;
             }
             let rows = &nearest[y * w..][..w];
-            let away = |column: usize| (i64::from(rows[column]) - y as i64).pow(2);
-            let distance = |x: i64, column: usize| (x - column as i64).pow(2) + away(column);
+            let y64 = y as i64;
             spans.clear();
             for column in (0..w).filter(|&column| rows[column] != NONE) {
-                while spans.last().is_some_and(|&(last, start)| distance(start, last) >= distance(start, column)) {
+                let away_col = (i64::from(rows[column]) - y64).pow(2);
+                let col64 = column as i64;
+                while spans.last().is_some_and(|&(last, start, away_last)| {
+                    (start - last as i64).pow(2) + away_last >= (start - col64).pow(2) + away_col
+                }) {
                     spans.pop();
                 }
-                let start = spans.last().map_or(0, |&(last, _)| {
-                    let (one, other) = (last as i64, column as i64);
-                    let squares = other * other - one * one + away(column) - away(last);
-                    -(-squares).div_euclid(2 * (other - one))
+                let start = spans.last().map_or(0, |&(last, _, away_last)| {
+                    let one = last as i64;
+                    let squares = col64 * col64 - one * one + away_col - away_last;
+                    -(-squares).div_euclid(2 * (col64 - one))
                 });
                 if start < w as i64 {
-                    spans.push((column, start));
+                    spans.push((column, start, away_col));
                 }
             }
-            for x in (0..w).rev() {
-                while spans.last().is_some_and(|&(_, start)| start > x as i64) {
-                    spans.pop();
+            let dst_row = part.at(0, y);
+            let mut seg_end = w;
+            while let Some((column, start, _)) = spans.pop() {
+                let seg_start = start.max(0) as usize;
+                if seg_start >= seg_end {
+                    continue;
                 }
-                let Some(&(column, _)) = spans.last().filter(|_| !island[y * w + x]) else { continue };
-                let dst = part.at(x, y);
                 let src = part.at(column, rows[column] as usize);
                 // SAFETY: both lie in the part. Only texels off the islands are written, each once, and only others are read.
                 for texels in ptrs {
-                    unsafe { texels.set(dst, texels.get(src)) };
+                    let val = unsafe { texels.get(src) };
+                    for x in seg_start..seg_end {
+                        if !island_row[x] {
+                            unsafe { texels.set(dst_row + x, val) };
+                        }
+                    }
+                }
+                seg_end = seg_start;
+                if seg_end == 0 {
+                    break;
                 }
             }
         }

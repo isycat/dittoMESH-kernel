@@ -335,16 +335,7 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
     };
     let corner_tangents = if has_uvs { crate::tangents::corner_tangents(g, tri_uvs, &corner_normals) } else { Vec::new() };
     let mut uvs = if has_uvs { vec![[0.0f32; 2]; vc] } else { Vec::new() };
-    let mut tangents: Vec<[f32; 4]> = if has_uvs {
-        (0..vc)
-            .map(|v| {
-                let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
-                [t[0], t[1], t[2], 1.0]
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut tangents: Vec<[f32; 4]> = if has_uvs { vec![[0.0f32; 4]; vc] } else { Vec::new() };
     let bits = |n: [f32; 3], uv: [f32; 2], t: [f32; 4], c: [f32; 4]| {
         [n[0], n[1], n[2], uv[0], uv[1], t[0], t[1], t[2], t[3], c[0], c[1], c[2], c[3]].map(f32::to_bits)
     };
@@ -398,6 +389,14 @@ fn gltf_vertices(mesh: &Mesh, colored: bool) -> GltfVertices {
             }
         }
     }
+    if has_uvs {
+        for (v, &was_used) in used.iter().enumerate() {
+            if !was_used {
+                let t = crate::tangents::any_tangent([g.nx[v], g.ny[v], g.nz[v]]);
+                tangents[v] = [t[0], t[1], t[2], 1.0];
+            }
+        }
+    }
     GltfVertices { source, indices, normals, uvs: has_uvs.then_some(uvs), tangents: has_uvs.then_some(tangents), colors }
 }
 
@@ -414,12 +413,10 @@ struct SlotPart {
 impl GltfVertices {
     /// Puts the triangles of every material slot and UV tile together. A vertex between two of them is repeated.
     fn split(&mut self, places: &[Place]) -> Vec<SlotPart> {
-        let mut used = places.to_vec();
-        used.sort_unstable();
-        used.dedup();
         let place_of = |Place { slot, v, u }: Place| (slot, (u, v));
-        if used.len() < 2 {
-            let (slot, tile) = place_of(used.first().copied().unwrap_or_default());
+        let first = places.first().copied().unwrap_or_default();
+        if places.iter().all(|&p| p == first) {
+            let (slot, tile) = place_of(first);
             return vec![SlotPart { slot, tile, vertices: 0..self.source.len(), indices: 0..self.indices.len() }];
         }
         let mut order: Vec<u32> = (0..places.len() as u32).collect();
@@ -428,7 +425,7 @@ impl GltfVertices {
         let mut place = vec![NOWHERE; self.source.len()];
         let mut from: Vec<u32> = Vec::with_capacity(self.source.len());
         let mut indices = Vec::with_capacity(self.indices.len());
-        let mut parts = Vec::with_capacity(used.len());
+        let mut parts = Vec::new();
         for triangles in order.chunk_by(|&a, &b| places[a as usize] == places[b as usize]) {
             let (first_vertex, first_index) = (from.len(), indices.len());
             for v in triangles.iter().flat_map(|&t| &self.indices[t as usize * 3..t as usize * 3 + 3]) {
@@ -516,9 +513,13 @@ fn triangle_places(mesh: &Mesh, maps: &SceneMaps) -> Vec<Place> {
 
 /// The material slot of every triangle.
 fn triangle_slots(mesh: &Mesh) -> Vec<u32> {
-    let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+    let tc = mesh.geom.tri_count();
+    let of_face = crate::dynamesh::paint::face_slots_cow(&mesh.attrs);
+    if of_face.is_empty() {
+        return vec![0; tc];
+    }
     let faces = &mesh.geom.tri_to_face;
-    (0..mesh.geom.tri_count()).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
+    (0..tc).map(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0)).collect()
 }
 
 /// Bones pose a mesh from its shape at rest, which for one from a file is the shape that it came with.
@@ -1134,7 +1135,15 @@ fn usd_name(name: &str) -> String {
 }
 
 fn has_materials(mesh: &Mesh) -> bool {
-    !mesh.material_names.is_empty() || triangle_slots(mesh).iter().any(|&slot| slot > 0)
+    if !mesh.material_names.is_empty() {
+        return true;
+    }
+    let of_face = crate::dynamesh::paint::face_slots_cow(&mesh.attrs);
+    if of_face.is_empty() {
+        return false;
+    }
+    let faces = &mesh.geom.tri_to_face;
+    (0..mesh.geom.tri_count()).any(|t| of_face.get(faces.get(t).map_or(t, |&f| f as usize)).copied().unwrap_or(0) > 0)
 }
 
 /// The material slots of a mesh as USD has them.
@@ -1159,10 +1168,8 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
     while taken.contains(&scope.as_str()) { scope.push('_'); }
 
     let mut out = UsdMaterials::default();
-    let mut used = slots.clone();
-    used.sort_unstable();
-    used.dedup();
-    if let [slot] = used[..] {
+    let single_slot = slots.first().copied().filter(|&first| slots.iter().all(|&s| s == first));
+    if let Some(slot) = single_slot {
         out.on_mesh = format!("        rel material:binding = </Root/{scope}/{}>\n", names[slot as usize]);
     } else {
         use std::fmt::Write as _;
@@ -1173,13 +1180,16 @@ fn usd_materials(mesh: &Mesh, taken: &[&str]) -> UsdMaterials {
                 bucket.push(t);
             }
         }
-        for slot in used {
-            let name = &names[slot as usize];
+        for (slot, bucket) in by_slot.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let name = &names[slot];
             let _ = write!(
                 out.on_mesh,
                 "\n        def GeomSubset \"{name}\" (\n            prepend apiSchemas = [\"MaterialBindingAPI\"]\n        )\n        {{\n            uniform token elementType = \"face\"\n            uniform token familyName = \"materialBind\"\n            int[] indices = ["
             );
-            for (i, &t) in by_slot[slot as usize].iter().enumerate() {
+            for (i, &t) in bucket.iter().enumerate() {
                 if i > 0 {
                     out.on_mesh.push_str(", ");
                 }
@@ -1369,12 +1379,12 @@ enum FbxMapping {
 }
 
 /// The values of a layer of an FBX geometry, UVs or normals, and how they belong to its corners.
-struct FbxLayer<const N: usize> {
+struct FbxLayer<'a, const N: usize> {
     layer: i32,
     mapping: FbxMapping,
     indexed: bool,
     values: Vec<[f32; N]>,
-    index: Vec<i32>,
+    index: std::borrow::Cow<'a, [i32]>,
 }
 
 /// A corner of a polygon in an FBX geometry.
@@ -1385,9 +1395,9 @@ struct FbxCorner {
     polygon: usize,
 }
 
-impl<const N: usize> FbxLayer<N> {
+impl<'a, const N: usize> FbxLayer<'a, N> {
     /// Reads a layer whose values and numbers are in the children of these names. None if it has no values.
-    fn read(node: &FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
+    fn read(node: &'a FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
         let layer = match node.props.first() {
             Some(FbxProp::I32(v)) => *v,
             Some(FbxProp::I64(v)) => *v as i32,
@@ -1399,7 +1409,7 @@ impl<const N: usize> FbxLayer<N> {
             _ => "",
         };
         let values: Vec<[f32; N]> = fbx_floats_cow(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
-        let index = child(index_name).and_then(fbx_integers).unwrap_or_default();
+        let index = child(index_name).and_then(fbx_integers_cow).unwrap_or(std::borrow::Cow::Borrowed(&[]));
         if values.is_empty() {
             return None;
         }
@@ -1742,7 +1752,15 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                 *pos += comp_len;
                 let decoded_owned;
                 let raw = if encoding == 1 {
-                    decoded_owned = crate::image_io::zlib_decode(raw_slice)?;
+                    let elem_size = match code {
+                        b'd' | b'l' => 8usize,
+                        b'f' | b'i' => 4usize,
+                        _ => 1usize,
+                    };
+                    // Pre-size zlib output to the declared array byte length, capped against corrupt headers.
+                    let max_hint = raw_slice.len().saturating_mul(256).max(65_536);
+                    let hint = arr_len.saturating_mul(elem_size).min(max_hint);
+                    decoded_owned = crate::image_io::zlib_decode_with_capacity(raw_slice, hint)?;
                     decoded_owned.as_slice()
                 } else if encoding == 0 {
                     raw_slice
@@ -2115,10 +2133,10 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
         geom_mat: [f64; 16],
         hides_backs: bool,
     }
-    struct FbxClusterInfo {
+    struct FbxClusterInfo<'a> {
         id: i64,
-        indexes: Vec<i32>,
-        weights: Vec<f64>,
+        indexes: std::borrow::Cow<'a, [i32]>,
+        weights: std::borrow::Cow<'a, [f64]>,
         transform_link: Option<[f64; 16]>,
     }
 
@@ -2130,7 +2148,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut looks: Vec<Option<ImportedMaterial>> = Vec::new();
     let template = imported_materials::fbx_template(roots);
     let mut skin_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    let mut clusters: BTreeMap<i64, FbxClusterInfo> = BTreeMap::new();
+    let mut clusters: BTreeMap<i64, FbxClusterInfo<'_>> = BTreeMap::new();
 
     if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
         for ch in &objs.children {
@@ -2186,14 +2204,14 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     if kind == "Skin" {
                         skin_ids.insert(id);
                     } else if kind == "Cluster" {
-                        let mut indexes = Vec::new();
-                        let mut weights = Vec::new();
+                        let mut indexes = std::borrow::Cow::Borrowed(&[][..]);
+                        let mut weights = std::borrow::Cow::Borrowed(&[][..]);
                         let mut transform_link = None;
                         for dc in &ch.children {
                             match dc.name.as_str() {
-                                "Indexes" => indexes = fbx_integers(dc).unwrap_or_default(),
-                                "Weights" => weights = fbx_floats(dc).unwrap_or_default(),
-                                "TransformLink" => if let Some(a) = fbx_floats(dc) {
+                                "Indexes" => indexes = fbx_integers_cow(dc).unwrap_or(std::borrow::Cow::Borrowed(&[])),
+                                "Weights" => weights = fbx_floats_cow(dc).unwrap_or(std::borrow::Cow::Borrowed(&[])),
+                                "TransformLink" => if let Some(a) = fbx_floats_cow(dc) {
                                     if a.len() == 16 {
                                         let mut m = [0.0f64; 16];
                                         m.copy_from_slice(&a);
@@ -2356,6 +2374,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
             let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
             let mut poly_normals: Vec<[f32; 3]> = Vec::with_capacity(8);
             let mut local_poly_idx = 0usize;
+            let all_same_mat = mat_mapping == "AllSame";
+            let all_same_slot = if all_same_mat { mat_indices.first().copied().unwrap_or(0) } else { 0 };
 
             for (pv_i, &iv) in pvi.iter().enumerate() {
                 let is_end = iv < 0;
@@ -2393,8 +2413,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                         }
                         offsets.push(flat.len() as u32);
 
-                        let local_slot = if mat_mapping == "AllSame" {
-                            mat_indices.first().copied().unwrap_or(0)
+                        let local_slot = if all_same_mat {
+                            all_same_slot
                         } else {
                             mat_indices.get(local_poly_idx).copied().unwrap_or(0)
                         };

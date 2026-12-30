@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::material_graph::{
     GraphGradientKind, GraphMathOp, GraphNodeOp, LayerBlendMode, MaterialGraph, MeshMapKind,
-    NodeId, PbrTextureSet, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode, WeaveOutput, WeavePattern,
-    linear_to_srgb_sqrt_lut, linear_to_srgb_with_lut,
+    NodeId, PixelOp, ShapeKind, SlopeBlurMode, Tex2D, VoronoiMode, WeaveOutput, WeavePattern,
+    eval_height_to_normal, linear_to_srgb_sqrt_lut, linear_to_srgb_with_lut,
 };
 use crate::pool::parallel_for;
 
@@ -283,10 +283,16 @@ struct StoredTexture {
 #[derive(Default)]
 struct TextureStore {
     textures: HashMap<u128, StoredTexture>,
+    total_bytes: usize,
     clock: u64,
 }
 
 impl TextureStore {
+    #[inline]
+    fn texture_bytes(texture: &Tex2D) -> usize {
+        texture.data.len() * size_of::<[f32; 4]>()
+    }
+
     fn get(&mut self, key: u128) -> Option<Arc<Tex2D>> {
         let stored = self.textures.get_mut(&key)?;
         stored.last_used = self.clock;
@@ -294,28 +300,32 @@ impl TextureStore {
     }
 
     fn put(&mut self, key: u128, texture: &Arc<Tex2D>) {
-        self.textures.insert(key, StoredTexture { texture: Arc::clone(texture), last_used: self.clock });
+        let added = Self::texture_bytes(texture);
+        if let Some(prev) = self.textures.insert(key, StoredTexture { texture: Arc::clone(texture), last_used: self.clock }) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::texture_bytes(&prev.texture));
+        }
+        self.total_bytes += added;
     }
 
-    fn trim(&mut self, in_use: &HashSet<u128>) {
-        let bytes = |t: &StoredTexture| t.texture.data.len() * size_of::<[f32; 4]>();
-        let mut total: usize = self.textures.values().map(bytes).sum();
-        if total <= TEXTURE_BUDGET {
+    fn trim(&mut self, keys: &[Option<u128>]) {
+        if self.total_bytes <= TEXTURE_BUDGET {
             return;
         }
+        let in_use: HashSet<u128> = keys.iter().flatten().copied().collect();
         let mut idle: Vec<(u64, u128, usize)> = self
             .textures
             .iter()
             .filter(|(key, _)| !in_use.contains(key))
-            .map(|(key, stored)| (stored.last_used, *key, bytes(stored)))
+            .map(|(key, stored)| (stored.last_used, *key, Self::texture_bytes(&stored.texture)))
             .collect();
         idle.sort_unstable();
         for (_, key, size) in idle {
-            if total <= TEXTURE_BUDGET {
+            if self.total_bytes <= TEXTURE_BUDGET {
                 break;
             }
-            self.textures.remove(&key);
-            total -= size;
+            if self.textures.remove(&key).is_some() {
+                self.total_bytes = self.total_bytes.saturating_sub(size);
+            }
         }
     }
 }
@@ -816,85 +826,147 @@ fn ensure_len_for_pack(buf: &mut Vec<u32>, len: usize, src_len: usize) {
     }
 }
 
+struct PackInputs<'a> {
+    base: Option<&'a [[f32; 4]]>,
+    ao: Option<&'a [[f32; 4]]>,
+    roughness: Option<&'a [[f32; 4]]>,
+    metallic: Option<&'a [[f32; 4]]>,
+    height: Option<&'a [[f32; 4]]>,
+    emissive: Option<&'a [[f32; 4]]>,
+    normal: Option<&'a [[f32; 4]]>,
+}
+
 fn pack_pbr_to_argb(
-    pbr: &PbrTextureSet,
+    px: usize,
+    inputs: &PackInputs<'_>,
     pack: PackMask,
-    has_height: bool,
     out_base: &mut [u32],
     out_aorm: &mut [u32],
     out_emissive: &mut [u32],
     out_normal: &mut [u32],
 ) {
-    let n = out_base.len().min(pbr.base_color.data.len());
-    let bc = &pbr.base_color.data;
-    let ao = &pbr.ao.data;
-    let rg = &pbr.roughness.data;
-    let mt = &pbr.metallic.data;
-    let em = &pbr.emissive.data;
-    let nm = &pbr.normal.data;
-    let ht = &pbr.height.data;
+    let srgb_lut = linear_to_srgb_sqrt_lut();
+    let base_len = if pack.base {
+        inputs.base.map_or(px, |d| d.len()).min(out_base.len()).min(px)
+    } else {
+        0
+    };
+    let aorm_len = if pack.aorm {
+        [inputs.ao, inputs.roughness, inputs.metallic, inputs.height]
+            .into_iter()
+            .flatten()
+            .map(<[[f32; 4]]>::len)
+            .min()
+            .unwrap_or(px)
+            .min(out_aorm.len())
+            .min(px)
+    } else {
+        0
+    };
+    let em_len = if pack.emissive {
+        inputs.emissive.map_or(px, |d| d.len()).min(out_emissive.len()).min(px)
+    } else {
+        0
+    };
+    let nm_len = if pack.normal {
+        inputs.normal.map_or(px, |d| d.len()).min(out_normal.len()).min(px)
+    } else {
+        0
+    };
+    let n = base_len.max(aorm_len).max(em_len).max(nm_len);
+    if n == 0 {
+        return;
+    }
 
     let bp = out_base.as_mut_ptr() as usize;
     let ap = out_aorm.as_mut_ptr() as usize;
     let ep = out_emissive.as_mut_ptr() as usize;
     let np = out_normal.as_mut_ptr() as usize;
-    let aorm_len = out_aorm.len();
-    let em_len = out_emissive.len();
-    let nm_len = out_normal.len();
+    let def_gray = u8_norm(linear_to_srgb_with_lut(0.5, srgb_lut));
+    let def_base = 0xFF00_0000 | (def_gray << 16) | (def_gray << 8) | def_gray;
+    let def_aorm = (LEVEL_HEIGHT << 24) | (255 << 16) | (128 << 8);
+    let def_normal = 0xFF80_80FFu32;
 
-    let srgb_lut = linear_to_srgb_sqrt_lut();
     parallel_for(n, 4096, |i0, i1| unsafe {
-        if pack.base {
+        if i0 < base_len {
             let db = bp as *mut u32;
-            for i in i0..i1 {
-                let c = bc[i];
-                let r = u8_norm(linear_to_srgb_with_lut(c[0], srgb_lut));
-                let g = u8_norm(linear_to_srgb_with_lut(c[1], srgb_lut));
-                let b = u8_norm(linear_to_srgb_with_lut(c[2], srgb_lut));
-                *db.add(i) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-            }
-        }
-        if pack.aorm && i0 < aorm_len {
-            let da = ap as *mut u32;
-            let a1 = i1.min(aorm_len);
-            if has_height {
-                for i in i0..a1 {
-                    let aov = u8_norm(ao[i][0]);
-                    let rgv = u8_norm(rg[i][0]);
-                    let mtv = u8_norm(mt[i][0]);
-                    let htv = u8_norm(ht[i][0]);
-                    *da.add(i) = (htv << 24) | (aov << 16) | (rgv << 8) | mtv;
+            let b1 = i1.min(base_len);
+            if let Some(bc) = inputs.base {
+                for i in i0..b1 {
+                    let c = bc[i];
+                    let r = u8_norm(linear_to_srgb_with_lut(c[0], srgb_lut));
+                    let g = u8_norm(linear_to_srgb_with_lut(c[1], srgb_lut));
+                    let b = u8_norm(linear_to_srgb_with_lut(c[2], srgb_lut));
+                    *db.add(i) = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
             } else {
-                let h_bits = LEVEL_HEIGHT << 24;
-                for i in i0..a1 {
-                    let aov = u8_norm(ao[i][0]);
-                    let rgv = u8_norm(rg[i][0]);
-                    let mtv = u8_norm(mt[i][0]);
-                    *da.add(i) = h_bits | (aov << 16) | (rgv << 8) | mtv;
+                std::slice::from_raw_parts_mut(db.add(i0), b1 - i0).fill(def_base);
+            }
+        }
+        if i0 < aorm_len {
+            let da = ap as *mut u32;
+            let a1 = i1.min(aorm_len);
+            match (inputs.ao, inputs.roughness, inputs.metallic, inputs.height) {
+                (None, None, None, None) => {
+                    std::slice::from_raw_parts_mut(da.add(i0), a1 - i0).fill(def_aorm);
+                }
+                (Some(ao), Some(rg), Some(mt), Some(ht)) => {
+                    for i in i0..a1 {
+                        let aov = u8_norm(ao[i][0]);
+                        let rgv = u8_norm(rg[i][0]);
+                        let mtv = u8_norm(mt[i][0]);
+                        let htv = u8_norm(ht[i][0]);
+                        *da.add(i) = (htv << 24) | (aov << 16) | (rgv << 8) | mtv;
+                    }
+                }
+                (Some(ao), Some(rg), Some(mt), None) => {
+                    let h_bits = LEVEL_HEIGHT << 24;
+                    for i in i0..a1 {
+                        let aov = u8_norm(ao[i][0]);
+                        let rgv = u8_norm(rg[i][0]);
+                        let mtv = u8_norm(mt[i][0]);
+                        *da.add(i) = h_bits | (aov << 16) | (rgv << 8) | mtv;
+                    }
+                }
+                (ao, rg, mt, ht) => {
+                    for i in i0..a1 {
+                        let aov = ao.map_or(255, |d| u8_norm(d[i][0]));
+                        let rgv = rg.map_or(128, |d| u8_norm(d[i][0]));
+                        let mtv = mt.map_or(0, |d| u8_norm(d[i][0]));
+                        let htv = ht.map_or(LEVEL_HEIGHT, |d| u8_norm(d[i][0]));
+                        *da.add(i) = (htv << 24) | (aov << 16) | (rgv << 8) | mtv;
+                    }
                 }
             }
         }
-        if pack.emissive && i0 < em_len {
+        if i0 < em_len {
             let de = ep as *mut u32;
             let e1 = i1.min(em_len);
-            for i in i0..e1 {
-                let e = em[i];
-                let er = u8_norm(linear_to_srgb_with_lut(e[0], srgb_lut));
-                let eg = u8_norm(linear_to_srgb_with_lut(e[1], srgb_lut));
-                let eb = u8_norm(linear_to_srgb_with_lut(e[2], srgb_lut));
-                *de.add(i) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
+            if let Some(em) = inputs.emissive {
+                for i in i0..e1 {
+                    let e = em[i];
+                    let er = u8_norm(linear_to_srgb_with_lut(e[0], srgb_lut));
+                    let eg = u8_norm(linear_to_srgb_with_lut(e[1], srgb_lut));
+                    let eb = u8_norm(linear_to_srgb_with_lut(e[2], srgb_lut));
+                    *de.add(i) = 0xFF00_0000 | (er << 16) | (eg << 8) | eb;
+                }
+            } else {
+                std::slice::from_raw_parts_mut(de.add(i0), e1 - i0).fill(0xFF00_0000);
             }
         }
-        if pack.normal && i0 < nm_len {
+        if i0 < nm_len {
             let dn = np as *mut u32;
             let n1 = i1.min(nm_len);
-            for i in i0..n1 {
-                let v = nm[i];
-                let nx = u8_norm(v[0]);
-                let ny = u8_norm(v[1]);
-                let nz = u8_norm(v[2]);
-                *dn.add(i) = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
+            if let Some(nm) = inputs.normal {
+                for i in i0..n1 {
+                    let v = nm[i];
+                    let nx = u8_norm(v[0]);
+                    let ny = u8_norm(v[1]);
+                    let nz = u8_norm(v[2]);
+                    *dn.add(i) = 0xFF00_0000 | (nx << 16) | (ny << 8) | nz;
+                }
+            } else {
+                std::slice::from_raw_parts_mut(dn.add(i0), n1 - i0).fill(def_normal);
             }
         }
     });
@@ -994,8 +1066,8 @@ impl MaterialGraphRunner {
 
         self.store.clock += 1;
         let mut graph = MaterialGraph::new("DittoMatGraph");
-        for (i, desc) in descs.iter().enumerate() {
-            graph.add_node(format!("N{i}"), build_node_op(desc, n, sources.programs));
+        for desc in descs {
+            graph.add_node("", build_node_op(desc, n, sources.programs));
         }
         graph.add_node("Unconnected", GraphNodeOp::UniformColor { color: [0.0, 0.0, 0.0, 1.0] });
         let mut uncached_mesh_maps: Option<HashMap<MeshMapKind, Tex2D>> = None;
@@ -1024,17 +1096,17 @@ impl MaterialGraphRunner {
 
         let reachable = Self::count_reachable(&graph, &outputs_7.map(map_out));
         let eval_maps = uncached_mesh_maps.as_ref().unwrap_or(&sources.mesh_maps);
-        let (textures, executed) = graph.evaluate_pbr_until(size, size, eval_maps, &HashMap::new(), stop);
+        let (completed, executed) = graph.evaluate_outputs_until(size, size, eval_maps, &HashMap::new(), stop);
         for (id, key) in keys.iter().enumerate() {
             if let (Some(key), Some(texture)) = (*key, graph.cached_texture(id)) {
                 self.store.put(key, texture);
             }
         }
-        self.store.trim(&keys.iter().flatten().copied().collect());
+        self.store.trim(&keys);
         self.stats.nodes_evaluated += executed as u64;
-        let Some(pbr) = textures else {
+        if !completed {
             return MAT_GRAPH_CANCELLED;
-        };
+        }
         self.stats.nodes_reused += reachable.saturating_sub(executed) as u64;
         self.stats.packs_computed += 1;
 
@@ -1060,34 +1132,66 @@ impl MaterialGraphRunner {
             normal: has_normal && prev.is_none_or(|p| !prev_had_normal || p[4] != output_keys[4] || p[3] != output_keys[3]),
         };
 
+        let cached_tex = |slot: Option<NodeId>| slot.and_then(|id| graph.cached_texture(id)).map(Arc::as_ref);
+        let base_tex = if pack.base { cached_tex(graph.out_base_color) } else { None };
+        let ao_tex = if pack.aorm { cached_tex(graph.out_ao) } else { None };
+        let rough_tex = if pack.aorm { cached_tex(graph.out_roughness) } else { None };
+        let metal_tex = if pack.aorm { cached_tex(graph.out_metallic) } else { None };
+        let height_tex = if pack.aorm || (pack.normal && graph.out_normal.is_none()) {
+            cached_tex(graph.out_height)
+        } else {
+            None
+        };
+        let emissive_tex = if pack.emissive { cached_tex(graph.out_emissive) } else { None };
+        let explicit_normal = if pack.normal { cached_tex(graph.out_normal) } else { None };
+        let derived_normal = if pack.normal && explicit_normal.is_none() {
+            height_tex.map(|h| eval_height_to_normal(h, 2.0))
+        } else {
+            None
+        };
+        let normal_tex = explicit_normal.or(derived_normal.as_ref());
+
         if pack.base {
-            ensure_len_for_pack(&mut self.cached_base, px, pbr.base_color.data.len());
+            ensure_len_for_pack(&mut self.cached_base, px, base_tex.map_or(px, |t| t.data.len()));
         }
         if pack.aorm {
-            let aorm_src = pbr.ao.data.len().min(pbr.roughness.data.len()).min(pbr.metallic.data.len());
-            let aorm_src = if graph.out_height.is_some() { aorm_src.min(pbr.height.data.len()) } else { aorm_src };
+            let aorm_src = [ao_tex, rough_tex, metal_tex, height_tex.filter(|_| graph.out_height.is_some())]
+                .into_iter()
+                .flatten()
+                .map(|t| t.data.len())
+                .min()
+                .unwrap_or(px);
             ensure_len_for_pack(&mut self.cached_aorm, px, aorm_src);
         }
         if has_emissive {
             if pack.emissive {
-                ensure_len_for_pack(&mut self.cached_emissive, px, pbr.emissive.data.len());
+                ensure_len_for_pack(&mut self.cached_emissive, px, emissive_tex.map_or(px, |t| t.data.len()));
             }
         } else {
             self.cached_emissive.clear();
         }
         if has_normal {
             if pack.normal {
-                ensure_len_for_pack(&mut self.cached_normal, px, pbr.normal.data.len());
+                ensure_len_for_pack(&mut self.cached_normal, px, normal_tex.map_or(px, |t| t.data.len()));
             }
         } else {
             self.cached_normal.clear();
         }
 
         if pack.base || pack.aorm || pack.emissive || pack.normal {
+            let inputs = PackInputs {
+                base: base_tex.map(|t| t.data.as_slice()),
+                ao: ao_tex.map(|t| t.data.as_slice()),
+                roughness: rough_tex.map(|t| t.data.as_slice()),
+                metallic: metal_tex.map(|t| t.data.as_slice()),
+                height: if graph.out_height.is_some() { height_tex.map(|t| t.data.as_slice()) } else { None },
+                emissive: emissive_tex.map(|t| t.data.as_slice()),
+                normal: normal_tex.map(|t| t.data.as_slice()),
+            };
             pack_pbr_to_argb(
-                &pbr,
+                px,
+                &inputs,
                 pack,
-                graph.out_height.is_some(),
                 &mut self.cached_base,
                 &mut self.cached_aorm,
                 &mut self.cached_emissive,

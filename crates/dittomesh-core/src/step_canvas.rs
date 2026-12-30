@@ -277,10 +277,75 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
             }
             macro_rules! run_source {
                 ($read_new:expr) => {
-                    if count == 1 {
+                    if is_normal && !is_mask {
+                        if count == 1 {
+                            for texel in t_start..t_end {
+                                let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                                if !(amount > 0.0) {
+                                    continue;
+                                }
+                                let bef = before[texel];
+                                let kept = bef * (1.0 - amount);
+                                let covered = amount + kept;
+                                let into = texel * val_stride + val_offset;
+                                let new = $read_new(texel, 0);
+                                values[into] = if kept > 0.0 {
+                                    (new * amount + values[into] * kept) / covered
+                                } else {
+                                    new
+                                };
+                                after[texel] = after[texel].max(covered);
+                            }
+                        } else if count == 3 {
+                            for texel in t_start..t_end {
+                                let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                                if !(amount > 0.0) {
+                                    continue;
+                                }
+                                let bef = before[texel];
+                                let kept = bef * (1.0 - amount);
+                                let covered = amount + kept;
+                                let into = texel * val_stride + val_offset;
+                                let n0 = $read_new(texel, 0);
+                                let n1 = $read_new(texel, 1);
+                                let n2 = $read_new(texel, 2);
+                                if kept > 0.0 {
+                                    values[into] = (n0 * amount + values[into] * kept) / covered;
+                                    values[into + 1] = (n1 * amount + values[into + 1] * kept) / covered;
+                                    values[into + 2] = (n2 * amount + values[into + 2] * kept) / covered;
+                                } else {
+                                    values[into] = n0;
+                                    values[into + 1] = n1;
+                                    values[into + 2] = n2;
+                                }
+                                after[texel] = after[texel].max(covered);
+                            }
+                        } else {
+                            for texel in t_start..t_end {
+                                let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
+                                if !(amount > 0.0) {
+                                    continue;
+                                }
+                                let bef = before[texel];
+                                let kept = bef * (1.0 - amount);
+                                let covered = amount + kept;
+                                let into = texel * val_stride + val_offset;
+                                if kept > 0.0 {
+                                    for (k, value) in values[into..into + count].iter_mut().enumerate() {
+                                        *value = ($read_new(texel, k) * amount + *value * kept) / covered;
+                                    }
+                                } else {
+                                    for (k, value) in values[into..into + count].iter_mut().enumerate() {
+                                        *value = $read_new(texel, k);
+                                    }
+                                }
+                                after[texel] = after[texel].max(covered);
+                            }
+                        }
+                    } else if count == 1 {
                         for texel in t_start..t_end {
                             let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
-                            if amount.is_nan() || amount <= 0.0 {
+                            if !(amount > 0.0) {
                                 continue;
                             }
                             let bef = before[texel];
@@ -294,7 +359,7 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
                     } else if count == 3 {
                         for texel in t_start..t_end {
                             let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
-                            if amount.is_nan() || amount <= 0.0 {
+                            if !(amount > 0.0) {
                                 continue;
                             }
                             let bef = before[texel];
@@ -309,7 +374,7 @@ unsafe fn lay(slots: &ContentSlots, tile: usize, laid: &[Laid], is_mask: bool) {
                     } else {
                         for texel in t_start..t_end {
                             let amount = amounts_slice[texel * amount_stride + amount_offset] * opacity;
-                            if amount.is_nan() || amount <= 0.0 {
+                            if !(amount > 0.0) {
                                 continue;
                             }
                             let bef = before[texel];

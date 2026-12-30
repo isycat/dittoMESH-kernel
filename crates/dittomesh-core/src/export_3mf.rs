@@ -330,6 +330,9 @@ fn assign_triangle_slot(
     vertex_colors: Option<&[[u8; 3]]>,
     palette: &[[u8; 3]],
 ) -> usize {
+    if palette.len() <= 1 {
+        return 0;
+    }
     if let Some(ts) = texture_sampler {
         vote_triangle_texture_slot(tri_uvs[t].uv, ts.set(tri_uvs[t]), palette)
     } else if let Some(cc) = corner_colors {
@@ -494,7 +497,7 @@ impl<'a> PaintedColors<'a> {
                 &owned_uvs
             }
         };
-        let of_face = crate::dynamesh::paint::face_slots(&mesh.attrs);
+        let of_face = crate::dynamesh::paint::face_slots_cow(&mesh.attrs);
         let plain = sets.len() as u32;
         let set_of = |t: usize| {
             let slot = mesh.geom.tri_to_face.get(t).and_then(|&f| of_face.get(f as usize)).copied().unwrap_or(0);

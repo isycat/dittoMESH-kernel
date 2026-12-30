@@ -327,12 +327,13 @@ pub fn make_torus(major_radius: f32, minor_radius: f32, major_segs: u32, minor_s
     let major = major_segs.max(3) as usize;
     let minor = minor_segs.max(3) as usize;
     let mut verts = Vec::with_capacity(major * minor);
+    let minor_sc: Vec<(f32, f32)> = (0..minor)
+        .map(|j| ((j as f32 / minor as f32) * TAU).sin_cos())
+        .collect();
     for i in 0..major {
         let u = (i as f32 / major as f32) * TAU;
         let (su, cu) = u.sin_cos();
-        for j in 0..minor {
-            let v = (j as f32 / minor as f32) * TAU;
-            let (sv, cv) = v.sin_cos();
+        for &(sv, cv) in &minor_sc {
             let r = major_radius + minor_radius * cv;
             verts.push([r * cu, minor_radius * sv, r * su]);
         }
@@ -416,15 +417,21 @@ pub fn make_uv_sphere(radius: f32, segments: u32, rings: u32) -> Mesh {
     verts.push([0.0, -r, 0.0]);
     uvs.push([0.5, 0.0]);
 
+    let seg_sc: Vec<(f32, f32, f32)> = (0..segs)
+        .map(|si| {
+            let u = si as f32 / segs as f32;
+            let (st, ct) = (u * TAU).sin_cos();
+            (u, st, ct)
+        })
+        .collect();
     for ri in 1..rgs {
         let v = 1.0 - (ri as f32 / rgs as f32);
         let phi = (ri as f32 / rgs as f32) * std::f32::consts::PI;
         let (sp, cp) = phi.sin_cos();
-        for si in 0..segs {
-            let u = si as f32 / segs as f32;
-            let theta = u * TAU;
-            let (st, ct) = theta.sin_cos();
-            verts.push([r * sp * ct, r * cp, r * sp * st]);
+        let r_sp = r * sp;
+        let y = r * cp;
+        for &(u, st, ct) in &seg_sc {
+            verts.push([r_sp * ct, y, r_sp * st]);
             uvs.push([u, v]);
         }
     }
@@ -537,15 +544,18 @@ pub fn make_cone(radius_bottom: f32, radius_top: f32, depth: f32, vertices: u32,
         }
     } else {
         // Cylinder or Frustum
-        for i in 0..segs {
-            let u = i as f32 / segs as f32;
-            let (s, c) = (u * TAU).sin_cos();
+        let ring_sc: Vec<(f32, f32, f32)> = (0..segs)
+            .map(|i| {
+                let u = i as f32 / segs as f32;
+                let (s, c) = (u * TAU).sin_cos();
+                (u, s, c)
+            })
+            .collect();
+        for &(u, s, c) in &ring_sc {
             verts.push([c * rb, -hy, s * rb]);
             uvs.push([u, 0.0]);
         }
-        for i in 0..segs {
-            let u = i as f32 / segs as f32;
-            let (s, c) = (u * TAU).sin_cos();
+        for &(u, s, c) in &ring_sc {
             verts.push([c * rt, hy, s * rt]);
             uvs.push([u, 1.0]);
         }
@@ -607,18 +617,24 @@ pub fn make_capsule(radius: f32, height: f32, segments: u32, hemi_rings: u32) ->
     verts.push([0.0, -half_h - r, 0.0]);
     uvs.push([0.5, 0.0]);
 
-    let mut ring_starts = Vec::new();
+    let seg_sc: Vec<(f32, f32, f32)> = (0..segs)
+        .map(|si| {
+            let u = si as f32 / segs as f32;
+            let (st, ct) = (u * TAU).sin_cos();
+            (u, st, ct)
+        })
+        .collect();
+    let mut ring_starts = Vec::with_capacity(hr * 2);
     // Upper hemisphere rings (1..=hr)
     for ri in 1..=hr {
         let phi = (ri as f32 / hr as f32) * (std::f32::consts::FRAC_PI_2);
         let (sp, cp) = phi.sin_cos();
+        let r_sp = r * sp;
         let y = half_h + r * cp;
         let v = 1.0 - 0.35 * (ri as f32 / hr as f32);
         ring_starts.push(verts.len() as u32);
-        for si in 0..segs {
-            let u = si as f32 / segs as f32;
-            let (st, ct) = (u * TAU).sin_cos();
-            verts.push([r * sp * ct, y, r * sp * st]);
+        for &(u, st, ct) in &seg_sc {
+            verts.push([r_sp * ct, y, r_sp * st]);
             uvs.push([u, v]);
         }
     }
@@ -626,13 +642,12 @@ pub fn make_capsule(radius: f32, height: f32, segments: u32, hemi_rings: u32) ->
     for ri in 0..hr {
         let phi = std::f32::consts::FRAC_PI_2 + (ri as f32 / hr as f32) * std::f32::consts::FRAC_PI_2;
         let (sp, cp) = phi.sin_cos();
+        let r_sp = r * sp;
         let y = -half_h + r * cp;
         let v = 0.35 * (1.0 - ri as f32 / hr as f32);
         ring_starts.push(verts.len() as u32);
-        for si in 0..segs {
-            let u = si as f32 / segs as f32;
-            let (st, ct) = (u * TAU).sin_cos();
-            verts.push([r * sp * ct, y, r * sp * st]);
+        for &(u, st, ct) in &seg_sc {
+            verts.push([r_sp * ct, y, r_sp * st]);
             uvs.push([u, v]);
         }
     }
@@ -759,19 +774,17 @@ fn get_mid(
     radius: f32,
 ) -> u32 {
     let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
-    if let Some(&id) = cache.get(&key) {
-        return id;
-    }
-    let pa = verts[a as usize];
-    let pb = verts[b as usize];
-    let mid = normalize_scaled(
-        [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])],
-        radius,
-    );
-    let id = verts.len() as u32;
-    verts.push(mid);
-    cache.insert(key, id);
-    id
+    *cache.entry(key).or_insert_with(|| {
+        let pa = verts[a as usize];
+        let pb = verts[b as usize];
+        let mid = normalize_scaled(
+            [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.5 * (pa[2] + pb[2])],
+            radius,
+        );
+        let id = verts.len() as u32;
+        verts.push(mid);
+        id
+    })
 }
 
 /// Builds a pole-free **Quad Sphere** (watertight all-quad cube-sphere using Everitt–Nowell equal-area
@@ -802,9 +815,9 @@ pub fn make_quad_sphere(radius: f32, subdivisions: u32) -> Mesh {
     offsets.push(0);
 
     let inv_n = 1.0 / n as f32;
+    let mut grid_vid = vec![0u32; (n + 1) * (n + 1)];
+    let mut grid_uv = vec![[0.0f32; 2]; (n + 1) * (n + 1)];
     for &(nf, rf, uf, u0, v0) in &faces {
-        let mut grid_vid = vec![0u32; (n + 1) * (n + 1)];
-        let mut grid_uv = vec![[0.0f32; 2]; (n + 1) * (n + 1)];
         for iy in 0..=n {
             let fy = iy as f32 * inv_n;
             let ty = fy * 2.0 - 1.0;

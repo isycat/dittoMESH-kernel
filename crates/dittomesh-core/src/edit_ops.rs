@@ -749,7 +749,6 @@ pub fn poke_selected_faces(
     }
     push_undo("Poke Faces", geom, Some(topo), attrs, undo);
     let mut carry = Carry::new(geom, Some(topo), attrs);
-    let (fcx, fcy, fcz, fnx, fny, fnz) = topo.compute_face_centroids_normals(geom);
     let mut ring = Vec::with_capacity(16);
 
     for f in selected {
@@ -758,12 +757,45 @@ pub fn poke_selected_faces(
         if k < 3 {
             continue;
         }
-        let fi = f as usize;
-        let center_v = geom.push_vertex([
-            fcx[fi] + fnx[fi] * offset,
-            fcy[fi] + fny[fi] * offset,
-            fcz[fi] + fnz[fi] * offset,
-        ]);
+        let mut sx = 0.0f32;
+        let mut sy = 0.0f32;
+        let mut sz = 0.0f32;
+        let mut nx = 0.0f32;
+        let mut ny = 0.0f32;
+        let mut nz = 0.0f32;
+        for i in 0..k {
+            let v0 = ring[i] as usize;
+            let x0 = geom.px[v0];
+            let y0 = geom.py[v0];
+            let z0 = geom.pz[v0];
+            sx += x0;
+            sy += y0;
+            sz += z0;
+            if offset != 0.0 {
+                let v1 = ring[if i + 1 < k { i + 1 } else { 0 }] as usize;
+                let x1 = geom.px[v1];
+                let y1 = geom.py[v1];
+                let z1 = geom.pz[v1];
+                nx += (y0 - y1) * (z0 + z1);
+                ny += (z0 - z1) * (x0 + x1);
+                nz += (x0 - x1) * (y0 + y1);
+            }
+        }
+        let inv_k = 1.0 / k as f32;
+        let (cx, cy, cz) = (sx * inv_k, sy * inv_k, sz * inv_k);
+        let center_pos = if offset != 0.0 {
+            let len_sq = nx * nx + ny * ny + nz * nz;
+            let (unx, uny, unz) = if len_sq > 1e-20 {
+                let inv_len = 1.0 / len_sq.sqrt();
+                (nx * inv_len, ny * inv_len, nz * inv_len)
+            } else {
+                (0.0, 1.0, 0.0)
+            };
+            [cx + unx * offset, cy + uny * offset, cz + unz * offset]
+        } else {
+            [cx, cy, cz]
+        };
+        let center_v = geom.push_vertex(center_pos);
         let _ = topo.add_vertex();
         carry.vert_amid(center_v, &ring);
         topo.delete_face(f);

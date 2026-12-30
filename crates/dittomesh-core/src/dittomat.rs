@@ -596,9 +596,37 @@ impl DittoMatEvaluatorEngine {
         }
 
         // 2. Find deepest cached prefix snapshot 0..=layers.len() to skip unchanged lower layers!
+        // When all layers are already in the prefix cache, pack directly without cloning the snapshot.
+        if !layers.is_empty() {
+            let full_pkey = prefix_hashes[layers.len()];
+            if let Some(pre) = self.prefixes.get_mut(&full_pkey) {
+                pre.last_used = now;
+                self.stats.prefix_layers_reused += layers.len() as u64;
+                self.stats.packs_computed += 1;
+                let flags = pack_snapshot_to_outputs(
+                    &pre.snapshot,
+                    size,
+                    sz,
+                    count,
+                    role_indices,
+                    solo_custom_idx,
+                    any_em_layer,
+                    any_height_layer,
+                    out_base,
+                    out_aorm,
+                    out_emissive,
+                    out_normal,
+                    out_openpbr,
+                )?;
+                self.keep_result(
+                    result_key, count, flags, solo_custom_idx >= 0, out_base, out_aorm, out_emissive, out_normal, out_openpbr,
+                );
+                return Ok(flags);
+            }
+        }
         let mut start_layer = 0usize;
         let mut channels = None;
-        for idx in (1..=layers.len()).rev() {
+        for idx in (1..layers.len()).rev() {
             let pkey = prefix_hashes[idx];
             if let Some(pre) = self.prefixes.get_mut(&pkey) {
                 pre.last_used = now;
@@ -697,43 +725,21 @@ impl DittoMatEvaluatorEngine {
 
         // 4. Pack final output textures across 16 cores.
         self.stats.packs_computed += 1;
-        let flags: u32;
-        if solo_custom_idx >= 0 && (solo_custom_idx as usize) < ch.custom.len() {
-            let solo_slice = &ch.custom[solo_custom_idx as usize];
-            let base_ptr = out_base.as_mut_ptr() as usize;
-            parallel_for(count, 4096, |s, e| {
-                let dst = base_ptr as *mut u32;
-                for i in s..e {
-                    let v = solo_slice[i];
-                    unsafe {
-                        *dst.add(i) = pack_rgb(v, v, v);
-                    }
-                }
-            });
-            flags = 0;
-        } else {
-            if out_aorm.len() < count
-                || out_emissive.len() < count
-                || out_normal.len() < count
-                || out_openpbr.len() < count
-            {
-                return Err(format!("Output channel buffer too small for {size}x{size}"));
-            }
-            let packed = pack_pbr_textures_parallel(
-                &ch,
-                sz,
-                0,
-                role_indices,
-                any_em_layer,
-                any_height_layer,
-                out_base,
-                out_aorm,
-                out_emissive,
-                out_normal,
-                out_openpbr,
-            );
-            flags = packed.flags();
-        }
+        let flags = pack_snapshot_to_outputs(
+            &ch,
+            size,
+            sz,
+            count,
+            role_indices,
+            solo_custom_idx,
+            any_em_layer,
+            any_height_layer,
+            out_base,
+            out_aorm,
+            out_emissive,
+            out_normal,
+            out_openpbr,
+        )?;
 
         // 5. Store final packed result in bounded cache for instant unchanged hits.
         self.keep_result(
@@ -926,6 +932,7 @@ fn compute_layer_pattern_into(size: usize, rows: std::ops::Range<usize>, layer: 
     let eval_ref = &eval;
     parallel_for(rows.len(), 16, |y_start, y_end| {
         let dst = out_ptr as *mut f32;
+        let mut row_eval = eval_ref.new_row_scratch();
         for y in y_start..y_end {
             let v = (((rows.start + y) % size) as f32 + MASK_BIAS) * inv;
             // SAFETY: each worker writes disjoint rows `y_start..y_end`, each of length `size`.
@@ -934,7 +941,7 @@ fn compute_layer_pattern_into(size: usize, rows: std::ops::Range<usize>, layer: 
                 row_slice.fill(0.0);
                 continue;
             }
-            let row_eval = eval_ref.prepare_row(v);
+            row_eval.prepare_for(v);
             row_eval.fill_row(size, inv, row_slice);
         }
     });
@@ -1244,6 +1251,59 @@ fn blend_layer_uniform_parallel(
             _ => run_uniform_mode!(0),
         }
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_snapshot_to_outputs(
+    ch: &ChannelSnapshot,
+    size: u32,
+    sz: usize,
+    count: usize,
+    role_indices: [i32; 5],
+    solo_custom_idx: i32,
+    any_em_layer: bool,
+    any_height_layer: bool,
+    out_base: &mut [u32],
+    out_aorm: &mut [u32],
+    out_emissive: &mut [u32],
+    out_normal: &mut [u32],
+    out_openpbr: &mut [u32],
+) -> Result<u32, String> {
+    if solo_custom_idx >= 0 && (solo_custom_idx as usize) < ch.custom.len() {
+        let solo_slice = &ch.custom[solo_custom_idx as usize];
+        let base_ptr = out_base.as_mut_ptr() as usize;
+        parallel_for(count, 4096, |s, e| {
+            let dst = base_ptr as *mut u32;
+            for i in s..e {
+                let v = solo_slice[i];
+                unsafe {
+                    *dst.add(i) = pack_rgb(v, v, v);
+                }
+            }
+        });
+        return Ok(0);
+    }
+    if out_aorm.len() < count
+        || out_emissive.len() < count
+        || out_normal.len() < count
+        || out_openpbr.len() < count
+    {
+        return Err(format!("Output channel buffer too small for {size}x{size}"));
+    }
+    let packed = pack_pbr_textures_parallel(
+        ch,
+        sz,
+        0,
+        role_indices,
+        any_em_layer,
+        any_height_layer,
+        out_base,
+        out_aorm,
+        out_emissive,
+        out_normal,
+        out_openpbr,
+    );
+    Ok(packed.flags())
 }
 
 /// Packs the rows of `ch` except the first and last `halo` ones. Without a halo, the rows are the whole texture, which repeats.
@@ -1578,8 +1638,25 @@ impl LatticeHash {
         })
     }
 
+    fn new_row_scratch(&self) -> LatticeRow {
+        LatticeRow {
+            blended: [0.0f32; MAX_LUT_PERIOD_USIZE + 1],
+            p: self.p,
+            p_pow2: self.p_pow2,
+            p_mask: self.p_mask,
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn prepare_row(&self, y: f32) -> LatticeRow {
+        let mut row = self.new_row_scratch();
+        self.prepare_row_into(y, &mut row);
+        row
+    }
+
+    #[inline(always)]
+    fn prepare_row_into(&self, y: f32, out: &mut LatticeRow) {
         let p = self.p as i32;
         let iy = y.floor() as i32;
         let fy = y - iy as f32;
@@ -1594,17 +1671,10 @@ impl LatticeHash {
         };
         let r0 = &self.vals[y0 * self.p..y0 * self.p + self.p];
         let r1 = &self.vals[y1 * self.p..y1 * self.p + self.p];
-        let mut blended = [0.0f32; MAX_LUT_PERIOD_USIZE + 1];
         for wx in 0..self.p {
-            blended[wx] = r0[wx] * inv_sy + r1[wx] * sy;
+            out.blended[wx] = r0[wx] * inv_sy + r1[wx] * sy;
         }
-        blended[self.p] = blended[0];
-        LatticeRow {
-            blended,
-            p: self.p,
-            p_pow2: self.p_pow2,
-            p_mask: self.p_mask,
-        }
+        out.blended[self.p] = out.blended[0];
     }
 }
 
@@ -1710,8 +1780,25 @@ impl LatticeVoronoi {
         })
     }
 
+    fn new_row_scratch(&self) -> VoronoiRow {
+        VoronoiRow {
+            cells: [[[0.0f32; 2]; MAX_LUT_PERIOD_USIZE + 2]; 3],
+            p: self.p,
+            p_pow2: self.p_pow2,
+            p_mask: self.p_mask,
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn prepare_row(&self, y: f32) -> VoronoiRow {
+        let mut row = self.new_row_scratch();
+        self.prepare_row_into(y, &mut row);
+        row
+    }
+
+    #[inline(always)]
+    fn prepare_row_into(&self, y: f32, out: &mut VoronoiRow) {
         let p = self.p as i32;
         let iy = y.floor() as i32;
         let wrap = |c: i32| {
@@ -1723,23 +1810,17 @@ impl LatticeVoronoi {
         };
         let row_starts = [wrap(iy - 1) * self.p, wrap(iy) * self.p, wrap(iy + 1) * self.p];
         let cys = [(iy - 1) as f32, iy as f32, (iy + 1) as f32];
-        let mut cells = [[[0.0f32; 2]; MAX_LUT_PERIOD_USIZE + 2]; 3];
         for r in 0..3 {
             let src = &self.sites[row_starts[r]..row_starts[r] + self.p];
             let cy = cys[r];
+            let dst_row = &mut out.cells[r];
             for wx in 0..self.p {
                 let [hx, hy] = src[wx];
                 let ry = y - (cy + hy);
-                cells[r][wx + 1] = [hx, ry * ry];
+                dst_row[wx + 1] = [hx, ry * ry];
             }
-            cells[r][0] = cells[r][self.p];
-            cells[r][self.p + 1] = cells[r][1];
-        }
-        VoronoiRow {
-            cells,
-            p: self.p,
-            p_pow2: self.p_pow2,
-            p_mask: self.p_mask,
+            dst_row[0] = dst_row[self.p];
+            dst_row[self.p + 1] = dst_row[1];
         }
     }
 }
@@ -1821,19 +1902,14 @@ impl LayerPatternLut {
         false
     }
 
-    #[inline(always)]
-    fn prepare_row(&self, v: f32) -> LayerPatternRow<'_> {
-        let vy = v * self.sc;
-        let octaves = std::array::from_fn(|oct| {
-            let freq = (1u32 << oct) as f32;
-            self.octaves[oct].as_ref().map(|g| g.prepare_row(vy * freq))
-        });
-        let voronoi_row = self.voronoi_grid.as_ref().map(|g| g.prepare_row(vy));
-        let warp_row = self.warp_grid.as_ref().map(|g| g.prepare_row(v * self.warp_p as f32));
+    fn new_row_scratch(&self) -> LayerPatternRow<'_> {
+        let octaves = std::array::from_fn(|oct| self.octaves[oct].as_ref().map(LatticeHash::new_row_scratch));
+        let voronoi_row = self.voronoi_grid.as_ref().map(LatticeVoronoi::new_row_scratch);
+        let warp_row = self.warp_grid.as_ref().map(LatticeHash::new_row_scratch);
         LayerPatternRow {
             lut: self,
-            v,
-            vy,
+            v: 0.0,
+            vy: 0.0,
             octaves,
             voronoi_row,
             warp_row,
@@ -1842,6 +1918,23 @@ impl LayerPatternLut {
 }
 
 impl<'a> LayerPatternRow<'a> {
+    #[inline(always)]
+    fn prepare_for(&mut self, v: f32) {
+        self.v = v;
+        let vy = v * self.lut.sc;
+        self.vy = vy;
+        for oct in 0..FBM_OCTAVES {
+            if let (Some(g), Some(row)) = (&self.lut.octaves[oct], &mut self.octaves[oct]) {
+                g.prepare_row_into(vy * (1u32 << oct) as f32, row);
+            }
+        }
+        if let (Some(g), Some(row)) = (&self.lut.voronoi_grid, &mut self.voronoi_row) {
+            g.prepare_row_into(vy, row);
+        }
+        if let (Some(g), Some(row)) = (&self.lut.warp_grid, &mut self.warp_row) {
+            g.prepare_row_into(v * self.lut.warp_p as f32, row);
+        }
+    }
     #[inline(always)]
     fn value_noise_oct(&self, x: f32, y: f32, period: i32, oct: usize) -> f32 {
         match &self.octaves[oct] {

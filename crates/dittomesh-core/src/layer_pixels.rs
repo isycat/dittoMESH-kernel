@@ -165,13 +165,16 @@ impl LayerPixels<'_> {
             }
             return;
         }
-        let place = |at: u32, size: u32, own: u32| {
-            let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
-            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
-        };
-        let (y0, y1, fy) = place(y, h, self.height);
+        let y_at = ((y as f32 + 0.5) * (self.height as f32 / h as f32) - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let (y0, y1, fy) = (y_at as usize, (y_at as usize + 1).min(self.height as usize - 1), y_at.fract());
+        let x_scale = self.width as f32 / w as f32;
+        let x_max = (self.width - 1) as f32;
+        let x_last = self.width as usize - 1;
         for (dx, dst) in out[..tw].iter_mut().enumerate() {
-            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let x_at = (((x0 + dx as u32) as f32 + 0.5) * x_scale - 0.5).clamp(0.0, x_max);
+            let ix0 = x_at as usize;
+            let ix1 = (ix0 + 1).min(x_last);
+            let fx = x_at.fract();
             let c00 = self.texel_with(ix0, y0, lut);
             let c10 = self.texel_with(ix1, y0, lut);
             let c01 = self.texel_with(ix0, y1, lut);
@@ -238,13 +241,16 @@ impl LayerPixels<'_> {
             }
             return;
         }
-        let place = |at: u32, size: u32, own: u32| {
-            let at = ((at as f32 + 0.5) * (own as f32 / size as f32) - 0.5).clamp(0.0, (own - 1) as f32);
-            (at as usize, (at as usize + 1).min(own as usize - 1), at.fract())
-        };
-        let (y0, y1, fy) = place(y, h, self.height);
+        let y_at = ((y as f32 + 0.5) * (self.height as f32 / h as f32) - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let (y0, y1, fy) = (y_at as usize, (y_at as usize + 1).min(self.height as usize - 1), y_at.fract());
+        let x_scale = self.width as f32 / w as f32;
+        let x_max = (self.width - 1) as f32;
+        let x_last = self.width as usize - 1;
         for (dx, dst) in out[..tw].iter_mut().enumerate() {
-            let (ix0, ix1, fx) = place(x0 + dx as u32, w, self.width);
+            let x_at = (((x0 + dx as u32) as f32 + 0.5) * x_scale - 0.5).clamp(0.0, x_max);
+            let ix0 = x_at as usize;
+            let ix1 = (ix0 + 1).min(x_last);
+            let fx = x_at.fract();
             let c00 = self.gray_with(ix0, y0, lut);
             let c10 = self.gray_with(ix1, y0, lut);
             let c01 = self.gray_with(ix0, y1, lut);
@@ -263,6 +269,51 @@ fn plane_rows<const N: usize>((w, h): (u32, u32), blank: [f32; N], row_fill: imp
             row_fill(y0 + dy as u32, x0, x1, row);
         }
     })
+}
+
+fn plane_rows_pair<const A: usize, const B: usize>(
+    (w, h): (u32, u32),
+    blank_a: [f32; A],
+    blank_b: [f32; B],
+    row_fill: impl Fn(u32, u32, u32, &mut [[f32; A]], &mut [[f32; B]]) + Sync,
+) -> (TiledTex<A>, TiledTex<B>) {
+    TiledTex::from_tile_pair(w, h, blank_a, blank_b, |[x0, y0, x1, _y1], buf_a, buf_b| {
+        let tw = (x1 - x0) as usize;
+        for (dy, (row_a, row_b)) in buf_a.chunks_exact_mut(tw).zip(buf_b.chunks_exact_mut(tw)).enumerate() {
+            row_fill(y0 + dy as u32, x0, x1, row_a, row_b);
+        }
+    })
+}
+
+#[inline]
+fn write_alpha_slot_row(
+    y: u32,
+    x0: u32,
+    x1: u32,
+    size: (u32, u32),
+    lut: &[f32; 256],
+    before: &TiledTex<4>,
+    coverage: Option<LayerPixels<'_>>,
+    slot: usize,
+    dst: &mut [[f32; 4]],
+) {
+    let tw = (x1 - x0) as usize;
+    let prev = before.data.span(y as usize, x0 as usize, x1 as usize);
+    if let Some(cov) = coverage {
+        let mut cbuf = [0.0f32; 64];
+        cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
+        for dx in 0..tw {
+            let mut alpha = prev[dx];
+            alpha[slot] = cbuf[dx].clamp(0.0, 1.0);
+            dst[dx] = alpha;
+        }
+    } else {
+        for dx in 0..tw {
+            let mut alpha = prev[dx];
+            alpha[slot] = 1.0;
+            dst[dx] = alpha;
+        }
+    }
 }
 
 impl MaterialLayerStack {
@@ -300,14 +351,16 @@ impl MaterialLayerStack {
         let Some(layer) = find_layer_mut(&mut self.layers, layer_id) else { return false };
         let MaterialLayerKind::Paint { channels, paint_alpha } = &mut layer.kind else { return false };
         let channels = std::sync::Arc::make_mut(channels);
-        let gray = |blank| {
-            plane_rows(size, blank, |y, x0, x1, dst| {
+        let before_alpha = &**paint_alpha;
+        let gray_with_alpha = |blank, slot: usize| {
+            plane_rows_pair(size, blank, [0.0; 4], |y, x0, x1, dst, dst_alpha| {
                 let tw = (x1 - x0) as usize;
                 let mut val = [0.0f32; 64];
                 pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
                 for dx in 0..tw {
                     dst[dx] = [val[dx]];
                 }
+                write_alpha_slot_row(y, x0, x1, size, lut, before_alpha, coverage, slot, dst_alpha);
             })
         };
         let color = |blank| {
@@ -330,10 +383,11 @@ impl MaterialLayerStack {
                 }
             })
         };
+        let mut updated_alpha: Option<TiledTex<4>> = None;
         match target {
             LayerPlane::BaseColor => {
                 let opacity = &channels.base_color;
-                channels.base_color = plane_rows(size, PaintChannels::BLANK_BASE_COLOR, |y, x0, x1, dst| {
+                let (base_color, alpha) = plane_rows_pair(size, PaintChannels::BLANK_BASE_COLOR, [0.0; 4], |y, x0, x1, dst, dst_alpha| {
                     let tw = (x1 - x0) as usize;
                     let mut rgb = [[0.0f32; 3]; 64];
                     pixels.read_row_rgb(y, x0, x1, size, lut, &mut rgb[..tw]);
@@ -342,11 +396,14 @@ impl MaterialLayerStack {
                         let [r, g, b] = rgb[dx];
                         dst[dx] = [r, g, b, prev[dx][3]];
                     }
+                    write_alpha_slot_row(y, x0, x1, size, lut, before_alpha, coverage, 0, dst_alpha);
                 });
+                channels.base_color = base_color;
+                updated_alpha = Some(alpha);
             }
             LayerPlane::Metallic => {
                 let opacity = &channels.metallic;
-                channels.metallic = plane_rows(size, PaintChannels::BLANK_METALLIC, |y, x0, x1, dst| {
+                let (metallic, alpha) = plane_rows_pair(size, PaintChannels::BLANK_METALLIC, [0.0; 4], |y, x0, x1, dst, dst_alpha| {
                     let tw = (x1 - x0) as usize;
                     let mut val = [0.0f32; 64];
                     pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
@@ -354,43 +411,55 @@ impl MaterialLayerStack {
                     for dx in 0..tw {
                         dst[dx] = [val[dx], prev[dx][1]];
                     }
+                    write_alpha_slot_row(y, x0, x1, size, lut, before_alpha, coverage, 1, dst_alpha);
                 });
+                channels.metallic = metallic;
+                updated_alpha = Some(alpha);
             }
             LayerPlane::Alpha => {
                 // The opacity stands beside the base color, and how much of it is painted beside the metallic value.
                 let (base, metallic) = (&channels.base_color, &channels.metallic);
-                let opaque = plane_rows(size, PaintChannels::BLANK_BASE_COLOR, |y, x0, x1, dst| {
+                let (opaque, painted) = plane_rows_pair(size, PaintChannels::BLANK_BASE_COLOR, PaintChannels::BLANK_METALLIC, |y, x0, x1, dst_bc, dst_mt| {
                     let tw = (x1 - x0) as usize;
                     let mut val = [0.0f32; 64];
                     pixels.read_row_gray(y, x0, x1, size, lut, &mut val[..tw]);
-                    let prev = base.data.span(y as usize, x0 as usize, x1 as usize);
+                    let prev_bc = base.data.span(y as usize, x0 as usize, x1 as usize);
                     for dx in 0..tw {
-                        let [r, g, b, _] = prev[dx];
-                        dst[dx] = [r, g, b, val[dx]];
+                        let [r, g, b, _] = prev_bc[dx];
+                        dst_bc[dx] = [r, g, b, val[dx]];
                     }
-                });
-                let painted = plane_rows(size, PaintChannels::BLANK_METALLIC, |y, x0, x1, dst| {
-                    let tw = (x1 - x0) as usize;
-                    let prev = metallic.data.span(y as usize, x0 as usize, x1 as usize);
+                    let prev_mt = metallic.data.span(y as usize, x0 as usize, x1 as usize);
                     if let Some(cov) = coverage {
                         let mut cbuf = [0.0f32; 64];
                         cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
                         for dx in 0..tw {
-                            dst[dx] = [prev[dx][0], cbuf[dx].clamp(0.0, 1.0)];
+                            dst_mt[dx] = [prev_mt[dx][0], cbuf[dx].clamp(0.0, 1.0)];
                         }
                     } else {
                         for dx in 0..tw {
-                            dst[dx] = [prev[dx][0], 1.0];
+                            dst_mt[dx] = [prev_mt[dx][0], 1.0];
                         }
                     }
                 });
                 (channels.base_color, channels.metallic) = (opaque, painted);
             }
-            LayerPlane::Roughness => channels.roughness = gray(PaintChannels::BLANK_GRAY),
-            LayerPlane::Height => channels.height = gray(PaintChannels::BLANK_GRAY),
-            LayerPlane::Ao => channels.ao = gray([1.0]),
+            LayerPlane::Roughness => {
+                let (roughness, alpha) = gray_with_alpha(PaintChannels::BLANK_GRAY, 2);
+                channels.roughness = roughness;
+                updated_alpha = Some(alpha);
+            }
+            LayerPlane::Height => {
+                let (height, alpha) = gray_with_alpha(PaintChannels::BLANK_GRAY, 3);
+                channels.height = height;
+                updated_alpha = Some(alpha);
+            }
+            LayerPlane::Ao => {
+                let (ao, alpha) = gray_with_alpha([1.0], 0);
+                channels.ao = ao;
+                updated_alpha = Some(alpha);
+            }
             LayerPlane::Normal => {
-                channels.normal = plane_rows(size, PbrTextureSet::DEFAULT_NORMAL, |y, x0, x1, dst| {
+                let (normal, alpha) = plane_rows_pair(size, PbrTextureSet::DEFAULT_NORMAL, [0.0; 4], |y, x0, x1, dst, dst_alpha| {
                     let tw = (x1 - x0) as usize;
                     let mut rgb = [[0.0f32; 3]; 64];
                     pixels.read_row_rgb(y, x0, x1, size, lut, &mut rgb[..tw]);
@@ -398,7 +467,10 @@ impl MaterialLayerStack {
                         let [r, g, b] = rgb[dx];
                         dst[dx] = [r, g, b, 1.0];
                     }
+                    write_alpha_slot_row(y, x0, x1, size, lut, before_alpha, coverage, 3, dst_alpha);
                 });
+                channels.normal = normal;
+                updated_alpha = Some(alpha);
             }
             LayerPlane::Emissive => channels.emissive = color(PbrTextureSet::DEFAULT_PAINT_EMISSIVE),
             LayerPlane::Custom(name) => {
@@ -407,34 +479,7 @@ impl MaterialLayerStack {
             }
             LayerPlane::Mask => return false,
         }
-        let slot = match target {
-            LayerPlane::BaseColor | LayerPlane::Ao => Some(0),
-            LayerPlane::Metallic => Some(1),
-            LayerPlane::Roughness => Some(2),
-            LayerPlane::Height | LayerPlane::Normal => Some(3),
-            _ => None,
-        };
-        if let Some(slot) = slot {
-            let before = &**paint_alpha;
-            let after = plane_rows(size, [0.0; 4], |y, x0, x1, dst| {
-                let tw = (x1 - x0) as usize;
-                let prev = before.data.span(y as usize, x0 as usize, x1 as usize);
-                if let Some(cov) = coverage {
-                    let mut cbuf = [0.0f32; 64];
-                    cov.read_row_gray(y, x0, x1, size, lut, &mut cbuf[..tw]);
-                    for dx in 0..tw {
-                        let mut alpha = prev[dx];
-                        alpha[slot] = cbuf[dx].clamp(0.0, 1.0);
-                        dst[dx] = alpha;
-                    }
-                } else {
-                    for dx in 0..tw {
-                        let mut alpha = prev[dx];
-                        alpha[slot] = 1.0;
-                        dst[dx] = alpha;
-                    }
-                }
-            });
+        if let Some(after) = updated_alpha {
             *paint_alpha = std::sync::Arc::new(after);
         }
         layer.cache_dirty = true;

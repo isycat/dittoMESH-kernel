@@ -544,6 +544,8 @@ impl AttributeStore {
         for ((domain, _), col) in &mut self.columns {
             if *domain == AttrDomain::Vertex {
                 col.resize(vert_count);
+            } else {
+                break;
             }
         }
     }
@@ -554,6 +556,8 @@ impl AttributeStore {
         for ((domain, _), col) in &mut self.columns {
             if *domain == AttrDomain::Vertex {
                 col.swap_remove(idx);
+            } else {
+                break;
             }
         }
     }
@@ -579,16 +583,34 @@ impl AttributeStore {
         for (&(domain, _), col) in &mut self.columns {
             if domain == AttrDomain::Vertex {
                 col.permute(new_to_old);
+            } else {
+                break;
             }
         }
         let mut new_sel = BitSet::new(new_to_old.len());
         let mut new_hide = BitSet::new(new_to_old.len());
-        for (new_i, &old_i) in new_to_old.iter().enumerate() {
-            if self.vert_select.get(old_i as usize) {
-                new_sel.set(new_i, true);
+        let has_sel = self.vert_select.count_ones() > 0;
+        let has_hide = self.vert_hide.count_ones() > 0;
+        if has_sel && has_hide {
+            for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                if self.vert_select.get(old_i as usize) {
+                    new_sel.set(new_i, true);
+                }
+                if self.vert_hide.get(old_i as usize) {
+                    new_hide.set(new_i, true);
+                }
             }
-            if self.vert_hide.get(old_i as usize) {
-                new_hide.set(new_i, true);
+        } else if has_sel {
+            for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                if self.vert_select.get(old_i as usize) {
+                    new_sel.set(new_i, true);
+                }
+            }
+        } else if has_hide {
+            for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                if self.vert_hide.get(old_i as usize) {
+                    new_hide.set(new_i, true);
+                }
             }
         }
         self.vert_select = new_sel;
@@ -600,13 +622,17 @@ impl AttributeStore {
         for (&(domain, _), col) in &mut self.columns {
             if domain == AttrDomain::Face {
                 col.permute(new_to_old);
+            } else if domain > AttrDomain::Face {
+                break;
             }
         }
         for bits in [&mut self.face_select, &mut self.face_hide] {
             let mut moved = BitSet::new(new_to_old.len());
-            for (new_i, &old_i) in new_to_old.iter().enumerate() {
-                if bits.get(old_i as usize) {
-                    moved.set(new_i, true);
+            if bits.count_ones() > 0 {
+                for (new_i, &old_i) in new_to_old.iter().enumerate() {
+                    if bits.get(old_i as usize) {
+                        moved.set(new_i, true);
+                    }
                 }
             }
             *bits = moved;
@@ -618,6 +644,8 @@ impl AttributeStore {
         for (&(domain, _), col) in &mut self.columns {
             if domain == AttrDomain::Vertex {
                 col.repeat_n(len, count);
+            } else {
+                break;
             }
         }
         repeat_bits(&mut self.vert_select, len, count);
@@ -629,6 +657,8 @@ impl AttributeStore {
         for (&(domain, _), col) in &mut self.columns {
             if domain == AttrDomain::Face {
                 col.repeat_n(len, count);
+            } else if domain > AttrDomain::Face {
+                break;
             }
         }
         repeat_bits(&mut self.face_select, len, count);
@@ -642,9 +672,14 @@ impl AttributeStore {
         for (&(domain, _), col) in &mut self.columns {
             if domain == AttrDomain::Vertex {
                 col.permute_places(to, from);
+            } else {
+                break;
             }
         }
         for bits in [&mut self.vert_select, &mut self.vert_hide] {
+            if bits.count_ones() == 0 {
+                continue;
+            }
             let held: Vec<bool> = from.iter().map(|&v| bits.get(v as usize)).collect();
             for (&v, value) in to.iter().zip(held) {
                 if (v as usize) < bits.len() {

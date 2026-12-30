@@ -261,7 +261,7 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     zlib_decode_with_capacity(data, data.len().saturating_mul(3).min(64 * 1024 * 1024))
 }
 
-fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 { return Err("zlib stream too short".into()); }
     let cmf = data[0];
     let flg = data[1];
@@ -349,7 +349,18 @@ fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>
                 'block: loop {
                     // Fast path: 56+ bits live in `bit_buf`, decoding up to 4 literals (<=40 bits)
                     // or a full fast lit+extra+dist+extra match (<=38 bits) per single refill.
+                    // Capacity is checked once per iteration (`>= 264` spare bytes covers 4 literals or a 258-byte match).
+                    let mut out_len = out.len();
+                    let mut out_cap = out.capacity();
+                    let mut out_ptr = out.as_mut_ptr();
                     while br.byte_pos <= safe_end {
+                        if out_cap - out_len < 264 {
+                            // SAFETY: `out_len` bytes are initialized before growing `out`.
+                            unsafe { out.set_len(out_len); }
+                            out.reserve(4096);
+                            out_cap = out.capacity();
+                            out_ptr = out.as_mut_ptr();
+                        }
                         if br.bit_cnt < 48 {
                             br.fill_fast();
                         }
@@ -362,20 +373,27 @@ fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>
                         br.bit_buf >>= len;
                         br.bit_cnt -= len;
                         if sym < 256 {
-                            out.push(sym as u8);
-                            for _ in 0..3 {
-                                entry = lit_tree.fast[(br.bit_buf & 1023) as usize];
-                                if entry == 0 || (entry >> 5) >= 256 {
-                                    break;
+                            // SAFETY: `out_cap - out_len >= 264` guarantees room for up to 4 literals.
+                            unsafe {
+                                *out_ptr.add(out_len) = sym as u8;
+                                out_len += 1;
+                                for _ in 0..3 {
+                                    entry = lit_tree.fast[(br.bit_buf & 1023) as usize];
+                                    if entry == 0 || (entry >> 5) >= 256 {
+                                        break;
+                                    }
+                                    len = entry & 31;
+                                    br.bit_buf >>= len;
+                                    br.bit_cnt -= len;
+                                    *out_ptr.add(out_len) = (entry >> 5) as u8;
+                                    out_len += 1;
                                 }
-                                len = entry & 31;
-                                br.bit_buf >>= len;
-                                br.bit_cnt -= len;
-                                out.push((entry >> 5) as u8);
                             }
                             continue;
                         }
                         if sym == 256 {
+                            // SAFETY: `out_len` bytes are initialized.
+                            unsafe { out.set_len(out_len); }
                             break 'block;
                         }
                         let li = (sym - 257) as usize;
@@ -407,28 +425,34 @@ fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>
                             }
                             DIST_BASE[di] as usize + br.read_bits(DIST_EXTRA[di])? as usize
                         };
-                        if dist == 0 || dist > out.len() {
+                        if dist == 0 || dist > out_len {
                             return Err("invalid back-reference distance".into());
                         }
-                        if dist >= length {
-                            let start_copy = out.len() - dist;
-                            out.extend_from_within(start_copy..start_copy + length);
-                        } else if dist == 1 {
-                            let b = out[out.len() - 1];
-                            out.resize(out.len() + length, b);
-                        } else {
-                            out.reserve(length);
-                            let base = out.len() - dist;
-                            let mut avail = dist;
-                            let mut rem = length;
-                            while rem > 0 {
-                                let chunk = avail.min(rem);
-                                out.extend_from_within(base..base + chunk);
-                                avail += chunk;
-                                rem -= chunk;
+                        // SAFETY: `length <= 258 <= out_cap - out_len` and `1 <= dist <= out_len`.
+                        unsafe {
+                            if dist >= length {
+                                std::ptr::copy_nonoverlapping(out_ptr.add(out_len - dist), out_ptr.add(out_len), length);
+                            } else if dist == 1 {
+                                let b = *out_ptr.add(out_len - 1);
+                                std::ptr::write_bytes(out_ptr.add(out_len), b, length);
+                            } else {
+                                let base = out_len - dist;
+                                let mut avail = dist;
+                                let mut rem = length;
+                                let mut dst_off = out_len;
+                                while rem > 0 {
+                                    let chunk = avail.min(rem);
+                                    std::ptr::copy_nonoverlapping(out_ptr.add(base), out_ptr.add(dst_off), chunk);
+                                    dst_off += chunk;
+                                    avail += chunk;
+                                    rem -= chunk;
+                                }
                             }
                         }
+                        out_len += length;
                     }
+                    // SAFETY: `out_len` bytes are initialized before falling back to the slow path.
+                    unsafe { out.set_len(out_len); }
 
                     let sym = lit_tree.decode(&mut br)?;
                     if sym < 256 {
@@ -948,7 +972,28 @@ fn encode_exr_sources(
                 match src {
                     ExrChannelSrc::Slice(vals) => {
                         let row = y * wu;
-                        if use_half_float {
+                        if row + wu <= vals.len() {
+                            let row_vals = &vals[row..row + wu];
+                            if use_half_float {
+                                for &v in row_vals {
+                                    block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+                                    pos += 2;
+                                }
+                            } else {
+                                #[cfg(target_endian = "little")]
+                                {
+                                    let byte_len = wu * 4;
+                                    let src_bytes = std::slice::from_raw_parts(row_vals.as_ptr().cast::<u8>(), byte_len);
+                                    block[pos..pos + byte_len].copy_from_slice(src_bytes);
+                                    pos += byte_len;
+                                }
+                                #[cfg(not(target_endian = "little"))]
+                                for &v in row_vals {
+                                    block[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                                    pos += 4;
+                                }
+                            }
+                        } else if use_half_float {
                             for x in 0..wu {
                                 let v = vals.get(row + x).copied().unwrap_or(0.0);
                                 block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
@@ -965,7 +1010,22 @@ fn encode_exr_sources(
                     ExrChannelSrc::Tex2D { data, stride, rows, comp, flip_v } => {
                         let src_y = if flip_v { rows.saturating_sub(1).saturating_sub(y) } else { y };
                         let row = src_y * stride;
-                        if use_half_float {
+                        if row + wu <= data.len() {
+                            let row_data = &data[row..row + wu];
+                            if use_half_float {
+                                let byte_len = wu * 2;
+                                for (dst2, p) in block[pos..pos + byte_len].chunks_exact_mut(2).zip(row_data) {
+                                    dst2.copy_from_slice(&f32_to_f16(p[comp]).to_le_bytes());
+                                }
+                                pos += byte_len;
+                            } else {
+                                let byte_len = wu * 4;
+                                for (dst4, p) in block[pos..pos + byte_len].chunks_exact_mut(4).zip(row_data) {
+                                    dst4.copy_from_slice(&p[comp].to_le_bytes());
+                                }
+                                pos += byte_len;
+                            }
+                        } else if use_half_float {
                             for x in 0..wu {
                                 let v = data.get(row + x).map_or(0.0, |p| p[comp]);
                                 block[pos..pos + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
@@ -1187,6 +1247,13 @@ pub fn decode_exr_channels(bytes: &[u8]) -> Result<(u32, u32, BTreeMap<String, V
                             }
                         }
                         2 => {
+                            #[cfg(target_endian = "little")]
+                            {
+                                let byte_len = wu * 4;
+                                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(dp), dst.cast::<u8>(), byte_len);
+                                dp += byte_len;
+                            }
+                            #[cfg(not(target_endian = "little"))]
                             for x in 0..wu {
                                 *dst.add(x) = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
                                 dp += 4;
@@ -1215,6 +1282,20 @@ pub fn decode_exr_channels(bytes: &[u8]) -> Result<(u32, u32, BTreeMap<String, V
                         }
                     }
                     2 => {
+                        #[cfg(target_endian = "little")]
+                        {
+                            let byte_len = wu * 4;
+                            // SAFETY: `expected_row_bytes` verified `dp + byte_len <= bytes.len()` and `row_base + wu <= out_chs[ci].len()`.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    bytes.as_ptr().add(dp),
+                                    out_chs[ci].as_mut_ptr().add(row_base).cast::<u8>(),
+                                    byte_len,
+                                );
+                            }
+                            dp += byte_len;
+                        }
+                        #[cfg(not(target_endian = "little"))]
                         for x in 0..wu {
                             out_chs[ci][row_base + x] = f32::from_le_bytes(bytes[dp..dp + 4].try_into().unwrap());
                             dp += 4;
@@ -1312,6 +1393,16 @@ pub fn encode_hdr_rgbe(tex: &Tex2D) -> Vec<u8> {
                 *dst.add(base + 1) = 0;
                 *dst.add(base + 2) = 0;
                 *dst.add(base + 3) = 0;
+            } else if max_c.is_finite() {
+                // `max_c >= 1e-32` is a normal positive `f32`, so raw exponent lies in `21..=254`:
+                // `exp = floor(log2(max_c)) + 1 = raw_exp - 126` and `2^(-exp) * 256 = 2^(261 - raw_exp - 127)`.
+                let raw_exp = ((max_c.to_bits() >> 23) & 0xFF) as i32;
+                let exp = raw_exp - 126;
+                let scale = f32::from_bits(((261 - raw_exp) as u32) << 23);
+                *dst.add(base) = (r * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 1) = (g * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 2) = (b * scale).clamp(0.0, 255.0) as u8;
+                *dst.add(base + 3) = (exp + 128).clamp(0, 255) as u8;
             } else {
                 let exp = max_c.log2().floor() as i32 + 1;
                 let scale = 2.0f32.powi(-exp) * 256.0;
@@ -1355,7 +1446,8 @@ pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
     // SAFETY: `[f32; 4]` is Copy; every row `0..h` below writes all `w` pixels before returning.
     unsafe { data.set_len(npix); }
     let mut tex = Tex2D { width: w, height: h, data };
-    let mut scan = vec![[0u8; 4]; w as usize];
+    let wu = w as usize;
+    let mut planes: Option<[Vec<u8>; 4]> = None;
     let exp_lut: [f32; 256] = std::array::from_fn(|e| if e == 0 { 0.0 } else { 2.0f32.powi(e as i32 - 128 - 8) });
     for y in 0..h as usize {
         if pos + 4 > bytes.len() {
@@ -1366,46 +1458,56 @@ pub fn decode_hdr_rgbe(bytes: &[u8]) -> Result<Tex2D, String> {
             && bytes[pos] == 2
             && bytes[pos + 1] == 2
             && (((bytes[pos + 2] as u32) << 8) | bytes[pos + 3] as u32) == w;
+        let row_dst = &mut tex.data[y * wu..(y + 1) * wu];
         if is_new_rle {
             pos += 4;
-            for ch in 0..4 {
+            let planes = planes.get_or_insert_with(|| [vec![0u8; wu], vec![0u8; wu], vec![0u8; wu], vec![0u8; wu]]);
+            for plane in planes.iter_mut() {
                 let mut x = 0usize;
-                while x < w as usize {
+                while x < wu {
                     if pos >= bytes.len() { return Err("truncated HDR RLE stream".into()); }
                     let code = bytes[pos];
                     pos += 1;
                     if code > 128 {
                         let count = (code - 128) as usize;
-                        if pos >= bytes.len() || x + count > w as usize { return Err("invalid HDR RLE run".into()); }
+                        if pos >= bytes.len() || x + count > wu { return Err("invalid HDR RLE run".into()); }
                         let val = bytes[pos];
                         pos += 1;
-                        for k in 0..count { scan[x + k][ch] = val; }
+                        plane[x..x + count].fill(val);
                         x += count;
                     } else {
                         let count = code as usize;
-                        if count == 0 || pos + count > bytes.len() || x + count > w as usize { return Err("invalid HDR RLE literal".into()); }
-                        for k in 0..count { scan[x + k][ch] = bytes[pos + k]; }
+                        if count == 0 || pos + count > bytes.len() || x + count > wu { return Err("invalid HDR RLE literal".into()); }
+                        plane[x..x + count].copy_from_slice(&bytes[pos..pos + count]);
                         pos += count;
                         x += count;
                     }
                 }
             }
+            let [pr, pg, pb, pe] = planes;
+            for x in 0..wu {
+                let e = pe[x];
+                if e == 0 {
+                    row_dst[x] = [0.0, 0.0, 0.0, 1.0];
+                } else {
+                    let f = exp_lut[e as usize];
+                    row_dst[x] = [(pr[x] as f32 + 0.5) * f, (pg[x] as f32 + 0.5) * f, (pb[x] as f32 + 0.5) * f, 1.0];
+                }
+            }
         } else {
-            if pos + (w as usize) * 4 > bytes.len() {
+            let row_bytes = wu * 4;
+            if pos + row_bytes > bytes.len() {
                 return Err("truncated uncompressed Radiance HDR scanline".into());
             }
-            for x in 0..w as usize {
-                scan[x] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
-                pos += 4;
-            }
-        }
-        let row_base = y * w as usize;
-        for (x, b) in scan.iter().enumerate() {
-            if b[3] == 0 {
-                tex.data[row_base + x] = [0.0, 0.0, 0.0, 1.0];
-            } else {
-                let f = exp_lut[b[3] as usize];
-                tex.data[row_base + x] = [(b[0] as f32 + 0.5) * f, (b[1] as f32 + 0.5) * f, (b[2] as f32 + 0.5) * f, 1.0];
+            let src = &bytes[pos..pos + row_bytes];
+            pos += row_bytes;
+            for (dst, b) in row_dst.iter_mut().zip(src.chunks_exact(4)) {
+                if b[3] == 0 {
+                    *dst = [0.0, 0.0, 0.0, 1.0];
+                } else {
+                    let f = exp_lut[b[3] as usize];
+                    *dst = [(b[0] as f32 + 0.5) * f, (b[1] as f32 + 0.5) * f, (b[2] as f32 + 0.5) * f, 1.0];
+                }
             }
         }
     }

@@ -997,8 +997,19 @@ impl HalfEdgeMesh {
     /// into `geom.tri_indices` and `geom.tri_to_face`.
     pub fn extract_triangles(&self, geom: &mut GeometryStore) {
         let slots = self.total_face_slots();
-        let needs_face_normals = self.face_vert_count.iter().any(|&k| k > 3);
-        if !needs_face_normals && slots > 0 && self.face_alive.count_ones() == slots && self.face_vert_count.iter().all(|&k| k == 3) {
+        let mut needs_face_normals = false;
+        let mut all_tris = true;
+        for &k in &self.face_vert_count {
+            if k > 3 {
+                needs_face_normals = true;
+                all_tris = false;
+                break;
+            }
+            if k != 3 {
+                all_tris = false;
+            }
+        }
+        if all_tris && slots > 0 && self.face_alive.count_ones() == slots {
             let tri_len = slots * 3;
             let mut tri_indices = uninit_vec::<u32>(tri_len);
             let mut tri_to_face = uninit_vec::<u32>(slots);
@@ -1009,6 +1020,9 @@ impl HalfEdgeMesh {
             let hn = &self.he_next;
             let valid = std::sync::atomic::AtomicBool::new(true);
             parallel_for(slots, 8192, |s, e| unsafe {
+                if !valid.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
                 let ti = ti_p as *mut u32;
                 let tf = tf_p as *mut u32;
                 for fi in s..e {

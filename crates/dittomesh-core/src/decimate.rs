@@ -289,18 +289,19 @@ pub fn decimate_qem(
         }
     }
     if has_outline {
-        for (corner, &u) in indices.iter().enumerate() {
-            let v = indices[if corner % 3 == 2 { corner - 2 } else { corner + 1 }];
-            if !is_boundary[u as usize] || !is_boundary[v as usize] {
-                continue;
-            }
-            let key = ((u.min(v) as u64) << 32) | u.max(v) as u64;
-            let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
-            while edge_keys[slot] != key {
-                slot = (slot + 1) & mask;
-            }
-            if edge_counts[slot] == 1 {
-                hold(&mut quadrics, corner / 3, u as usize, v as usize);
+        for (tri_idx, tri) in indices.chunks_exact(3).enumerate() {
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                if !is_boundary[u as usize] || !is_boundary[v as usize] {
+                    continue;
+                }
+                let key = ((u.min(v) as u64) << 32) | u.max(v) as u64;
+                let mut slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize) & mask;
+                while edge_keys[slot] != key {
+                    slot = (slot + 1) & mask;
+                }
+                if edge_counts[slot] == 1 {
+                    hold(&mut quadrics, tri_idx, u as usize, v as usize);
+                }
             }
         }
     }

@@ -180,7 +180,9 @@ impl PackedPbrMaps {
                     lut[(bpx & 0xFF) as usize],
                     1.0,
                 ];
-                if has_aorm {
+            }
+            if has_aorm {
+                for i in beg..end {
                     let apx = aorm_src[i];
                     let a = byte(apx >> 16);
                     let r = byte(apx >> 8);
@@ -190,24 +192,29 @@ impl PackedPbrMaps {
                     *d_rgh.add(i) = [r, r, r, 1.0];
                     *d_met.add(i) = [m, m, m, 1.0];
                     *d_hgt.add(i) = [h, h, h, 1.0];
-                } else {
-                    *d_ao.add(i) = [1.0, 1.0, 1.0, 1.0];
-                    *d_rgh.add(i) = [0.5, 0.5, 0.5, 1.0];
-                    *d_met.add(i) = [0.0, 0.0, 0.0, 1.0];
-                    *d_hgt.add(i) = [0.5, 0.5, 0.5, 1.0];
                 }
-                if has_emis {
+            } else {
+                let len = end - beg;
+                std::slice::from_raw_parts_mut(d_ao.add(beg), len).fill([1.0, 1.0, 1.0, 1.0]);
+                std::slice::from_raw_parts_mut(d_rgh.add(beg), len).fill([0.5, 0.5, 0.5, 1.0]);
+                std::slice::from_raw_parts_mut(d_met.add(beg), len).fill([0.0, 0.0, 0.0, 1.0]);
+                std::slice::from_raw_parts_mut(d_hgt.add(beg), len).fill([0.5, 0.5, 0.5, 1.0]);
+            }
+            if has_emis {
+                for i in beg..end {
                     let epx = emis_src[i];
                     *d_ems.add(i) = [byte(epx >> 16) * glow, byte(epx >> 8) * glow, byte(epx) * glow, 1.0];
-                } else {
-                    *d_ems.add(i) = PbrTextureSet::DEFAULT_EMISSIVE;
                 }
-                if has_norm {
+            } else {
+                std::slice::from_raw_parts_mut(d_ems.add(beg), end - beg).fill(PbrTextureSet::DEFAULT_EMISSIVE);
+            }
+            if has_norm {
+                for i in beg..end {
                     let npx = norm_src[i];
                     *d_nrm.add(i) = [byte(npx >> 16), byte(npx >> 8), byte(npx), 1.0];
-                } else {
-                    *d_nrm.add(i) = PbrTextureSet::DEFAULT_NORMAL;
                 }
+            } else {
+                std::slice::from_raw_parts_mut(d_nrm.add(beg), end - beg).fill(PbrTextureSet::DEFAULT_NORMAL);
             }
         });
         PbrTextureSet {
@@ -223,9 +230,15 @@ impl PackedPbrMaps {
     }
 
     #[inline]
-    fn base_with(&self, lut: &[f32; 256], i: usize) -> [f32; 4] {
+    fn base3_with(&self, lut: &[f32; 256], i: usize) -> [f32; 3] {
         let px = self.base[i];
-        [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize], 1.0]
+        [lut[(px >> 16 & 0xFF) as usize], lut[(px >> 8 & 0xFF) as usize], lut[(px & 0xFF) as usize]]
+    }
+
+    #[inline]
+    fn base_with(&self, lut: &[f32; 256], i: usize) -> [f32; 4] {
+        let [r, g, b] = self.base3_with(lut, i);
+        [r, g, b, 1.0]
     }
 
     /// AO, roughness, metallic and height.
@@ -235,16 +248,28 @@ impl PackedPbrMaps {
     }
 
     #[inline]
-    fn emissive_at(&self, i: usize) -> [f32; 4] {
-        self.emissive.get(i).map_or(PbrTextureSet::DEFAULT_EMISSIVE, |px| {
+    fn emissive3_at(&self, i: usize) -> [f32; 3] {
+        self.emissive.get(i).map_or([0.0, 0.0, 0.0], |px| {
             let lit = |shift: u32| byte(px >> shift) * self.glow;
-            [lit(16), lit(8), lit(0), 1.0]
+            [lit(16), lit(8), lit(0)]
         })
     }
 
     #[inline]
+    fn emissive_at(&self, i: usize) -> [f32; 4] {
+        let [r, g, b] = self.emissive3_at(i);
+        [r, g, b, 1.0]
+    }
+
+    #[inline]
+    fn normal3_at(&self, i: usize) -> [f32; 3] {
+        self.normal.get(i).map_or([0.5, 0.5, 1.0], |px| [byte(px >> 16), byte(px >> 8), byte(*px)])
+    }
+
+    #[inline]
     fn normal_at(&self, i: usize) -> [f32; 4] {
-        self.normal.get(i).map_or(PbrTextureSet::DEFAULT_NORMAL, |px| [byte(px >> 16), byte(px >> 8), byte(*px), 1.0])
+        let [x, y, z] = self.normal3_at(i);
+        [x, y, z, 1.0]
     }
 
     /// The normal, bilinear and wrapping. Straight up without a normal map.
@@ -320,11 +345,24 @@ impl PackedPbrMaps {
             ];
         }
         let taps = [upper + left, upper + right, lower + left, lower + right];
+        let [br, bg, bb] = bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty);
+        let em = if self.emissive.is_empty() {
+            PbrTextureSet::DEFAULT_EMISSIVE
+        } else {
+            let [er, eg, eb] = bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty);
+            [er, eg, eb, 1.0]
+        };
+        let nrm = if self.normal.is_empty() {
+            PbrTextureSet::DEFAULT_NORMAL
+        } else {
+            let [nx, ny, nz] = bilinear3(taps.map(|i| self.normal3_at(i)), tx, ty);
+            [nx, ny, nz, 1.0]
+        };
         [
-            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
+            [br, bg, bb, 1.0],
             if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
-            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
-            if self.normal.is_empty() { PbrTextureSet::DEFAULT_NORMAL } else { bilinear(taps.map(|i| self.normal_at(i)), tx, ty) },
+            em,
+            nrm,
         ]
     }
 
@@ -349,10 +387,10 @@ impl PackedPbrMaps {
         let exact = tx == 0.0 && ty == 0.0;
         let taps = [upper + left, upper + right, lower + left, lower + right];
         if (channels & FILL_BASE) != 0 {
-            let [r, g, b, _] = if exact {
-                self.base_with(lut, taps[0])
+            let [r, g, b] = if exact {
+                self.base3_with(lut, taps[0])
             } else {
-                bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty)
+                bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty)
             };
             out[0][s] += r * weight;
             out[1][s] += g * weight;
@@ -371,25 +409,23 @@ impl PackedPbrMaps {
             if (channels & FILL_METALLIC) != 0 { out[5][s] += met * weight; }
             if (channels & FILL_HEIGHT) != 0 { out[6][s] += h * weight; }
         }
-        if (channels & FILL_EMISSIVE) != 0 {
-            let [er, eg, eb, _] = if self.emissive.is_empty() {
-                self.emissive_at(0)
-            } else if exact {
-                self.emissive_at(taps[0])
+        if (channels & FILL_EMISSIVE) != 0 && !self.emissive.is_empty() {
+            let [er, eg, eb] = if exact {
+                self.emissive3_at(taps[0])
             } else {
-                bilinear(taps.map(|i| self.emissive_at(i)), tx, ty)
+                bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty)
             };
             out[7][s] += er * weight;
             out[8][s] += eg * weight;
             out[9][s] += eb * weight;
         }
         if let Some(nrm) = normal {
-            let [nx, ny, nz, _] = if self.normal.is_empty() {
-                PbrTextureSet::DEFAULT_NORMAL
+            let [nx, ny, nz] = if self.normal.is_empty() {
+                [0.5, 0.5, 1.0]
             } else if exact {
-                self.normal_at(taps[0])
+                self.normal3_at(taps[0])
             } else {
-                bilinear(taps.map(|i| self.normal_at(i)), tx, ty)
+                bilinear3(taps.map(|i| self.normal3_at(i)), tx, ty)
             };
             nrm[0][s] += nx * weight;
             nrm[1][s] += ny * weight;
@@ -410,11 +446,94 @@ impl PackedPbrMaps {
             return [self.base_with(lut, i), self.aorm_at(i), self.emissive_at(i)];
         }
         let taps = [upper + left, upper + right, lower + left, lower + right];
+        let [br, bg, bb] = bilinear3(taps.map(|i| self.base3_with(lut, i)), tx, ty);
+        let em = if self.emissive.is_empty() {
+            PbrTextureSet::DEFAULT_EMISSIVE
+        } else {
+            let [er, eg, eb] = bilinear3(taps.map(|i| self.emissive3_at(i)), tx, ty);
+            [er, eg, eb, 1.0]
+        };
         [
-            bilinear(taps.map(|i| self.base_with(lut, i)), tx, ty),
+            [br, bg, bb, 1.0],
             if self.aorm.is_empty() { self.aorm_at(0) } else { bilinear(taps.map(|i| self.aorm_at(i)), tx, ty) },
-            if self.emissive.is_empty() { self.emissive_at(0) } else { bilinear(taps.map(|i| self.emissive_at(i)), tx, ty) },
+            em,
         ]
+    }
+
+    /// Decodes a contiguous 1:1 row slice directly without UV coordinate generation or gather indices.
+    fn decode_contiguous_row(
+        &self,
+        row_off: usize,
+        len: usize,
+        channels: u8,
+        out: &mut [&mut Lane; 10],
+        normal: Option<[&mut Lane; 3]>,
+    ) {
+        let n = len.min(SPAN);
+        let [r, g, b, ao, roughness, metallic, height, er, eg, eb] = out;
+        if (channels & FILL_BASE) != 0 {
+            let lut = srgb_to_linear();
+            let src = &self.base[row_off..row_off + n];
+            for s in 0..n {
+                let px = src[s];
+                r[s] = lut[(px >> 16 & 0xFF) as usize];
+                g[s] = lut[(px >> 8 & 0xFF) as usize];
+                b[s] = lut[(px & 0xFF) as usize];
+            }
+        }
+        if (channels & FILL_AORM_ALL) != 0 {
+            if self.aorm.is_empty() {
+                let [a0, r0, m0, h0] = self.aorm_at(0);
+                if (channels & FILL_AO) != 0 { ao[..n].fill(a0); }
+                if (channels & FILL_ROUGHNESS) != 0 { roughness[..n].fill(r0); }
+                if (channels & FILL_METALLIC) != 0 { metallic[..n].fill(m0); }
+                if (channels & FILL_HEIGHT) != 0 { height[..n].fill(h0); }
+            } else {
+                let src = &self.aorm[row_off..row_off + n];
+                if (channels & FILL_AORM_ALL) == FILL_AORM_ALL {
+                    for s in 0..n {
+                        let px = src[s];
+                        ao[s] = byte(px >> 16);
+                        roughness[s] = byte(px >> 8);
+                        metallic[s] = byte(px);
+                        height[s] = byte(px >> 24);
+                    }
+                } else {
+                    for s in 0..n {
+                        let px = src[s];
+                        if (channels & FILL_AO) != 0 { ao[s] = byte(px >> 16); }
+                        if (channels & FILL_ROUGHNESS) != 0 { roughness[s] = byte(px >> 8); }
+                        if (channels & FILL_METALLIC) != 0 { metallic[s] = byte(px); }
+                        if (channels & FILL_HEIGHT) != 0 { height[s] = byte(px >> 24); }
+                    }
+                }
+            }
+        }
+        if (channels & FILL_EMISSIVE) != 0 {
+            if self.emissive.is_empty() {
+                [er, eg, eb].into_iter().zip(self.emissive_at(0)).for_each(|(lane, value)| lane[..n].fill(value));
+            } else {
+                let glow = self.glow;
+                let src = &self.emissive[row_off..row_off + n];
+                for s in 0..n {
+                    let px = src[s];
+                    er[s] = byte(px >> 16) * glow;
+                    eg[s] = byte(px >> 8) * glow;
+                    eb[s] = byte(px) * glow;
+                }
+            }
+        }
+        if (channels & FILL_NORMAL) != 0 && !self.normal.is_empty() {
+            if let Some([nx, ny, nz]) = normal {
+                let src = &self.normal[row_off..row_off + n];
+                for s in 0..n {
+                    let px = src[s];
+                    nx[s] = byte(px >> 16);
+                    ny[s] = byte(px >> 8);
+                    nz[s] = byte(px);
+                }
+            }
+        }
     }
 
     /// [`Self::sample_wrap`] for a run of texels, with the same results (including normals when present).
@@ -728,7 +847,11 @@ fn even_glow(mut map: Vec<u32>) -> (Vec<u32>, f32) {
     let lit = map.iter().filter(|&px| px & 0x00FF_FFFF != 0);
     let Some(strongest) = lit.map(|px| glow_of(px >> 24)).reduce(f32::max) else { return (Vec::new(), 1.0) };
     if strongest > 1.0 {
-        map.iter_mut().for_each(|px| *px = dimmed(*px, glow_of(*px >> 24) / strongest));
+        for px in &mut map {
+            if (*px & 0x00FF_FFFF) != 0 {
+                *px = dimmed(*px, glow_of(*px >> 24) / strongest);
+            }
+        }
     }
     (map, strongest)
 }
@@ -819,6 +942,15 @@ fn near_edge(coordinate: f32, edge_blend: f32) -> bool {
 
 #[inline]
 fn bilinear([c00, c10, c01, c11]: [[f32; 4]; 4], tx: f32, ty: f32) -> [f32; 4] {
+    std::array::from_fn(|k| {
+        let a = c00[k] + (c10[k] - c00[k]) * tx;
+        let b = c01[k] + (c11[k] - c01[k]) * tx;
+        a + (b - a) * ty
+    })
+}
+
+#[inline]
+fn bilinear3([c00, c10, c01, c11]: [[f32; 3]; 4], tx: f32, ty: f32) -> [f32; 3] {
     std::array::from_fn(|k| {
         let a = c00[k] + (c10[k] - c00[k]) * tx;
         let b = c01[k] + (c11[k] - c01[k]) * tx;
@@ -1131,6 +1263,30 @@ impl FillSampler<'_> {
         let (mut u, mut v) = ([0.0; SPAN], [0.0; SPAN]);
         let mut const_v: Option<f32> = None;
         if place.projection == ProjectionMode::Uv {
+            // Bit-exact 1:1 contiguous fast path for unrotated, unit-tiled, power-of-two UV fills.
+            if edge_blend <= 1e-4
+                && place.rotation == (0.0, 1.0)
+                && place.tiling == 1.0
+                && place.offset == [0.0, 0.0]
+                && tw == maps.width as usize
+                && th == maps.height as usize
+                && tw.is_power_of_two()
+                && th.is_power_of_two()
+            {
+                let tile_x = x0 & (tw - 1);
+                if tile_x + len <= tw {
+                    let has_normal = (channels & FILL_NORMAL) != 0 && !maps.normal.is_empty();
+                    maps.decode_contiguous_row(tile_y * tw + tile_x, len, channels, &mut out, has_normal.then_some(normal));
+                    if (channels & FILL_EMISSIVE) != 0 {
+                        for (lane, glow) in out[7..].iter_mut().zip(self.emissive) {
+                            if glow != 0.0 {
+                                lane[..len].iter_mut().for_each(|value| *value += glow);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
             let inv_tw = 1.0 / tw as f32;
             let cv = (tile_y as f32 + 0.5) * (1.0 / th as f32);
             let (sin, cos) = place.rotation;
@@ -1139,19 +1295,21 @@ impl FillSampler<'_> {
                 const_v = Some(v_tr);
                 let scale_u = cos * place.tiling;
                 let base_u = 0.5 + place.offset[0];
+                let need_v = edge_blend > 1e-4;
                 if tw.is_power_of_two() {
                     let mask = tw - 1;
                     for s in 0..len {
                         let cu = (((x0 + s) & mask) as f32 + 0.5) * inv_tw - 0.5;
                         u[s] = cu * scale_u + base_u;
-                        v[s] = v_tr;
                     }
                 } else {
                     for s in 0..len {
                         let cu = (((x0 + s) % tw) as f32 + 0.5) * inv_tw - 0.5;
                         u[s] = cu * scale_u + base_u;
-                        v[s] = v_tr;
                     }
+                }
+                if need_v {
+                    v[..len].fill(v_tr);
                 }
             } else {
                 if tw.is_power_of_two() {

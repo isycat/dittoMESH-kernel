@@ -391,14 +391,19 @@ impl Carry {
             return;
         }
         let skin = blended_skin(self, attrs);
-        for ((domain, _), column) in &mut attrs.columns {
-            if *domain == AttrDomain::Vertex {
-                *column = gather(column, self.verts.len(), |v, parts| match self.verts[v] {
-                    NONE => {}
-                    code if code & BLEND != 0 => parts.extend_from_slice(self.blend(code)),
-                    old => parts.push((old, 1.0)),
-                });
+        let has_skin = skin.is_some();
+        for ((domain, name), column) in &mut attrs.columns {
+            if *domain != AttrDomain::Vertex {
+                break;
             }
+            if has_skin && (name == semantic::SKIN_INDICES4 || name == semantic::SKIN_WEIGHTS4) {
+                continue;
+            }
+            *column = gather(column, self.verts.len(), |v, parts| match self.verts[v] {
+                NONE => {}
+                code if code & BLEND != 0 => parts.extend_from_slice(self.blend(code)),
+                old => parts.push((old, 1.0)),
+            });
         }
         if let Some((bones, weights)) = skin {
             attrs.set_column(AttrDomain::Vertex, semantic::SKIN_INDICES4, AttrColumn::U16x4(bones));
@@ -446,9 +451,11 @@ impl Carry {
             }
         }
         let mut from = vec![NONE; topo.total_edge_slots()];
+        let check_new = !by_new.is_empty();
         for e in topo.edge_alive.iter_ones() {
             let (a, b) = (topo.edge_v0[e as usize], topo.edge_v1[e as usize]);
-            let found = by_new.get(&pair(a, b)).or_else(|| self.old_line(a, b).and_then(|line| by_old.get(&line)));
+            let found = if check_new { by_new.get(&pair(a, b)) } else { None }
+                .or_else(|| self.old_line(a, b).and_then(|line| by_old.get(&line)));
             if let Some(&slot) = found {
                 from[e as usize] = slot;
             }
@@ -734,6 +741,9 @@ impl OldEdges {
         }
         let [select, seam, sharp] = self.flags;
         for (into, old) in [(&mut attrs.edge_select, select), (&mut attrs.edge_seam, seam), (&mut attrs.edge_sharp, sharp)] {
+            if old.count_ones() == 0 {
+                continue;
+            }
             for (e, &slot) in from.iter().enumerate() {
                 if slot != NONE && old.get(slot as usize) {
                     into.set(e, true);
@@ -850,7 +860,21 @@ fn gather(column: &AttrColumn, len: usize, parts: impl Fn(usize, &mut Weights) +
         (sum / total).max(low).min(high)
     }
     fn numbers<const N: usize>(old: &[[f32; N]], list: &[(u32, f32)]) -> [f32; N] {
-        std::array::from_fn(|n| number(|from| old[from as usize][n], list))
+        let mut sum = [0.0f32; N];
+        let mut low = [f32::INFINITY; N];
+        let mut high = [f32::NEG_INFINITY; N];
+        let mut total = 0.0f32;
+        for &(from, weight) in list {
+            let v = old[from as usize];
+            total += weight;
+            for k in 0..N {
+                let x = v[k];
+                sum[k] += x * weight;
+                low[k] = low[k].min(x);
+                high[k] = high[k].max(x);
+            }
+        }
+        std::array::from_fn(|k| (sum[k] / total).max(low[k]).min(high[k]))
     }
     fn strongest<T: Copy>(old: &[T], list: &[(u32, f32)]) -> T {
         let mut best = list[0];

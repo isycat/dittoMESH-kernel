@@ -90,20 +90,29 @@ impl Accessors<'_> {
             }
         };
         let part = |value: f32| if fraction { (value * scale).max(-1.0) } else { value };
-        let mut out: Vec<f32> = Vec::with_capacity(count * components);
-        if kind == 5126 && step == components * 4 {
-            let total = count * components;
-            #[cfg(target_endian = "little")]
-            {
-                // SAFETY: `out` has capacity `total`, `bytes` has at least `total * 4` bytes, and `f32` is little-endian.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), total * 4);
-                    out.set_len(total);
+        let total = count * components;
+        let mut out: Vec<f32> = Vec::with_capacity(total);
+        if step == components * size {
+            match kind {
+                5126 => {
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: `out` has capacity `total`, `bytes` has at least `total * 4` bytes, and `f32` is little-endian.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), total * 4);
+                            out.set_len(total);
+                        }
+                    }
+                    #[cfg(not(target_endian = "little"))]
+                    for b in bytes[..total * 4].chunks_exact(4) {
+                        out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    }
                 }
-            }
-            #[cfg(not(target_endian = "little"))]
-            for b in bytes[..total * 4].chunks_exact(4) {
-                out.push(f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                5120 => out.extend(bytes[..total].iter().map(|&b| part(f32::from(b as i8)))),
+                5121 => out.extend(bytes[..total].iter().map(|&b| part(f32::from(b)))),
+                5122 => out.extend(bytes[..total * 2].chunks_exact(2).map(|b| part(f32::from(i16::from_le_bytes([b[0], b[1]]))))),
+                5123 => out.extend(bytes[..total * 2].chunks_exact(2).map(|b| part(f32::from(u16::from_le_bytes([b[0], b[1]]))))),
+                _ => out.extend(bytes[..total * 4].chunks_exact(4).map(|b| part(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32))),
             }
             return Ok(out);
         }

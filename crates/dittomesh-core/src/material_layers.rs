@@ -777,8 +777,17 @@ impl LayerFilter {
             }
             Self::Hsl { lightness, .. } => lane.iter_mut().for_each(|v| *v = (*v + lightness).clamp(0.0, 1.0)),
             Self::PerceptiveHsl { lightness, .. } => {
-                let (mut green, mut blue) = (lane.to_vec(), lane.to_vec());
-                shift_oklab([lane, &mut green, &mut blue], 0.0, 0.0, *lightness);
+                if lane.len() <= 64 {
+                    let mut green = [0.0f32; 64];
+                    let mut blue = [0.0f32; 64];
+                    let n = lane.len();
+                    green[..n].copy_from_slice(lane);
+                    blue[..n].copy_from_slice(lane);
+                    shift_oklab([lane, &mut green[..n], &mut blue[..n]], 0.0, 0.0, *lightness);
+                } else {
+                    let (mut green, mut blue) = (lane.to_vec(), lane.to_vec());
+                    shift_oklab([lane, &mut green, &mut blue], 0.0, 0.0, *lightness);
+                }
             }
             Self::Invert => lane.iter_mut().for_each(|v| *v = 1.0 - *v),
             _ => unreachable!("see runs_on_lanes"),
@@ -2775,7 +2784,7 @@ impl MaterialLayerStack {
             return [0, 0, 0, 0];
         }
         let mut images = Images { base: Some(out_base), aorm: Some(out_aorm), normal: out_normal, emissive: out_emissive };
-        texture_pack::pack(&self.composite, (w, h), &[[x0, y0, x1, y1]], &mut images, true);
+        texture_pack::pack_direct(&self.composite, (w, h), &[[x0, y0, x1, y1]], &mut images, true);
         [x0, h - y1, x1 - x0, y1 - y0]
     }
 
@@ -2817,7 +2826,7 @@ impl MaterialLayerStack {
         self.last_eval_tiles.clear();
         if full_repack {
             self.eval_rects_scratch = rects;
-            texture_pack::pack(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
+            texture_pack::pack_direct(&self.composite, (w, h), &[[0, 0, w, h]], &mut images, false);
             out_rects[0] = [0, 0, w, h];
             return (1, PACK_CH_ALL);
         }
@@ -3936,7 +3945,8 @@ impl MaterialLayerStack {
         let tx1 = (x1 - 1) >> 6;
         let ty0 = y0 >> 6;
         let ty1 = (y1 - 1) >> 6;
-        let mut painted = 0u32;
+        let mut hit_tiles: Vec<(usize, u32, u32, u32, u32)> =
+            Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
         for ty in ty0..=ty1 {
             let ly0 = y0.max(ty << 6);
             let ly1 = y1.min((ty + 1) << 6);
@@ -3949,13 +3959,27 @@ impl MaterialLayerStack {
                 if near_x * near_x + near_y2 > 1.0 {
                     continue;
                 }
-                let slot = ty as usize * tcols + tx as usize;
-                let tile = ctex.tile_mut(slot);
+                hit_tiles.push((ty as usize * tcols + tx as usize, lx0, lx1, ly0, ly1));
+            }
+        }
+        let ctex_slots = ctex.slots();
+        let painted_atomic = std::sync::atomic::AtomicU32::new(0);
+        let run_tiles = |beg: usize, end: usize| {
+            let mut local_painted = 0u32;
+            for &(slot, lx0, lx1, ly0, ly1) in &hit_tiles[beg..end] {
+                // SAFETY: each entry in `hit_tiles` has a distinct `slot`, and `ctex` outlives the loop.
+                let tile = unsafe { &mut *ctex_slots.write(slot) };
                 for py in ly0..ly1 {
                     let dy = (py as f32 + 0.5 - cy) * inv_ry;
                     let dy2 = dy * dy;
+                    if dy2 > 1.0 {
+                        continue;
+                    }
+                    let span = (1.0 - dy2).sqrt() * rx;
+                    let row_x0 = ((cx - span).floor() as i32 - 1).max(lx0 as i32) as u32;
+                    let row_x1 = ((cx + span).ceil() as i32 + 1).min(lx1 as i32) as u32;
                     let row_off = ((py & 63) << 6) as usize;
-                    for px in lx0..lx1 {
+                    for px in row_x0..row_x1 {
                         let dx = (px as f32 + 0.5 - cx) * inv_rx;
                         let d2 = dx * dx + dy2;
                         if d2 > 1.0 {
@@ -3981,11 +4005,20 @@ impl MaterialLayerStack {
                             }
                             c[3] = new_a;
                         }
-                        painted += 1;
+                        local_painted += 1;
                     }
                 }
             }
+            if local_painted > 0 {
+                painted_atomic.fetch_add(local_painted, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        if hit_tiles.len() >= 4 {
+            parallel_for(hit_tiles.len(), 1, run_tiles);
+        } else if !hit_tiles.is_empty() {
+            run_tiles(0, hit_tiles.len());
         }
+        let painted = painted_atomic.load(std::sync::atomic::Ordering::Relaxed);
         if painted > 0 {
             self.mark_rect_for_edit(x0, y0, x1, y1, PACK_CH_ALL, Some(layer_id));
         }
@@ -4958,6 +4991,28 @@ impl MaterialLayerStack {
                 [vu[a], vu[b], vu[c]]
             } else { continue; };
 
+            let (dax, day, daz) = (g.px[a] - origin[0], g.py[a] - origin[1], g.pz[a] - origin[2]);
+            let (dbx, dby, dbz) = (g.px[b] - origin[0], g.py[b] - origin[1], g.pz[b] - origin[2]);
+            let (dcx, dcy, dcz) = (g.px[c] - origin[0], g.py[c] - origin[1], g.pz[c] - origin[2]);
+            let laz = dax * f_ax[0] + day * f_ax[1] + daz * f_ax[2];
+            let lbz = dbx * f_ax[0] + dby * f_ax[1] + dbz * f_ax[2];
+            let lcz = dcx * f_ax[0] + dcy * f_ax[1] + dcz * f_ax[2];
+            if laz.max(lbz).max(lcz) < -half_extents[2] || laz.min(lbz).min(lcz) > half_extents[2] {
+                continue;
+            }
+            let check_normal = min_ndotf > -1.0;
+            let (na_f, nb_f, nc_f) = if check_normal {
+                let na = g.nx[a] * f_ax[0] + g.ny[a] * f_ax[1] + g.nz[a] * f_ax[2];
+                let nb = g.nx[b] * f_ax[0] + g.ny[b] * f_ax[1] + g.nz[b] * f_ax[2];
+                let nc = g.nx[c] * f_ax[0] + g.ny[c] * f_ax[1] + g.nz[c] * f_ax[2];
+                if na.max(nb).max(nc) < min_ndotf - 1e-5 {
+                    continue;
+                }
+                (na, nb, nc)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
             let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             let inv_d = if denom.abs() >= 1e-8 { 1.0 / denom } else { 0.0 };
@@ -4966,43 +5021,47 @@ impl MaterialLayerStack {
             let dl0_dy = (p2[0] - p1[0]) * inv_d;
             let dl1_dy = (p0[0] - p2[0]) * inv_d;
             // Analytic world-space-per-texel gradient (fwidth) for silky 1-texel anti-aliased hard edges!
-            let lax = (g.px[a] - origin[0]) * r_ax[0] + (g.py[a] - origin[1]) * r_ax[1] + (g.pz[a] - origin[2]) * r_ax[2];
-            let lbx = (g.px[b] - origin[0]) * r_ax[0] + (g.py[b] - origin[1]) * r_ax[1] + (g.pz[b] - origin[2]) * r_ax[2];
-            let lcx = (g.px[c] - origin[0]) * r_ax[0] + (g.py[c] - origin[1]) * r_ax[1] + (g.pz[c] - origin[2]) * r_ax[2];
+            let lax = dax * r_ax[0] + day * r_ax[1] + daz * r_ax[2];
+            let lbx = dbx * r_ax[0] + dby * r_ax[1] + dbz * r_ax[2];
+            let lcx = dcx * r_ax[0] + dcy * r_ax[1] + dcz * r_ax[2];
             let dlx_dx = (lax - lcx) * dl0_dx + (lbx - lcx) * dl1_dx;
             let dlx_dy = (lax - lcx) * dl0_dy + (lbx - lcx) * dl1_dy;
-            let tri_span_x = lax.max(lbx).max(lcx) - lax.min(lbx).min(lcx);
+            let min_lx = lax.min(lbx).min(lcx);
+            let max_lx = lax.max(lbx).max(lcx);
+            let tri_span_x = max_lx - min_lx;
             let aa_x = (dlx_dx * dlx_dx + dlx_dy * dlx_dy).sqrt().min(tri_span_x).max(1e-4);
+            let lim_x = half_extents[0] + 0.5 * aa_x;
+            if max_lx < -lim_x || min_lx > lim_x {
+                continue;
+            }
 
-            let lay = (g.px[a] - origin[0]) * u_ax[0] + (g.py[a] - origin[1]) * u_ax[1] + (g.pz[a] - origin[2]) * u_ax[2];
-            let lby = (g.px[b] - origin[0]) * u_ax[0] + (g.py[b] - origin[1]) * u_ax[1] + (g.pz[b] - origin[2]) * u_ax[2];
-            let lcy = (g.px[c] - origin[0]) * u_ax[0] + (g.py[c] - origin[1]) * u_ax[1] + (g.pz[c] - origin[2]) * u_ax[2];
+            let lay = dax * u_ax[0] + day * u_ax[1] + daz * u_ax[2];
+            let lby = dbx * u_ax[0] + dby * u_ax[1] + dbz * u_ax[2];
+            let lcy = dcx * u_ax[0] + dcy * u_ax[1] + dcz * u_ax[2];
             let dly_dx = (lay - lcy) * dl0_dx + (lby - lcy) * dl1_dx;
             let dly_dy = (lay - lcy) * dl0_dy + (lby - lcy) * dl1_dy;
-            let tri_span_y = lay.max(lby).max(lcy) - lay.min(lby).min(lcy);
+            let min_ly = lay.min(lby).min(lcy);
+            let max_ly = lay.max(lby).max(lcy);
+            let tri_span_y = max_ly - min_ly;
             let aa_y = (dly_dx * dly_dx + dly_dy * dly_dy).sqrt().min(tri_span_y).max(1e-4);
+            let lim_y = half_extents[1] + 0.5 * aa_y;
+            if max_ly < -lim_y || min_ly > lim_y {
+                continue;
+            }
 
             crate::surface_map::shown_texels([p0, p1, p2], (w, h), &mut shown);
+            let inv_aa_x = 1.0 / aa_x;
+            let inv_aa_y = 1.0 / aa_y;
             for &([px, py], [l0, l1]) in &shown {
                 let l2 = 1.0 - l0 - l1;
-                let wx = g.px[a] * l0 + g.px[b] * l1 + g.px[c] * l2 - origin[0];
-                let wy = g.py[a] * l0 + g.py[b] * l1 + g.py[c] * l2 - origin[1];
-                let wz = g.pz[a] * l0 + g.pz[b] * l1 + g.pz[c] * l2 - origin[2];
-                let lx = wx * r_ax[0] + wy * r_ax[1] + wz * r_ax[2];
-                let ly = wx * u_ax[0] + wy * u_ax[1] + wz * u_ax[2];
-                let lz = wx * f_ax[0] + wy * f_ax[1] + wz * f_ax[2];
-                let cov_x = ((half_extents[0] - lx.abs()) / aa_x + 0.5).clamp(0.0, 1.0);
-                let cov_y = ((half_extents[1] - ly.abs()) / aa_y + 0.5).clamp(0.0, 1.0);
+                let lx = lax * l0 + lbx * l1 + lcx * l2;
+                let ly = lay * l0 + lby * l1 + lcy * l2;
+                let lz = laz * l0 + lbz * l1 + lcz * l2;
+                let cov_x = ((half_extents[0] - lx.abs()) * inv_aa_x + 0.5).clamp(0.0, 1.0);
+                let cov_y = ((half_extents[1] - ly.abs()) * inv_aa_y + 0.5).clamp(0.0, 1.0);
                 let cov = cov_x * cov_y;
                 if cov > 1e-4 && lz.abs() <= half_extents[2] {
-                    let normal_ok = if min_ndotf <= -1.0 {
-                        true
-                    } else {
-                        let nx = g.nx[a] * l0 + g.nx[b] * l1 + g.nx[c] * l2;
-                        let ny = g.ny[a] * l0 + g.ny[b] * l1 + g.ny[c] * l2;
-                        let nz = g.nz[a] * l0 + g.nz[b] * l1 + g.nz[c] * l2;
-                        nx * f_ax[0] + ny * f_ax[1] + nz * f_ax[2] >= min_ndotf
-                    };
+                    let normal_ok = !check_normal || (na_f * l0 + nb_f * l1 + nc_f * l2 >= min_ndotf);
                     if normal_ok {
                         let tx = (px >> 6) as usize;
                         let ty = (py >> 6) as usize;
@@ -5527,7 +5586,10 @@ impl MaterialLayerStack {
         let opacity_val = brush.base_color[3].clamp(0.0, 1.0);
         let tile_mask = (crate::paint_tile_engine::DIRTY_TILE_SIZE - 1) as usize;
         if fill_mask {
-            let mut bmp_ready = false;
+            let mut bmp: Option<&mut TiledTex<1>> = None;
+            let mut cols = 0usize;
+            let mut cur_slot = usize::MAX;
+            let mut tile_ptr: *mut Tile<1> = std::ptr::null_mut();
             for &t in &tris_to_fill {
                 let tb = t * 3;
                 let uvs = if let Some(cu) = corner_uvs {
@@ -5544,17 +5606,16 @@ impl MaterialLayerStack {
                 if shown.is_empty() {
                     continue;
                 }
-                if !bmp_ready {
+                if bmp.is_none() {
                     layer.mask.enabled = true;
                     layer.note_mask_paint();
-                    bmp_ready = true;
+                    let tex = std::sync::Arc::make_mut(
+                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
+                    );
+                    cols = tex.tile_cols();
+                    bmp = Some(tex);
                 }
-                let bmp = std::sync::Arc::make_mut(
-                    layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
-                );
-                let cols = bmp.tile_cols();
-                let mut cur_slot = usize::MAX;
-                let mut tile_ptr: *mut Tile<1> = std::ptr::null_mut();
+                let bmp = bmp.as_deref_mut().unwrap();
                 for &([px, py], _) in &shown {
                     let slot = (py as usize >> DIRTY_TILE_SHIFT) * cols + (px as usize >> DIRTY_TILE_SHIFT);
                     if slot != cur_slot {
@@ -5789,11 +5850,29 @@ impl MaterialLayerStack {
                 let inv_d = 1.0 / denom;
                 let (ca, cb, cc) = if let Some(cc_src) = corner_cols {
                     let (ra, rb, rc) = (cc_src[tb], cc_src[tb + 1], cc_src[tb + 2]);
-                    (
-                        [srgb_to_lin(ra[0]), srgb_to_lin(ra[1]), srgb_to_lin(ra[2])],
-                        [srgb_to_lin(rb[0]), srgb_to_lin(rb[1]), srgb_to_lin(rb[2])],
-                        [srgb_to_lin(rc[0]), srgb_to_lin(rc[1]), srgb_to_lin(rc[2])],
-                    )
+                    let ca = [srgb_to_lin(ra[0]), srgb_to_lin(ra[1]), srgb_to_lin(ra[2])];
+                    let cb = if rb[0].to_bits() == ra[0].to_bits()
+                        && rb[1].to_bits() == ra[1].to_bits()
+                        && rb[2].to_bits() == ra[2].to_bits()
+                    {
+                        ca
+                    } else {
+                        [srgb_to_lin(rb[0]), srgb_to_lin(rb[1]), srgb_to_lin(rb[2])]
+                    };
+                    let cc = if rc[0].to_bits() == ra[0].to_bits()
+                        && rc[1].to_bits() == ra[1].to_bits()
+                        && rc[2].to_bits() == ra[2].to_bits()
+                    {
+                        ca
+                    } else if rc[0].to_bits() == rb[0].to_bits()
+                        && rc[1].to_bits() == rb[1].to_bits()
+                        && rc[2].to_bits() == rb[2].to_bits()
+                    {
+                        cb
+                    } else {
+                        [srgb_to_lin(rc[0]), srgb_to_lin(rc[1]), srgb_to_lin(rc[2])]
+                    };
+                    (ca, cb, cc)
                 } else {
                     let lvc = lin_vert_cols.as_ref().unwrap();
                     (lvc[a], lvc[b], lvc[c])
@@ -6482,7 +6561,17 @@ impl MaterialLayerStack {
         if actual_need_normal {
             // Pad heights into UV gutters first, so that UV borders don't look like cliffs.
             if has_gutter {
-                Gutter::new(is_full, &self.uv_gutter_source, &gutter_pairs).pad(&mut self.composite.height);
+                let gutter = Gutter::new(
+                    is_full,
+                    has_gutter_index,
+                    wu,
+                    tile_cols,
+                    &self.uv_gutter_source,
+                    &self.tile_has_gutter,
+                    &self.gutter_by_tile,
+                    &gutter_pairs,
+                );
+                gutter.pad(&mut self.composite.height);
             }
             // Scale Scharr gradient strength linearly with tile resolution so physical UV height slopes
             // render with identical bump depth at 256, 512, 1K, 2K, and 4K resolutions.
@@ -6528,21 +6617,17 @@ impl MaterialLayerStack {
         }
 
         if has_gutter {
-            let gutter = Gutter::new(is_full, &self.uv_gutter_source, &gutter_pairs);
-            if need_base {
-                gutter.pad(&mut self.composite.base_color);
-            }
-            if need_aorm {
-                gutter.pad(&mut self.composite.metallic);
-                gutter.pad(&mut self.composite.roughness);
-                gutter.pad(&mut self.composite.ao);
-            }
-            if actual_need_normal {
-                gutter.pad(&mut self.composite.normal);
-            }
-            if need_emissive {
-                gutter.pad(&mut self.composite.emissive);
-            }
+            let gutter = Gutter::new(
+                is_full,
+                has_gutter_index,
+                wu,
+                tile_cols,
+                &self.uv_gutter_source,
+                &self.tile_has_gutter,
+                &self.gutter_by_tile,
+                &gutter_pairs,
+            );
+            gutter.pad_composite(&mut self.composite, need_base, need_aorm, actual_need_normal, need_emissive);
         }
         self.eval_gutter_scratch = gutter_pairs;
         self.eval_rects_scratch = comp_rects;
@@ -7143,13 +7228,36 @@ fn project_tex2d(
 enum Gutter<'a> {
     /// For each texel, the one to copy.
     Whole(&'a [u32]),
+    /// Only tiles with gutter pixels, avoiding full-texture scans on full evaluations.
+    Indexed {
+        width: usize,
+        tile_cols: usize,
+        tile_has_gutter: &'a [u8],
+        by_tile: &'a [Vec<(u32, u32)>],
+    },
     /// Texels to write, each with the one to copy.
     Pairs(&'a [(u32, u32)]),
 }
 
 impl<'a> Gutter<'a> {
-    fn new(whole: bool, sources: &'a [u32], pairs: &'a [(u32, u32)]) -> Self {
-        if whole { Self::Whole(sources) } else { Self::Pairs(pairs) }
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        whole: bool,
+        has_index: bool,
+        width: usize,
+        tile_cols: usize,
+        sources: &'a [u32],
+        tile_has_gutter: &'a [u8],
+        by_tile: &'a [Vec<(u32, u32)>],
+        pairs: &'a [(u32, u32)],
+    ) -> Self {
+        if !whole {
+            Self::Pairs(pairs)
+        } else if has_index && tile_has_gutter.len() == by_tile.len() {
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile }
+        } else {
+            Self::Whole(sources)
+        }
     }
 
     fn pad<const N: usize>(&self, tex: &mut Texture<N>) {
@@ -7159,14 +7267,125 @@ impl<'a> Gutter<'a> {
             let texels = texels as *mut [f32; N];
             *texels.add(to) = *texels.add(from as usize);
         };
-        match self {
+        match *self {
             Self::Whole(sources) => parallel_for(sources.len().min(tex.data.len()), 1 << 15, |from, to| {
                 for (i, &source) in sources[from..to].iter().enumerate().filter(|(_, source)| **source != u32::MAX) {
                     copy(from + i, source);
                 }
             }),
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile } => {
+                let w_pow2 = width.is_power_of_two();
+                let w_mask = width.saturating_sub(1);
+                let w_shift = width.trailing_zeros();
+                let y_shift = w_shift + DIRTY_TILE_SHIFT;
+                let total = tex.data.len();
+                parallel_for(by_tile.len(), 16, |from, to| {
+                    for tid in from..to {
+                        if tile_has_gutter[tid] == 0 {
+                            continue;
+                        }
+                        let ty = tid / tile_cols;
+                        let tx = tid - ty * tile_cols;
+                        for &(dst, src) in &by_tile[tid] {
+                            let d = dst as usize;
+                            let belongs = if w_pow2 {
+                                (d >> y_shift) == ty && ((d & w_mask) >> DIRTY_TILE_SHIFT) == tx
+                            } else {
+                                ((d / width) >> DIRTY_TILE_SHIFT) == ty && ((d % width) >> DIRTY_TILE_SHIFT) == tx
+                            };
+                            if belongs && d < total && (src as usize) < total {
+                                copy(d, src);
+                            }
+                        }
+                    }
+                });
+            }
             Self::Pairs(pairs) => {
                 let run = |from: usize, to: usize| pairs[from..to].iter().for_each(|&(to, from)| copy(to as usize, from));
+                if pairs.len() >= 8_192 { parallel_for(pairs.len(), 2048, run) } else { run(0, pairs.len()) }
+            }
+        }
+    }
+
+    /// Pads all active composite channels in a single pass over the gutter mapping.
+    fn pad_composite(&self, composite: &mut Composite, need_base: bool, need_aorm: bool, need_normal: bool, need_emissive: bool) {
+        if !(need_base || need_aorm || need_normal || need_emissive) {
+            return;
+        }
+        let total = composite.base_color.data.len();
+        let bc_p = need_base.then(|| composite.base_color.data.as_mut_ptr() as usize);
+        let mt_p = need_aorm.then(|| composite.metallic.data.as_mut_ptr() as usize);
+        let rg_p = need_aorm.then(|| composite.roughness.data.as_mut_ptr() as usize);
+        let ao_p = need_aorm.then(|| composite.ao.data.as_mut_ptr() as usize);
+        let nr_p = need_normal.then(|| composite.normal.data.as_mut_ptr() as usize);
+        let em_p = need_emissive.then(|| composite.emissive.data.as_mut_ptr() as usize);
+        // SAFETY: sources lie within UV islands and are never written, and each gutter `to` is written at most once.
+        let copy_all = |to: usize, from: usize| unsafe {
+            if let Some(p) = bc_p {
+                let ptr = p as *mut [f32; 4];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = mt_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = rg_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = ao_p {
+                let ptr = p as *mut [f32; 1];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = nr_p {
+                let ptr = p as *mut [f32; 3];
+                *ptr.add(to) = *ptr.add(from);
+            }
+            if let Some(p) = em_p {
+                let ptr = p as *mut [f32; 3];
+                *ptr.add(to) = *ptr.add(from);
+            }
+        };
+        match *self {
+            Self::Whole(sources) => parallel_for(sources.len().min(total), 1 << 15, |from, to| {
+                for (i, &source) in sources[from..to].iter().enumerate() {
+                    if source != u32::MAX {
+                        copy_all(from + i, source as usize);
+                    }
+                }
+            }),
+            Self::Indexed { width, tile_cols, tile_has_gutter, by_tile } => {
+                let w_pow2 = width.is_power_of_two();
+                let w_mask = width.saturating_sub(1);
+                let w_shift = width.trailing_zeros();
+                let y_shift = w_shift + DIRTY_TILE_SHIFT;
+                parallel_for(by_tile.len(), 16, |from, to| {
+                    for tid in from..to {
+                        if tile_has_gutter[tid] == 0 {
+                            continue;
+                        }
+                        let ty = tid / tile_cols;
+                        let tx = tid - ty * tile_cols;
+                        for &(dst, src) in &by_tile[tid] {
+                            let d = dst as usize;
+                            let belongs = if w_pow2 {
+                                (d >> y_shift) == ty && ((d & w_mask) >> DIRTY_TILE_SHIFT) == tx
+                            } else {
+                                ((d / width) >> DIRTY_TILE_SHIFT) == ty && ((d % width) >> DIRTY_TILE_SHIFT) == tx
+                            };
+                            if belongs && d < total && (src as usize) < total {
+                                copy_all(d, src as usize);
+                            }
+                        }
+                    }
+                });
+            }
+            Self::Pairs(pairs) => {
+                let run = |from: usize, to: usize| {
+                    for &(dst, src) in &pairs[from..to] {
+                        copy_all(dst as usize, src as usize);
+                    }
+                };
                 if pairs.len() >= 8_192 { parallel_for(pairs.len(), 2048, run) } else { run(0, pairs.len()) }
             }
         }

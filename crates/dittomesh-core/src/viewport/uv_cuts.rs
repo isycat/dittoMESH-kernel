@@ -109,10 +109,13 @@ impl UvCutEdges {
         let first_use = &self.first_use;
         let is_cut = |c: usize| {
             let first = first_use[c] as usize;
+            if first == c {
+                return false;
+            }
             let ((a, b), (first_a, first_b)) = (edge_corners(triangles, c), edge_corners(triangles, first));
             let [a, b, first_a, first_b] = [a, b, first_a, first_b].map(|corner| uvs[corner]);
             let apart = (first_a[0] - a[0]).abs() + (first_a[1] - a[1]).abs() + (first_b[0] - b[0]).abs() + (first_b[1] - b[1]).abs();
-            first != c && apart > JOINED
+            apart > JOINED
         };
         const BLOCK: usize = 1 << 12;
         let blocks: Vec<AtomicBool> = std::iter::repeat_with(|| AtomicBool::new(false)).take(triangles.len().div_ceil(BLOCK)).collect();

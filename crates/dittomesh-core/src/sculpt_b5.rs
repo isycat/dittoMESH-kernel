@@ -479,22 +479,24 @@ pub fn sculpt_scene_project_dab(
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
                                 let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-                                if w > 1e-6 {
-                                    let d = fixed_dir.unwrap_or([-nx_ref[v], -ny_ref[v], -nz_ref[v]]);
-                                    let origin_back = [
-                                        vx - d[0] * half_max,
-                                        vy - d[1] * half_max,
-                                        vz - d[2] * half_max,
-                                    ];
-                                    if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
-                                        vx += (hit.position[0] - vx) * w;
-                                        vy += (hit.position[1] - vy) * w;
-                                        vz += (hit.position[2] - vz) * w;
-                                        *px.add(v) = vx;
-                                        *py.add(v) = vy;
-                                        *pz.add(v) = vz;
-                                        leaf_mod += 1;
+                                if m < 1.0 {
+                                    let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                    if w > 1e-6 {
+                                        let d = fixed_dir.unwrap_or([-nx_ref[v], -ny_ref[v], -nz_ref[v]]);
+                                        let origin_back = [
+                                            vx - d[0] * half_max,
+                                            vy - d[1] * half_max,
+                                            vz - d[2] * half_max,
+                                        ];
+                                        if let Some(hit) = target_bvh.raycast(target_geom, origin_back, d, ray_len) {
+                                            vx += (hit.position[0] - vx) * w;
+                                            vy += (hit.position[1] - vy) * w;
+                                            vz += (hit.position[2] - vz) * w;
+                                            *px.add(v) = vx;
+                                            *py.add(v) = vy;
+                                            *pz.add(v) = vz;
+                                            leaf_mod += 1;
+                                        }
                                     }
                                 }
                             }
@@ -557,6 +559,9 @@ pub fn sculpt_scene_project_dab(
                 continue;
             }
             let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+            if m >= 1.0 {
+                continue;
+            }
             let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
             if w <= 1e-6 {
                 continue;
@@ -687,21 +692,23 @@ pub fn sculpt_multi_plane_scrape_dab(
                             let dz = vz - center[2];
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
-                                let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
-                                let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-                                if w > 1e-6 {
-                                    let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
-                                    let pn = if s_coord >= 0.0 { n_right } else { n_left };
-                                    let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
-                                    if signed_dist > 0.0 {
-                                        let push = signed_dist * w;
-                                        vx -= pn[0] * push;
-                                        vy -= pn[1] * push;
-                                        vz -= pn[2] * push;
-                                        *px.add(v) = vx;
-                                        *py.add(v) = vy;
-                                        *pz.add(v) = vz;
-                                        leaf_mod += 1;
+                                let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
+                                let pn = if s_coord >= 0.0 { n_right } else { n_left };
+                                let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
+                                if signed_dist > 0.0 {
+                                    let m = leaf_mask.map_or(0.0, |mm| mm[v - s].clamp(0.0, 1.0));
+                                    if m < 1.0 {
+                                        let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                                        if w > 1e-6 {
+                                            let push = signed_dist * w;
+                                            vx -= pn[0] * push;
+                                            vy -= pn[1] * push;
+                                            vz -= pn[2] * push;
+                                            *px.add(v) = vx;
+                                            *py.add(v) = vy;
+                                            *pz.add(v) = vz;
+                                            leaf_mod += 1;
+                                        }
                                     }
                                 }
                             }
@@ -761,21 +768,22 @@ pub fn sculpt_multi_plane_scrape_dab(
             if d2 > r2 {
                 continue;
             }
-            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-            let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
-            if w <= 1e-6 {
-                continue;
-            }
             let s_coord = dx * side[0] + dy * side[1] + dz * side[2];
             let pn = if s_coord >= 0.0 { n_right } else { n_left };
             let signed_dist = dx * pn[0] + dy * pn[1] + dz * pn[2];
             // Scrape removes material strictly above the tilted plane (`signed_dist > 0`).
             if signed_dist > 0.0 {
-                let push = signed_dist * w;
-                geom.px[v] -= pn[0] * push;
-                geom.py[v] -= pn[1] * push;
-                geom.pz[v] -= pn[2] * push;
-                modified += 1;
+                let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                if m < 1.0 {
+                    let w = eval_falloff(params.falloff, d2.sqrt() * inv_r) * strength * (1.0 - m);
+                    if w > 1e-6 {
+                        let push = signed_dist * w;
+                        geom.px[v] -= pn[0] * push;
+                        geom.py[v] -= pn[1] * push;
+                        geom.pz[v] -= pn[2] * push;
+                        modified += 1;
+                    }
+                }
             }
         }
         if modified > 0 {
@@ -1257,50 +1265,51 @@ pub fn sculpt_boundary_deform(
                             let d2 = dx * dx + dy * dy + dz * dz;
                             if d2 <= r2 {
                                 let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                                let vu = v as u32;
-                                nb_counts.clear();
-                                for &ti in adj_r.tris_of(vu) {
-                                    let tb = ti as usize * 3;
-                                    if tb + 2 >= tri_indices_r.len() {
-                                        continue;
-                                    }
-                                    for c in 0..3 {
-                                        let u = tri_indices_r[tb + c];
-                                        if u == vu {
+                                let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                                    * clamped_strength
+                                    * (1.0 - m);
+                                if base_w > 1e-6 {
+                                    let vu = v as u32;
+                                    nb_counts.clear();
+                                    for &ti in adj_r.tris_of(vu) {
+                                        let tb = ti as usize * 3;
+                                        if tb + 2 >= tri_indices_r.len() {
                                             continue;
                                         }
-                                        if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
-                                            entry.1 = entry.1.saturating_add(1);
-                                        } else {
-                                            nb_counts.push((u, 1));
+                                        for c in 0..3 {
+                                            let u = tri_indices_r[tb + c];
+                                            if u == vu {
+                                                continue;
+                                            }
+                                            if let Some(entry) = nb_counts.iter_mut().find(|x| x.0 == u) {
+                                                entry.1 = entry.1.saturating_add(1);
+                                            } else {
+                                                nb_counts.push((u, 1));
+                                            }
                                         }
                                     }
-                                }
-                                let is_bnd = nb_counts.iter().any(|&(_, cnt)| cnt == 1);
-                                let b_boost = if is_bnd { 1.0 } else { 0.65 };
-                                let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
-                                    * clamped_strength
-                                    * (1.0 - m)
-                                    * b_boost;
-                                if w > 1e-6 {
-                                    p = match mode {
-                                        BoundaryDeformMode::Bend => rotate_around_axis(p, center, bend_ax, bend_scale * w),
-                                        BoundaryDeformMode::Twist => rotate_around_axis(p, center, n, twist_scale * w),
-                                        BoundaryDeformMode::Expand => [
-                                            ox + drag_delta[0] * w,
-                                            oy + drag_delta[1] * w,
-                                            oz + drag_delta[2] * w,
-                                        ],
-                                        BoundaryDeformMode::Inflate => {
-                                            let disp = drag_mag * w;
-                                            [ox + nx_r[v] * disp, oy + ny_r[v] * disp, oz + nz_r[v] * disp]
-                                        }
-                                        BoundaryDeformMode::Smooth => unreachable!(),
-                                    };
-                                    *px.add(v) = p[0];
-                                    *py.add(v) = p[1];
-                                    *pz.add(v) = p[2];
-                                    leaf_mod += 1;
+                                    let is_bnd = nb_counts.iter().any(|&(_, cnt)| cnt == 1);
+                                    let w = base_w * if is_bnd { 1.0 } else { 0.65 };
+                                    if w > 1e-6 {
+                                        p = match mode {
+                                            BoundaryDeformMode::Bend => rotate_around_axis(p, center, bend_ax, bend_scale * w),
+                                            BoundaryDeformMode::Twist => rotate_around_axis(p, center, n, twist_scale * w),
+                                            BoundaryDeformMode::Expand => [
+                                                ox + drag_delta[0] * w,
+                                                oy + drag_delta[1] * w,
+                                                oz + drag_delta[2] * w,
+                                            ],
+                                            BoundaryDeformMode::Inflate => {
+                                                let disp = drag_mag * w;
+                                                [ox + nx_r[v] * disp, oy + ny_r[v] * disp, oz + nz_r[v] * disp]
+                                            }
+                                            BoundaryDeformMode::Smooth => unreachable!(),
+                                        };
+                                        *px.add(v) = p[0];
+                                        *py.add(v) = p[1];
+                                        *pz.add(v) = p[2];
+                                        leaf_mod += 1;
+                                    }
                                 }
                             }
                         }
@@ -1366,11 +1375,13 @@ pub fn sculpt_boundary_deform(
                             continue;
                         }
                         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                        let b_boost = if is_boundary_vertex(geom_ref, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
-                        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
+                        let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r)
                             * clamped_strength
-                            * (1.0 - m)
-                            * b_boost;
+                            * (1.0 - m);
+                        if base_w <= 1e-6 {
+                            continue;
+                        }
+                        let w = base_w * if is_boundary_vertex(geom_ref, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
                         if w <= 1e-6 {
                             continue;
                         }
@@ -1440,11 +1451,18 @@ pub fn sculpt_boundary_deform(
                         let li = refit_ref[i];
                         let leaf = pbvh_ref.leaves[li as usize];
                         let s = leaf.vert_start as usize;
-                        let e = s.saturating_add(leaf.vert_count as usize).min(vc);
-                        let mut aabb = crate::geometry::Aabb::EMPTY;
-                        for v in s..e {
-                            aabb.expand_point([g_ref.px[v], g_ref.py[v], g_ref.pz[v]]);
-                        }
+                        let count = (leaf.vert_count as usize).min(vc.saturating_sub(s));
+                        let mut aabb = if count > 0 {
+                            let r = crate::zig_ffi::dm_zig_compute_aabb_range(
+                                g_ref.px.as_ptr().add(s),
+                                g_ref.py.as_ptr().add(s),
+                                g_ref.pz.as_ptr().add(s),
+                                count,
+                            );
+                            crate::geometry::Aabb::from_zig(r)
+                        } else {
+                            crate::geometry::Aabb::EMPTY
+                        };
                         for &bv in pbvh_ref.leaf_boundary_verts_slice(li as usize) {
                             let bi = bv as usize;
                             if bi < vc {
@@ -1505,8 +1523,11 @@ pub fn sculpt_boundary_deform(
             continue;
         }
         let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-        let b_boost = if is_boundary_vertex(geom, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
-        let w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r) * clamped_strength * (1.0 - m) * b_boost;
+        let base_w = eval_falloff(FalloffCurve::Smooth, d2.sqrt() * inv_r) * clamped_strength * (1.0 - m);
+        if base_w <= 1e-6 {
+            continue;
+        }
+        let w = base_w * if is_boundary_vertex(geom, v as u32, &mut nb_counts) { 1.0 } else { 0.65 };
         if w <= 1e-6 {
             continue;
         }
@@ -1846,9 +1867,6 @@ pub fn lasso_trim(
     axis_v: [f32; 3],
     invert: bool,
 ) -> EditResult {
-    if let Some(u) = undo {
-        u.push(UndoEntry::snapshot("Lasso Trim", geom, topo.as_ref(), attrs));
-    }
     let poly = LassoPoly2d::new(poly_2d);
     let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
     for t in 0..geom.tri_count() {
@@ -1865,6 +1883,18 @@ pub fn lasso_trim(
         if inside == invert {
             keep_tris.push([a as u32, b as u32, c as u32]);
         }
+    }
+    if keep_tris.len() == geom.tri_count() {
+        let tc = geom.tri_count() as u32;
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or((tc as usize * 3 / 2) as u32, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(tc, |t| t.live_face_count() as u32),
+            tri_count: tc,
+        };
+    }
+    if let Some(u) = undo {
+        u.push(UndoEntry::snapshot("Lasso Trim", geom, topo.as_ref(), attrs));
     }
     let mut remap = vec![u32::MAX; geom.vertex_count()];
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), keep_tris.len());
@@ -1909,9 +1939,6 @@ pub fn box_trim(
     min: [f32; 3],
     max: [f32; 3],
 ) -> EditResult {
-    if let Some(u) = undo {
-        u.push(UndoEntry::snapshot("Box Trim", geom, topo.as_ref(), attrs));
-    }
     // Remove triangles whose centroids fall strictly inside `[min, max]`, then compact & cap holes!
     let mut keep_tris: Vec<[u32; 3]> = Vec::with_capacity(geom.tri_count());
     for t in 0..geom.tri_count() {
@@ -1926,6 +1953,18 @@ pub fn box_trim(
         if !inside {
             keep_tris.push([a as u32, b as u32, c as u32]);
         }
+    }
+    if keep_tris.len() == geom.tri_count() {
+        let tc = geom.tri_count() as u32;
+        return EditResult {
+            vert_count: geom.vertex_count() as u32,
+            edge_count: topo.as_ref().map_or((tc as usize * 3 / 2) as u32, |t| t.live_edge_count() as u32),
+            face_count: topo.as_ref().map_or(tc, |t| t.live_face_count() as u32),
+            tri_count: tc,
+        };
+    }
+    if let Some(u) = undo {
+        u.push(UndoEntry::snapshot("Box Trim", geom, topo.as_ref(), attrs));
     }
     let mut remap = vec![u32::MAX; geom.vertex_count()];
     let mut ng = GeometryStore::with_capacity(geom.vertex_count(), keep_tris.len());

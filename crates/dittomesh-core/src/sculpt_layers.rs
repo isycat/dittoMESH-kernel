@@ -501,6 +501,12 @@ pub fn sculpt_topology_rake(
                     if d2 > r2 {
                         continue;
                     }
+                    let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
+                    let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+                    let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
+                    if f <= 0.0 {
+                        continue;
+                    }
                     let nbs = geom_ref.adjacency.neighbors_of(v as u32);
                     if nbs.len() < 3 {
                         continue;
@@ -532,13 +538,7 @@ pub fn sculpt_topology_rake(
                     let tx = mx - geom_ref.nx[v] * dot_n;
                     let ty = my - geom_ref.ny[v] * dot_n;
                     let tz = mz - geom_ref.nz[v] * dot_n;
-
-                    let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
-                    let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-                    let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
-                    if f > 0.0 {
-                        out.push((v, [geom_ref.px[v] + tx * f, geom_ref.py[v] + ty * f, geom_ref.pz[v] + tz * f]));
-                    }
+                    out.push((v, [geom_ref.px[v] + tx * f, geom_ref.py[v] + ty * f, geom_ref.pz[v] + tz * f]));
                 }
             }
         });
@@ -645,6 +645,12 @@ pub fn sculpt_topology_rake(
             if d2 > r2 {
                 continue;
             }
+            let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
+            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
+            let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
+            if f <= 0.0 {
+                continue;
+            }
             let nbs = adj_r.neighbors_of(v as u32);
             if nbs.len() < 3 {
                 continue;
@@ -671,9 +677,6 @@ pub fn sculpt_topology_rake(
             let ty = my - ny_r[v] * dot_n;
             let tz = mz - nz_r[v] * dot_n;
 
-            let t = (1.0 - d2.sqrt() * inv_radius).clamp(0.0, 1.0);
-            let m = mask.map_or(0.0, |mm| mm[v].clamp(0.0, 1.0));
-            let f = t * t * (3.0 - 2.0 * t) * clamped_strength * (1.0 - m);
             *px_out.add(v) += tx * f;
             *py_out.add(v) += ty * f;
             *pz_out.add(v) += tz * f;

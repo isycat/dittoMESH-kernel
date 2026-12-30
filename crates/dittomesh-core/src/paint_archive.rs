@@ -1135,11 +1135,18 @@ fn get_tiles<const N: usize>(r: &mut Reader<'_>, width: u32, height: u32) -> Res
         get_blocks(r.bytes, &places, size_of::<[f32; N]>(), |tile| texels(tile) * size_of::<[f32; N]>(), |tile, raw| {
             const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
             // SAFETY: each block has its own tile, and `tex` outlives the loop.
-            let rows = unsafe { &mut *slots.write(tile) }.chunks_exact_mut(side);
-            let row_bytes = across(tile) * size_of::<[f32; N]>();
-            for (row, bytes) in rows.zip(raw.chunks_exact(row_bytes)) {
-                // SAFETY: little-endian `[f32; N]` bytes; `row_bytes <= size_of_val(row)`.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), row.as_mut_ptr().cast::<u8>(), row_bytes) };
+            let dst = unsafe { &mut *slots.write(tile) };
+            let w_tile = across(tile);
+            if w_tile == side {
+                // SAFETY: interior tile rows are contiguous in `dst` (`raw.len() <= size_of_val(dst)`).
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), dst.as_mut_ptr().cast::<u8>(), raw.len()) };
+            } else {
+                let rows = dst.chunks_exact_mut(side);
+                let row_bytes = w_tile * size_of::<[f32; N]>();
+                for (row, bytes) in rows.zip(raw.chunks_exact(row_bytes)) {
+                    // SAFETY: little-endian `[f32; N]` bytes; `row_bytes <= size_of_val(row)`.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), row.as_mut_ptr().cast::<u8>(), row_bytes) };
+                }
             }
         })
         .ok_or(INVALID)?;
@@ -1349,6 +1356,11 @@ fn image_at<T>(images: &[Arc<T>], place: u32) -> Result<Option<Arc<T>>> {
 }
 
 fn put_strokes(strokes: &[RecordedPaintStroke], out: &mut Vec<u8>) {
+    let refs: Vec<&RecordedPaintStroke> = strokes.iter().collect();
+    put_stroke_refs(&refs, out);
+}
+
+fn put_stroke_refs(strokes: &[&RecordedPaintStroke], out: &mut Vec<u8>) {
     let maps = put_images(strokes.iter().map(|stroke| stroke.maps.as_ref()), out);
     let alphas = put_images(strokes.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
     strokes.len().put(out);
@@ -1563,12 +1575,12 @@ fn put_steps(lists: &[(u32, bool, Arc<LayerSteps>)], out: &mut Vec<u8>) {
     let (mut painted, mut masked) = (Vec::new(), Vec::new());
     for step in steps() {
         match &step.kind {
-            StepKind::Painted(records) => painted.extend(records.iter().cloned()),
+            StepKind::Painted(records) => painted.extend(records.iter()),
             StepKind::PaintedMask(records) => masked.extend(records.iter()),
             _ => {}
         }
     }
-    put_strokes(&painted, out);
+    put_stroke_refs(&painted, out);
     let alphas = put_images(masked.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
     masked.len().put(out);
     for (stroke, alpha) in masked.iter().zip(alphas) {

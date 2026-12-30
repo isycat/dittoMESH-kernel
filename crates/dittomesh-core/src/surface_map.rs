@@ -165,17 +165,26 @@ impl Placed {
         let [x0, y0, x1, y1] = self.texels;
         let [dx0, dx1] = self.dx;
         let [dy0, dy1] = self.dy;
+        let dx2 = -(dx0 + dx1);
         let fx0 = x0 as f32 + 0.5 - self.origin[0];
         let mut row0 = dx0 * fx0 + dy0 * (y0 as f32 + 0.5 - self.origin[1]);
         let mut row1 = dx1 * fx0 + dy1 * (y0 as f32 + 0.5 - self.origin[1]);
+        let span_hi = x1 - x0;
+        const EPS: f32 = -1.1e-4;
         for _ in y0..=y1 {
-            let (mut l0, mut l1) = (row0, row1);
-            for _ in x0..=x1 {
-                if holds([l0, l1]) {
-                    return true;
+            let (k0, k1) = clip_linear_ge(0, span_hi, row0, dx0, EPS);
+            let (k0, k1) = clip_linear_ge(k0, k1, row1, dx1, EPS);
+            let (k0, k1) = clip_linear_ge(k0, k1, 1.0 - row0 - row1, dx2, EPS);
+            if k0 <= k1 {
+                let mut l0 = row0 + dx0 * (k0 as f32);
+                let mut l1 = row1 + dx1 * (k0 as f32);
+                for _ in k0..=k1 {
+                    if holds([l0, l1]) {
+                        return true;
+                    }
+                    l0 += dx0;
+                    l1 += dx1;
                 }
-                l0 += dx0;
-                l1 += dx1;
             }
             row0 += dy0;
             row1 += dy1;
@@ -427,13 +436,12 @@ impl Patch {
         let groups = source.mesh.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
         let (right, bottom) = (left + SIDE as i32 - 1, top + SIDE as i32 - 1);
         let mut patch = Self::default();
-        let mut missed: Vec<(u32, bool)> = Vec::new();
-        let mut normals = Vec::with_capacity(tris.len());
+        let mut missed: Vec<(usize, bool, Part)> = Vec::new();
+        let mut placed_tris: Vec<(u32, Placed, [f32; 3])> = Vec::with_capacity(tris.len());
         const HOLD_CLIP_EPS: f32 = -1.1e-4;
         for &tri in tris {
             let Some(placed) = source.place(corners, by_vertex, tri as usize) else { continue };
             let part = Part::of(geom, groups, tri, &placed);
-            normals.push(part.own);
             let mut face = None;
             let mut is_missed = true;
             if !placed.degenerate {
@@ -471,14 +479,17 @@ impl Patch {
                     }
                 }
             }
-            if is_missed || has_tips(placed.corners) {
-                missed.push((tri, !is_missed));
+            let pidx = placed_tris.len();
+            let needs_loose = is_missed || has_tips(placed.corners);
+            let own = part.own;
+            placed_tris.push((tri, placed, own));
+            if needs_loose {
+                missed.push((pidx, !is_missed, part));
             }
         }
         // Triangles that lie between the centers of texels. Those with a center of their own come first.
-        for (tri, hit_here) in missed {
-            let Some(placed) = source.place(corners, by_vertex, tri as usize) else { continue };
-            let part = Part::of(geom, groups, tri, &placed);
+        for (pidx, hit_here, part) in missed {
+            let (_, ref placed, _) = placed_tris[pidx];
             let mut face = None;
             let holds_any = hit_here || placed.holds_any();
             loose_texels(placed.corners, source.size, holds_any, |[x, y], point| {
@@ -488,8 +499,8 @@ impl Patch {
                 }
             });
         }
-        if !is_flat(&normals) {
-            patch.find_bends(source, tris, &normals, [left, top]);
+        if !is_flat(&placed_tris) {
+            patch.find_bends(source, &placed_tris, [left, top]);
         }
         patch
     }
@@ -501,14 +512,11 @@ impl Patch {
         })
     }
 
-    /// Notes the texels that are blended into the look of a triangle that faces another way than they do. `normals` are
-    /// those of the triangles that have a place in the texture.
-    fn find_bends(&mut self, source: &UvMesh, tris: &[u32], normals: &[[f32; 3]], [left, top]: [i32; 2]) {
+    /// Notes the texels that are blended into the look of a triangle that faces another way than they do.
+    fn find_bends(&mut self, source: &UvMesh, placed_tris: &[(u32, Placed, [f32; 3])], [left, top]: [i32; 2]) {
         let geom = &source.mesh.geom;
         let groups = source.mesh.attrs.get_i32(AttrDomain::Face, semantic::FACE_SET);
-        let (corners, by_vertex) = (source.corners(), source.mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0));
-        let placed = tris.iter().filter_map(|&tri| Some((tri, source.place(corners, by_vertex, tri as usize)?)));
-        for ((tri, placed), own) in placed.zip(normals) {
+        for &(tri, ref placed, own) in placed_tris {
             if placed.degenerate {
                 continue;
             }
@@ -636,12 +644,12 @@ impl Patch {
 }
 
 /// Whether no two of these normals can be as far apart as [`BEND`]. Those of triangles without a size don't count.
-fn is_flat(normals: &[[f32; 3]]) -> bool {
-    let sum = normals.iter().fold([0.0f32; 3], |sum, normal| std::array::from_fn(|k| sum[k] + normal[k]));
+fn is_flat(placed_tris: &[(u32, Placed, [f32; 3])]) -> bool {
+    let sum = placed_tris.iter().fold([0.0f32; 3], |sum, (_, _, normal)| std::array::from_fn(|k| sum[k] + normal[k]));
     let length = sum.iter().map(|v| v * v).sum::<f32>().sqrt();
     // The cosine of half the angle.
     let least = ((1.0 + BEND) * 0.5).sqrt() * length;
-    normals.iter().all(|normal| *normal == [0.0; 3] || (0..3).map(|k| normal[k] * sum[k]).sum::<f32>() > least)
+    placed_tris.iter().all(|(_, _, normal)| *normal == [0.0; 3] || (0..3).map(|k| normal[k] * sum[k]).sum::<f32>() > least)
 }
 
 /// What a triangle gives the texels that show it. Values go from the third vertex to the first two.
@@ -948,8 +956,10 @@ impl Dabs<'_> {
         let lanes = |plane: &[f32; TEXELS], row: usize| -> Lanes { std::array::from_fn(|k| plane[start + row * SIDE + k]) };
         let mut remaining = [[1.0f32; LANES]; LANES];
         let mut sat_mask = [0u8; LANES];
+        let mut touched_rows = 0u8;
         let mut copies = [[0u8; LANES]; LANES];
         let mut edges: Option<[Edge; LANES]> = None;
+        let multi_copy = self.copies.len() > 1;
         'copies: for (copy, centers) in self.copies.iter().enumerate() {
             if !around[copy].meets(&sheet.blocks[at], widest) {
                 continue;
@@ -963,6 +973,7 @@ impl Dabs<'_> {
                     let uniform = sheet.least[at] <= self.radius;
                     let uniform_r2 = self.radius * self.radius;
                     let uniform_inv = 1.0 / self.radius;
+                    let zero_hardness = self.hardness <= 0.0;
                     std::array::from_fn(|row| {
                         if row_masks[row] == 0 {
                             return Edge {
@@ -980,7 +991,11 @@ impl Dabs<'_> {
                             });
                             (radius.map(|r| r * r), radius.map(|r| 1.0 / r))
                         };
-                        let (inv_soft, hard_soft) = if NEEDS_DIST {
+                        let (inv_soft, hard_soft) = if !NEEDS_DIST {
+                            ([0.0; LANES], [0.0; LANES])
+                        } else if zero_hardness {
+                            (inverse, [0.0; LANES])
+                        } else {
                             let reach = lanes(&sheet.reach, row);
                             // Keep the soft edge at least a texel wide.
                             let hard: Lanes = std::array::from_fn(|l| self.hardness.min((1.0 - reach[l] * 1.25 * inverse[l]).clamp(0.0, 0.995)));
@@ -989,8 +1004,6 @@ impl Dabs<'_> {
                                 std::array::from_fn(|l| inverse[l] * soft[l]),
                                 std::array::from_fn(|l| hard[l] * soft[l]),
                             )
-                        } else {
-                            ([0.0; LANES], [0.0; LANES])
                         };
                         Edge { radius_sq, inverse, inv_soft, hard_soft }
                     })
@@ -1030,7 +1043,6 @@ impl Dabs<'_> {
                     }
                     facing
                 });
-                let multi_copy = self.copies.len() > 1;
                 for (row, edge) in edges.iter().enumerate() {
                     let active = row_masks[row] & !sat_mask[row];
                     if active == 0 {
@@ -1048,6 +1060,7 @@ impl Dabs<'_> {
                     if hit_mask == 0 {
                         continue;
                     }
+                    touched_rows |= 1u8 << row;
                     let mut weight: Lanes = if NEEDS_DIST {
                         std::array::from_fn(|l| {
                             let distance = (dist_sq[l].sqrt() * edge.inv_soft[l] - edge.hard_soft[l]).clamp(0.0, 1.0);
@@ -1085,25 +1098,26 @@ impl Dabs<'_> {
                         }
                     }
                 }
-                if sat_mask == row_masks {
+                if sat_mask.iter().zip(row_masks).all(|(&s, m)| (s & m) == m) {
                     break 'copies;
                 }
             }
         }
-        if edges.is_none() {
+        if touched_rows == 0 {
             return [0; LANES];
         }
         std::array::from_fn(|row| {
             let rmask = row_masks[row];
-            if rmask == 0 {
+            if rmask == 0 || (touched_rows & (1u8 << row)) == 0 {
                 return 0;
             }
             let mut painted = 0;
+            let row_start = start + row * SIDE;
             for l in 0..LANES {
-                let texel = start + row * SIDE + l;
+                let texel = row_start + l;
                 let weight = 1.0 - remaining[row][l];
                 work.weight[texel] = weight;
-                work.copy[texel] = copies[row][l];
+                work.copy[texel] = if multi_copy { copies[row][l] } else { 0 };
                 painted |= u8::from(weight > 1e-6) << l;
             }
             painted & rmask
@@ -1479,9 +1493,7 @@ impl SurfaceMap {
         });
         self.work_pool = pool.into_inner().unwrap();
         self.held = held.into_inner();
-        let mut painted: Vec<Painted> = slots.into_iter().flatten().collect();
-        painted.sort_unstable_by_key(|tile| tile.tile);
-        painted
+        slots.into_iter().flatten().collect()
     }
 }
 

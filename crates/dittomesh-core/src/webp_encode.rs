@@ -174,14 +174,29 @@ fn predicted(pixels: &[u32], w: usize, h: usize) -> Vec<u8> {
     let bits = if w * h > 1 << 20 { 5 } else { 4 };
     let (columns, rows) = (w.div_ceil(1 << bits), h.div_ceil(1 << bits));
     let costs = byte_costs();
-    let strips = parallel_map(rows, |row| predict_strip(pixels, w, row << bits, ((row + 1) << bits).min(h), bits, costs));
-    let mut modes = Vec::with_capacity(columns * rows);
-    let mut rest = Vec::with_capacity(pixels.len());
-    for (strip_modes, strip) in &strips {
-        modes.extend(strip_modes.iter().map(|&mode| BLACK | u32::from(mode) << 8));
-        rest.extend_from_slice(strip);
+    let mut modes: Vec<u32> = Vec::with_capacity(columns * rows);
+    let mut rest: Vec<u32> = Vec::with_capacity(pixels.len());
+    // SAFETY: `u32` is Copy; every strip `0..rows` writes its disjoint slice of `modes` and `rest` below.
+    unsafe {
+        modes.set_len(columns * rows);
+        rest.set_len(pixels.len());
     }
-    drop(strips);
+    let modes_p = modes.as_mut_ptr() as usize;
+    let rest_p = rest.as_mut_ptr() as usize;
+    crate::pool::parallel_for(rows, 1, |r_beg, r_end| {
+        let mut strip_modes = vec![0u8; columns];
+        for row in r_beg..r_end {
+            let from = row << bits;
+            let to = ((row + 1) << bits).min(h);
+            // SAFETY: each `row` owns disjoint ranges `[row * columns .. (row + 1) * columns]` and `[from * w .. to * w]`.
+            let dst_modes = unsafe { std::slice::from_raw_parts_mut((modes_p as *mut u32).add(row * columns), columns) };
+            let dst_rest = unsafe { std::slice::from_raw_parts_mut((rest_p as *mut u32).add(from * w), (to - from) * w) };
+            predict_strip_into(pixels, w, from, to, bits, costs, &mut strip_modes, dst_rest);
+            for (d, &m) in dst_modes.iter_mut().zip(&strip_modes) {
+                *d = BLACK | u32::from(m) << 8;
+            }
+        }
+    });
     out.write_bits(1, 1);
     out.write_bits(0, 2);
     out.write_bits(bits as u32 - 2, 3);
@@ -236,11 +251,19 @@ fn green_helps(pixels: &[u32], w: usize) -> bool {
 /// The ways of prediction that are tried, by their numbers in the format.
 const MODES: [u8; 11] = [1, 2, 11, 12, 7, 13, 10, 5, 4, 3, 0];
 
-/// The best way for each tile of a strip, and the differences that are left.
-fn predict_strip(pixels: &[u32], w: usize, from: usize, to: usize, bits: usize, costs: &[u16; 256]) -> (Vec<u8>, Vec<u32>) {
-    let columns = w.div_ceil(1 << bits);
-    let mut modes = vec![0u8; columns];
-    let mut rest = vec![0u32; (to - from) * w];
+/// The best way for each tile of a strip, and the differences that are left, written directly into caller buffers.
+#[allow(clippy::too_many_arguments)]
+fn predict_strip_into(
+    pixels: &[u32],
+    w: usize,
+    from: usize,
+    to: usize,
+    bits: usize,
+    costs: &[u16; 256],
+    modes: &mut [u8],
+    rest: &mut [u32],
+) {
+    modes.fill(0);
     for (column, best) in modes.iter_mut().enumerate() {
         let (left, right) = ((column << bits).max(1), ((column + 1) << bits).min(w));
         let mut least = u32::MAX;
@@ -276,7 +299,6 @@ fn predict_strip(pixels: &[u32], w: usize, from: usize, to: usize, bits: usize, 
             apply_row_mode(mode, out, pixels, start, left, right, w);
         }
     }
-    (modes, rest)
 }
 
 fn apply_row_mode(mode: u8, out: &mut [u32], pixels: &[u32], start: usize, left: usize, right: usize, w: usize) {
@@ -818,9 +840,23 @@ fn share_codes(tiles: &[Counts]) -> (Vec<Counts>, Vec<u8>) {
         groups.fill(Counts::NONE);
         tiles.iter().zip(&of_tile).for_each(|(tile, &group)| groups[usize::from(group)].merge(tile));
         let bits: Vec<BitCosts> = groups.iter().map(Counts::bits).collect();
-        of_tile = parallel_map(tiles.len(), |i| {
-            let costs = bits.iter().map(|bits| sparse[i].cost(bits));
-            costs.enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(0, |(group, _)| group as u8)
+        let out_p = of_tile.as_mut_ptr() as usize;
+        let bits_ref = &bits;
+        let sparse_ref = &sparse;
+        crate::pool::parallel_for(tiles.len(), 32, |beg, end| unsafe {
+            let dst = out_p as *mut u8;
+            for i in beg..end {
+                let mut best_g = 0u8;
+                let mut best_c = f32::INFINITY;
+                for (g, b) in bits_ref.iter().enumerate() {
+                    let c = sparse_ref[i].cost(b);
+                    if c < best_c {
+                        best_c = c;
+                        best_g = g as u8;
+                    }
+                }
+                *dst.add(i) = best_g;
+            }
         });
     }
     groups.fill(Counts::NONE);
@@ -868,17 +904,28 @@ fn pixel_costs(pixels: &[u32]) -> Vec<u64> {
         // Without any cost no match would save anything, and pixels that are all the same would be looked at again and again.
         (green[g] + red[r] + blue[b] + alpha[a]).max(1)
     };
-    let parts = parallel_map(pixels.len().div_ceil(PIECE), |i| pixels[i * PIECE..((i + 1) * PIECE).min(pixels.len())].iter().map(cost).sum::<u64>());
+    let n = pixels.len();
+    let n_parts = n.div_ceil(PIECE);
+    let parts = parallel_map(n_parts, |i| pixels[i * PIECE..((i + 1) * PIECE).min(n)].iter().map(cost).sum::<u64>());
     let before: Vec<u64> = parts.iter().scan(0, |sum, part| Some(std::mem::replace(sum, *sum + part))).collect();
-    let mut out = map_parts(pixels.len(), PIECE, |part| {
-        let mut sum = before[part.start / PIECE];
-        pixels[part].iter().map(|px| {
-            let before = sum;
-            sum += cost(px);
-            before
-        }).collect()
+    let mut out: Vec<u64> = Vec::with_capacity(n + 1);
+    // SAFETY: `u64` is Copy; every element `0..n` is written in disjoint chunks below and `n` is written immediately after.
+    unsafe { out.set_len(n + 1); }
+    let out_p = out.as_mut_ptr() as usize;
+    let before_ref = &before;
+    crate::pool::parallel_for(n_parts, 1, |p_beg, p_end| unsafe {
+        let dst = out_p as *mut u64;
+        for p in p_beg..p_end {
+            let start = p * PIECE;
+            let end = (start + PIECE).min(n);
+            let mut sum = before_ref[p];
+            for i in start..end {
+                *dst.add(i) = sum;
+                sum += cost(&pixels[i]);
+            }
+        }
     });
-    out.push(before.last().zip(parts.last()).map_or(0, |(before, part)| before + part));
+    out[n] = before.last().zip(parts.last()).map_or(0, |(before, part)| before + part);
     out
 }
 

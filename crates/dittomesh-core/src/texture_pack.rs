@@ -31,6 +31,67 @@ impl Images<'_> {
     }
 }
 
+/// Packs `rects`, which do not overlap, directly into `images` without reading destination pixels or tracking tile changes.
+pub(crate) fn pack_direct(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], images: &mut Images, opaque: bool) {
+    let tiles = tiles_of(rects);
+    if tiles.is_empty() {
+        return;
+    }
+    let at = |image: &mut Option<&mut [u32]>| image.as_deref_mut().map(|pixels| pixels.as_mut_ptr() as usize);
+    let (base, aorm, normal, emissive) = (at(&mut images.base), at(&mut images.aorm), at(&mut images.normal), at(&mut images.emissive));
+    let srgb = srgb_table();
+    let alpha = if opaque { 0xFF00_0000 } else { 0 };
+    parallel_for(tiles.len(), 2, |from, to| {
+        for &[x0, y0, x1, y1] in &tiles[from..to] {
+            let count = (x1 - x0) as usize;
+            let stride = w as usize;
+            let x0 = x0 as usize;
+            if let Some(image) = base {
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    pack_color(srgb, &composite.base_color.data[src..src + count], alpha, row);
+                }
+            }
+            if let Some(image) = aorm {
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    let planes = [
+                        &composite.height.data[src..src + count],
+                        &composite.ao.data[src..src + count],
+                        &composite.roughness.data[src..src + count],
+                        &composite.metallic.data[src..src + count],
+                    ];
+                    pack_planes(planes, row);
+                }
+            }
+            if let Some(image) = normal {
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    pack_normal(&composite.normal.data[src..src + count], row);
+                }
+            }
+            if let Some(image) = emissive {
+                for y in y0..y1 {
+                    let src = y as usize * stride + x0;
+                    let dst = (h - 1 - y) as usize * stride + x0;
+                    // SAFETY: the images hold a pixel for every texel, and no two tiles share one.
+                    let row = unsafe { std::slice::from_raw_parts_mut((image as *mut u32).add(dst), count) };
+                    pack_glow(srgb, &composite.emissive.data[src..src + count], row);
+                }
+            }
+        }
+    });
+}
+
 /// Packs `rects`, which do not overlap, and returns their tiles with the `PACK_CH_*` bits of the images that got other pixels there.
 pub(crate) fn pack(composite: &Composite, (w, h): (u32, u32), rects: &[Rect], images: &mut Images, opaque: bool) -> Vec<(Rect, u32)> {
     let tiles = tiles_of(rects);
@@ -167,7 +228,8 @@ fn pack_color<const N: usize>(srgb: &[u8; SRGB_STEPS + 1], colors: &[[f32; N]], 
 
 #[inline(always)]
 fn tones(srgb: &[u8; SRGB_STEPS + 1], color: [f32; 3]) -> u32 {
-    let [r, g, b] = color.map(|v| u32::from(srgb[(whole(v, SRGB_STEPS as f32) as usize).min(SRGB_STEPS)]));
+    // SAFETY: `whole(v, SRGB_STEPS as f32)` clamps `v` to `[0.0, 1.0]`, producing `0..=SRGB_STEPS`, and `srgb` has length `SRGB_STEPS + 1`.
+    let [r, g, b] = color.map(|v| u32::from(unsafe { *srgb.get_unchecked(whole(v, SRGB_STEPS as f32) as usize) }));
     (r << 16) | (g << 8) | b
 }
 

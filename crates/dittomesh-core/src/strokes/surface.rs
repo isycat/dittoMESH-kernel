@@ -1,7 +1,7 @@
 //! The triangles of the model in a tree of boxes, to find what a ray meets and what lies near a point.
 
 use super::{V3, add, cross, dot, length, scaled, sub, unit};
-use crate::dynamesh::paint::face_slots;
+use crate::dynamesh::paint::face_slots_cow;
 use crate::hidden_backs::HiddenBacks;
 use crate::pool::parallel_for;
 use crate::scene::Mesh;
@@ -86,7 +86,7 @@ impl PaintSurface {
         let geom = &mesh.geom;
         let tc = geom.tri_count();
         let corners_len = geom.tri_indices.len();
-        let faces = face_slots(&mesh.attrs);
+        let faces = face_slots_cow(&mesh.attrs);
         let slot_of = |t: usize| geom.tri_to_face.get(t).and_then(|&f| faces.get(f as usize)).copied().unwrap_or(0);
 
         if known.hidden_backs != mesh.hidden_backs || known.positions.len() != corners_len || known.slots.len() != tc {
@@ -141,7 +141,7 @@ impl PaintSurface {
 
     fn corners_of_with_uvs(mesh: &Mesh, uvs: Vec<[f32; 2]>, normals: Option<Vec<V3>>) -> Corners {
         let geom = &mesh.geom;
-        let faces = face_slots(&mesh.attrs);
+        let faces = face_slots_cow(&mesh.attrs);
         let corners_len = geom.tri_indices.len();
         let tc = geom.tri_count();
         let positions = if corners_len < 12_288 {

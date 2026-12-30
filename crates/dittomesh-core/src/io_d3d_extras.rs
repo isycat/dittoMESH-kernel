@@ -286,6 +286,10 @@ fn read_column(r: &mut Reader<'_>) -> Result<(AttrDomain, String, AttrColumn), S
 
 /// The set bits, by their place in `order`.
 fn write_bits(out: &mut Vec<u8>, bits: &BitSet, order: impl Iterator<Item = u32>) {
+    if bits.count_ones() == 0 {
+        write_u32(out, 0);
+        return;
+    }
     let set: Vec<u32> = (0u32..).zip(order).filter(|&(_, at)| bits.get(at as usize)).map(|(i, _)| i).collect();
     write_indices(out, &set);
 }
@@ -444,8 +448,8 @@ fn read_own_normals(r: &mut Reader<'_>, mesh: &mut Mesh) -> Result<(), String> {
 
 fn write_columns(out: &mut Vec<u8>, mesh: &Mesh, places: &Places) {
     let vertices = mesh.geom.vertex_count();
-    let faces_identity = places.faces.iter().enumerate().all(|(i, &f)| i as u32 == f);
-    let corners_identity = places.corners.iter().enumerate().all(|(i, &c)| i as u32 == c);
+    let mut faces_identity: Option<bool> = None;
+    let mut corners_identity: Option<bool> = None;
     for ((domain, name), column) in &mesh.attrs.columns {
         let empty_mask = name == semantic::SCULPT_MASK && is_zero(column);
         if *domain == AttrDomain::Edge || column.is_empty() || empty_mask || stored_elsewhere(*domain, name) {
@@ -453,8 +457,14 @@ fn write_columns(out: &mut Vec<u8>, mesh: &Mesh, places: &Places) {
         }
         let borrowed = match domain {
             AttrDomain::Vertex => column.len() == vertices,
-            AttrDomain::Face => faces_identity && column.len() == places.faces.len(),
-            AttrDomain::Corner => corners_identity && column.len() == places.corners.len(),
+            AttrDomain::Face => {
+                column.len() == places.faces.len()
+                    && *faces_identity.get_or_insert_with(|| places.faces.iter().enumerate().all(|(i, &f)| i as u32 == f))
+            }
+            AttrDomain::Corner => {
+                column.len() == places.corners.len()
+                    && *corners_identity.get_or_insert_with(|| places.corners.iter().enumerate().all(|(i, &c)| i as u32 == c))
+            }
             AttrDomain::Mesh => true,
             AttrDomain::Edge => false,
         };

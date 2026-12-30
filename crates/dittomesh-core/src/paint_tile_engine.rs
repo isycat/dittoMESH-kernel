@@ -100,20 +100,21 @@ impl DirtyTileGrid {
         if !self.is_full() {
             return false;
         }
-        let cols_pow2 = self.cols.is_power_of_two();
-        let cols_mask = self.cols.wrapping_sub(1);
-        let cols_shift = self.cols.trailing_zeros();
-        (0..self.tile_count()).all(|idx| {
-            let idx32 = idx as u32;
-            let (tx, ty) = if cols_pow2 {
-                (idx32 & cols_mask, idx32 >> cols_shift)
-            } else {
-                (idx32 % self.cols, idx32 / self.cols)
-            };
-            let tw = (self.width - (tx << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+        let tile = DIRTY_TILE_SIZE as u8;
+        if (self.width & (DIRTY_TILE_SIZE - 1)) == 0 && (self.height & (DIRTY_TILE_SIZE - 1)) == 0 {
+            return self.tile_bounds_px.iter().all(|&b| b == [0, 0, tile, tile]);
+        }
+        for ty in 0..self.rows {
             let th = (self.height - (ty << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
-            self.tile_bounds_px[idx] == [0, 0, tw, th]
-        })
+            let row_base = (ty as usize) * (self.cols as usize);
+            for tx in 0..self.cols {
+                let tw = (self.width - (tx << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+                if self.tile_bounds_px[row_base + (tx as usize)] != [0, 0, tw, th] {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn mark_all(&mut self) {
@@ -124,6 +125,11 @@ impl DirtyTileGrid {
             if let Some(last) = self.bits.last_mut() {
                 *last = (1u64 << rem) - 1;
             }
+        }
+        if (self.width & (DIRTY_TILE_SIZE - 1)) == 0 && (self.height & (DIRTY_TILE_SIZE - 1)) == 0 {
+            let tile = DIRTY_TILE_SIZE as u8;
+            self.tile_bounds_px.fill([0, 0, tile, tile]);
+            return;
         }
         for ty in 0..self.rows {
             let y0 = ty << DIRTY_TILE_SHIFT;
@@ -421,11 +427,25 @@ impl DirtyTileGrid {
 
     /// Whether every texel of every tile is dirty.
     pub fn is_fully_dirty(&self) -> bool {
-        self.is_full() && (0..self.tile_count() as u32).all(|tile| {
-            let (x, y) = (tile % self.cols * DIRTY_TILE_SIZE, tile / self.cols * DIRTY_TILE_SIZE);
-            let whole = [x, y, (x + DIRTY_TILE_SIZE).min(self.width), (y + DIRTY_TILE_SIZE).min(self.height)];
-            self.tile_dirty_pixel_bounds(tile) == Some(whole)
-        })
+        if !self.is_full() {
+            return false;
+        }
+        let tile = DIRTY_TILE_SIZE as u8;
+        if (self.width & (DIRTY_TILE_SIZE - 1)) == 0 && (self.height & (DIRTY_TILE_SIZE - 1)) == 0 {
+            return self.tile_bounds_px.iter().all(|&b| b[0] == 0 && b[1] == 0 && b[2] >= tile && b[3] >= tile);
+        }
+        for ty in 0..self.rows {
+            let th = (self.height - (ty << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+            let row_base = (ty as usize) * (self.cols as usize);
+            for tx in 0..self.cols {
+                let tw = (self.width - (tx << DIRTY_TILE_SHIFT)).min(DIRTY_TILE_SIZE) as u8;
+                let b = self.tile_bounds_px[row_base + (tx as usize)];
+                if b[0] != 0 || b[1] != 0 || b[2] < tw || b[3] < th {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn union_with(&mut self, other: &DirtyTileGrid) {
@@ -626,12 +646,14 @@ impl BelowLayerCache {
 
     /// Drops the tiles unused for longest when there are too many. Those of this step stay.
     pub(crate) fn trim(&mut self) {
-        let mut old: Vec<usize> = (0..self.tiles.len()).filter(|&tile| self.tiles[tile].is_some()).collect();
-        let surplus = old.len().saturating_sub(self.capacity);
+        let live = self.tiles.iter().filter(|t| t.is_some()).count();
+        let surplus = live.saturating_sub(self.capacity);
         if surplus == 0 {
             return;
         }
-        old.retain(|&tile| self.used[tile] != self.step);
+        let mut old: Vec<usize> = (0..self.tiles.len())
+            .filter(|&tile| self.tiles[tile].is_some() && self.used[tile] != self.step)
+            .collect();
         old.sort_unstable_by_key(|&tile| self.step.wrapping_sub(self.used[tile]));
         for &tile in old.iter().rev().take(surplus) {
             self.tiles[tile] = None;

@@ -370,6 +370,21 @@ fn reduce_maps(maps: &PackedPbrMaps, factor: u32, color: bool) -> PackedPbrMaps 
                     } else {
                         for (x, dst) in dst_row.iter_mut().enumerate() {
                             let x_off = x * f;
+                            let first = map[base_row + x_off];
+                            let mut all_same = true;
+                            'same: for sy in 0..f {
+                                let row_start = base_row + sy * src_w + x_off;
+                                for &px in &map[row_start..row_start + f] {
+                                    if px != first {
+                                        all_same = false;
+                                        break 'same;
+                                    }
+                                }
+                            }
+                            if all_same {
+                                *dst = first;
+                                continue;
+                            }
                             let mut sums = [0.0f32; 4];
                             for sy in 0..f {
                                 let row_start = base_row + sy * src_w + x_off;
@@ -539,6 +554,10 @@ fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
         let mask_ptr = mask.as_mut_ptr() as usize;
         let src_ptr = sources.as_mut_ptr() as usize;
         let gutter_src = &stack.uv_gutter_source;
+        let f_shift = f.trailing_zeros();
+        let wide_pow2 = wide.is_power_of_two();
+        let wide_mask = wide.wrapping_sub(1);
+        let wide_shift = wide.trailing_zeros();
         parallel_for(height, 16, |from, to| {
             let m_out = mask_ptr as *mut u8;
             let s_out = src_ptr as *mut u32;
@@ -556,7 +575,9 @@ fn small_frame(stack: &MaterialLayerStack, factor: u32) -> MaterialLayerStack {
                             for dx in 0..f {
                                 let s = gutter_src[row + dx];
                                 if s != u32::MAX {
-                                    found = (s as usize / wide / f * width + s as usize % wide / f) as u32;
+                                    let su = s as usize;
+                                    let (sy, sx) = if wide_pow2 { (su >> wide_shift, su & wide_mask) } else { (su / wide, su % wide) };
+                                    found = ((sy >> f_shift) * width + (sx >> f_shift)) as u32;
                                     break 'block;
                                 }
                             }
