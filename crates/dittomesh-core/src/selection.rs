@@ -1836,6 +1836,10 @@ pub fn select_mirror(
 
     match domain {
         SelectionDomain::Vertex => {
+            let src: Vec<u32> = attrs.vert_select.iter_ones().collect();
+            if src.is_empty() {
+                return 0;
+            }
             let mut items = Vec::with_capacity(topo.vert_count);
             for v in 0..topo.vert_count {
                 if topo.vert_alive.get(v) {
@@ -1843,17 +1847,41 @@ pub fn select_mirror(
                 }
             }
             let tree = VertexKdTree::from_points(items);
-            let src: Vec<u32> = attrs.vert_select.iter_ones().collect();
             if !extend { attrs.vert_select.clear_all(); }
-            for v in src {
-                let mp = mirror_pt([geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
-                if let Some((mv, _)) = tree.nearest_filtered(mp, max_d2, |_| true) {
-                    attrs.vert_select.set(mv as usize, true);
+            if src.len() >= 1024 {
+                let mut found = vec![u32::MAX; src.len()];
+                let found_p = found.as_mut_ptr() as usize;
+                let src_ref = &src;
+                crate::pool::parallel_for(src.len(), 256, |s, e| unsafe {
+                    let dst = found_p as *mut u32;
+                    for i in s..e {
+                        let v = src_ref[i] as usize;
+                        let mp = mirror_pt([geom.px[v], geom.py[v], geom.pz[v]]);
+                        if let Some((mv, _)) = tree.nearest_filtered(mp, max_d2, |_| true) {
+                            *dst.add(i) = mv;
+                        }
+                    }
+                });
+                for mv in found {
+                    if mv != u32::MAX {
+                        attrs.vert_select.set(mv as usize, true);
+                    }
+                }
+            } else {
+                for v in src {
+                    let mp = mirror_pt([geom.px[v as usize], geom.py[v as usize], geom.pz[v as usize]]);
+                    if let Some((mv, _)) = tree.nearest_filtered(mp, max_d2, |_| true) {
+                        attrs.vert_select.set(mv as usize, true);
+                    }
                 }
             }
             attrs.vert_select.count_ones() as u32
         }
         SelectionDomain::Edge => {
+            let src: Vec<u32> = attrs.edge_select.iter_ones().collect();
+            if src.is_empty() {
+                return 0;
+            }
             let ec = topo.edge_v0.len();
             let mut items = Vec::with_capacity(ec);
             for e in 0..ec {
@@ -1870,22 +1898,51 @@ pub fn select_mirror(
                 }
             }
             let tree = VertexKdTree::from_points(items);
-            let src: Vec<u32> = attrs.edge_select.iter_ones().collect();
             if !extend { attrs.edge_select.clear_all(); }
-            for e in src {
-                let (a, b) = (topo.edge_v0[e as usize] as usize, topo.edge_v1[e as usize] as usize);
-                let mid = mirror_pt([
-                    0.5 * (geom.px[a] + geom.px[b]),
-                    0.5 * (geom.py[a] + geom.py[b]),
-                    0.5 * (geom.pz[a] + geom.pz[b]),
-                ]);
-                if let Some((me, _)) = tree.nearest_filtered(mid, max_d2, |_| true) {
-                    attrs.edge_select.set(me as usize, true);
+            if src.len() >= 1024 {
+                let mut found = vec![u32::MAX; src.len()];
+                let found_p = found.as_mut_ptr() as usize;
+                let src_ref = &src;
+                crate::pool::parallel_for(src.len(), 256, |s, e| unsafe {
+                    let dst = found_p as *mut u32;
+                    for i in s..e {
+                        let ei = src_ref[i] as usize;
+                        let (a, b) = (topo.edge_v0[ei] as usize, topo.edge_v1[ei] as usize);
+                        let mid = mirror_pt([
+                            0.5 * (geom.px[a] + geom.px[b]),
+                            0.5 * (geom.py[a] + geom.py[b]),
+                            0.5 * (geom.pz[a] + geom.pz[b]),
+                        ]);
+                        if let Some((me, _)) = tree.nearest_filtered(mid, max_d2, |_| true) {
+                            *dst.add(i) = me;
+                        }
+                    }
+                });
+                for me in found {
+                    if me != u32::MAX {
+                        attrs.edge_select.set(me as usize, true);
+                    }
+                }
+            } else {
+                for e in src {
+                    let (a, b) = (topo.edge_v0[e as usize] as usize, topo.edge_v1[e as usize] as usize);
+                    let mid = mirror_pt([
+                        0.5 * (geom.px[a] + geom.px[b]),
+                        0.5 * (geom.py[a] + geom.py[b]),
+                        0.5 * (geom.pz[a] + geom.pz[b]),
+                    ]);
+                    if let Some((me, _)) = tree.nearest_filtered(mid, max_d2, |_| true) {
+                        attrs.edge_select.set(me as usize, true);
+                    }
                 }
             }
             attrs.edge_select.count_ones() as u32
         }
         SelectionDomain::Face => {
+            let src: Vec<u32> = attrs.face_select.iter_ones().collect();
+            if src.is_empty() {
+                return 0;
+            }
             let fc = topo.face_first_he.len();
             let mut items = Vec::with_capacity(fc);
             let mut centroids = vec![[0.0f32; 3]; fc];
@@ -1897,12 +1954,32 @@ pub fn select_mirror(
                 }
             }
             let tree = VertexKdTree::from_points(items);
-            let src: Vec<u32> = attrs.face_select.iter_ones().collect();
             if !extend { attrs.face_select.clear_all(); }
-            for f in src {
-                let mc = mirror_pt(centroids[f as usize]);
-                if let Some((mf, _)) = tree.nearest_filtered(mc, max_d2, |_| true) {
-                    attrs.face_select.set(mf as usize, true);
+            if src.len() >= 1024 {
+                let mut found = vec![u32::MAX; src.len()];
+                let found_p = found.as_mut_ptr() as usize;
+                let src_ref = &src;
+                let centroids_ref = &centroids;
+                crate::pool::parallel_for(src.len(), 256, |s, e| unsafe {
+                    let dst = found_p as *mut u32;
+                    for i in s..e {
+                        let mc = mirror_pt(centroids_ref[src_ref[i] as usize]);
+                        if let Some((mf, _)) = tree.nearest_filtered(mc, max_d2, |_| true) {
+                            *dst.add(i) = mf;
+                        }
+                    }
+                });
+                for mf in found {
+                    if mf != u32::MAX {
+                        attrs.face_select.set(mf as usize, true);
+                    }
+                }
+            } else {
+                for f in src {
+                    let mc = mirror_pt(centroids[f as usize]);
+                    if let Some((mf, _)) = tree.nearest_filtered(mc, max_d2, |_| true) {
+                        attrs.face_select.set(mf as usize, true);
+                    }
                 }
             }
             attrs.face_select.count_ones() as u32

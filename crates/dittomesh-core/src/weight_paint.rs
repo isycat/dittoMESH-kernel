@@ -294,16 +294,11 @@ impl VertexKdTree {
             return;
         }
         let mut stack = [0u32; 128];
-        let mut sp = 1usize;
+        let mut sp = 0usize;
         let mut overflow: Vec<u32> = Vec::new();
-        while sp > 0 || !overflow.is_empty() {
-            let idx = if let Some(v) = overflow.pop() {
-                v as usize
-            } else {
-                sp -= 1;
-                stack[sp] as usize
-            };
-            let node = self.nodes[idx];
+        let mut cur = 0u32;
+        loop {
+            let node = self.nodes[cur as usize];
             let p = node.point;
             if p[0] >= min[0] && p[0] <= max[0]
                 && p[1] >= min[1] && p[1] <= max[1]
@@ -312,21 +307,31 @@ impl VertexKdTree {
                 out.push(node.vert);
             }
             let ax = node.axis as usize;
-            if node.left != Self::NONE && min[ax] <= p[ax] {
-                if sp < stack.len() {
-                    stack[sp] = node.left;
-                    sp += 1;
-                } else {
-                    overflow.push(node.left);
+            let go_l = node.left != Self::NONE && min[ax] <= p[ax];
+            let go_r = node.right != Self::NONE && max[ax] >= p[ax];
+            if go_l {
+                if go_r {
+                    if sp < stack.len() {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    } else {
+                        overflow.push(node.right);
+                    }
                 }
+                cur = node.left;
+                continue;
             }
-            if node.right != Self::NONE && max[ax] >= p[ax] {
-                if sp < stack.len() {
-                    stack[sp] = node.right;
-                    sp += 1;
-                } else {
-                    overflow.push(node.right);
-                }
+            if go_r {
+                cur = node.right;
+                continue;
+            }
+            if let Some(v) = overflow.pop() {
+                cur = v;
+            } else if sp > 0 {
+                sp -= 1;
+                cur = stack[sp];
+            } else {
+                break;
             }
         }
     }
@@ -425,33 +430,42 @@ impl VertexKdTree {
         let mut best_vert = self.nodes[0].vert;
         let mut best_d2 = f32::INFINITY;
         let mut stack = [(0u32, 0.0f32); 64];
-        let mut sp = 1usize;
-        while sp > 0 {
+        let mut sp = 0usize;
+        let mut cur = (0u32, 0.0f32);
+        loop {
+            let (idx, lb_d2) = cur;
+            if lb_d2 < best_d2 {
+                let node = self.nodes[idx as usize];
+                let dx = node.point[0] - target[0];
+                let dy = node.point[1] - target[1];
+                let dz = node.point[2] - target[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_vert = node.vert;
+                }
+                let diff = target[node.axis as usize] - node.point[node.axis as usize];
+                let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+                let diff2 = diff * diff;
+                let push_far = far != Self::NONE && diff2 < best_d2;
+                if near != Self::NONE {
+                    if push_far && sp < stack.len() {
+                        stack[sp] = (far, diff2);
+                        sp += 1;
+                    }
+                    cur = (near, 0.0);
+                    continue;
+                }
+                if push_far {
+                    cur = (far, diff2);
+                    continue;
+                }
+            }
+            if sp == 0 {
+                break;
+            }
             sp -= 1;
-            let (idx, lb_d2) = stack[sp];
-            if lb_d2 >= best_d2 {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            let dx = node.point[0] - target[0];
-            let dy = node.point[1] - target[1];
-            let dz = node.point[2] - target[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_vert = node.vert;
-            }
-            let diff = target[node.axis as usize] - node.point[node.axis as usize];
-            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
-            let diff2 = diff * diff;
-            if far != Self::NONE && diff2 < best_d2 && sp < stack.len() {
-                stack[sp] = (far, diff2);
-                sp += 1;
-            }
-            if near != Self::NONE && sp < stack.len() {
-                stack[sp] = (near, 0.0);
-                sp += 1;
-            }
+            cur = stack[sp];
         }
         best_vert as usize
     }
@@ -470,45 +484,49 @@ impl VertexKdTree {
         let mut best_vert = u32::MAX;
         let mut best_d2 = max_d2;
         let mut stack = [(0u32, 0.0f32); 128];
-        let mut sp = 1usize;
+        let mut sp = 0usize;
         let mut overflow: Vec<(u32, f32)> = Vec::new();
-        while sp > 0 || !overflow.is_empty() {
-            let (idx, lb_d2) = if let Some(v) = overflow.pop() {
-                v
-            } else {
+        let mut cur = (0u32, 0.0f32);
+        loop {
+            let (idx, lb_d2) = cur;
+            if lb_d2 < best_d2 {
+                let node = self.nodes[idx as usize];
+                let dx = node.point[0] - target[0];
+                let dy = node.point[1] - target[1];
+                let dz = node.point[2] - target[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 && accept(node.vert) {
+                    best_d2 = d2;
+                    best_vert = node.vert;
+                }
+                let diff = target[node.axis as usize] - node.point[node.axis as usize];
+                let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+                let diff2 = diff * diff;
+                let push_far = far != Self::NONE && diff2 < best_d2;
+                if near != Self::NONE {
+                    if push_far {
+                        if sp < stack.len() {
+                            stack[sp] = (far, diff2);
+                            sp += 1;
+                        } else {
+                            overflow.push((far, diff2));
+                        }
+                    }
+                    cur = (near, 0.0);
+                    continue;
+                }
+                if push_far {
+                    cur = (far, diff2);
+                    continue;
+                }
+            }
+            if let Some(v) = overflow.pop() {
+                cur = v;
+            } else if sp > 0 {
                 sp -= 1;
-                stack[sp]
-            };
-            if lb_d2 >= best_d2 {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            let dx = node.point[0] - target[0];
-            let dy = node.point[1] - target[1];
-            let dz = node.point[2] - target[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < best_d2 && accept(node.vert) {
-                best_d2 = d2;
-                best_vert = node.vert;
-            }
-            let diff = target[node.axis as usize] - node.point[node.axis as usize];
-            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
-            let diff2 = diff * diff;
-            if far != Self::NONE && diff2 < best_d2 {
-                if sp < stack.len() {
-                    stack[sp] = (far, diff2);
-                    sp += 1;
-                } else {
-                    overflow.push((far, diff2));
-                }
-            }
-            if near != Self::NONE {
-                if sp < stack.len() {
-                    stack[sp] = (near, 0.0);
-                    sp += 1;
-                } else {
-                    overflow.push((near, 0.0));
-                }
+                cur = stack[sp];
+            } else {
+                break;
             }
         }
         if best_vert == u32::MAX { None } else { Some((best_vert, best_d2)) }
@@ -526,43 +544,47 @@ impl VertexKdTree {
             return false;
         }
         let mut stack = [(0u32, 0.0f32); 128];
-        let mut sp = 1usize;
+        let mut sp = 0usize;
         let mut overflow: Vec<(u32, f32)> = Vec::new();
-        while sp > 0 || !overflow.is_empty() {
-            let (idx, lb_d2) = if let Some(v) = overflow.pop() {
-                v
-            } else {
+        let mut cur = (0u32, 0.0f32);
+        loop {
+            let (idx, lb_d2) = cur;
+            if lb_d2 <= max_d2 {
+                let node = self.nodes[idx as usize];
+                let dx = node.point[0] - target[0];
+                let dy = node.point[1] - target[1];
+                let dz = node.point[2] - target[2];
+                if dx * dx + dy * dy + dz * dz <= max_d2 && accept(node.vert) {
+                    return true;
+                }
+                let diff = target[node.axis as usize] - node.point[node.axis as usize];
+                let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+                let diff2 = diff * diff;
+                let push_far = far != Self::NONE && diff2 <= max_d2;
+                if near != Self::NONE {
+                    if push_far {
+                        if sp < stack.len() {
+                            stack[sp] = (far, diff2);
+                            sp += 1;
+                        } else {
+                            overflow.push((far, diff2));
+                        }
+                    }
+                    cur = (near, 0.0);
+                    continue;
+                }
+                if push_far {
+                    cur = (far, diff2);
+                    continue;
+                }
+            }
+            if let Some(v) = overflow.pop() {
+                cur = v;
+            } else if sp > 0 {
                 sp -= 1;
-                stack[sp]
-            };
-            if lb_d2 > max_d2 {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            let dx = node.point[0] - target[0];
-            let dy = node.point[1] - target[1];
-            let dz = node.point[2] - target[2];
-            if dx * dx + dy * dy + dz * dz <= max_d2 && accept(node.vert) {
-                return true;
-            }
-            let diff = target[node.axis as usize] - node.point[node.axis as usize];
-            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
-            let diff2 = diff * diff;
-            if far != Self::NONE && diff2 <= max_d2 {
-                if sp < stack.len() {
-                    stack[sp] = (far, diff2);
-                    sp += 1;
-                } else {
-                    overflow.push((far, diff2));
-                }
-            }
-            if near != Self::NONE {
-                if sp < stack.len() {
-                    stack[sp] = (near, 0.0);
-                    sp += 1;
-                } else {
-                    overflow.push((near, 0.0));
-                }
+                cur = stack[sp];
+            } else {
+                break;
             }
         }
         false
@@ -578,44 +600,53 @@ impl VertexKdTree {
             return (best_id, best_d2, 0);
         }
         let mut stack = [(0u32, 0.0f32); 64];
-        let mut sp = 1usize;
-        while sp > 0 {
-            sp -= 1;
-            let (idx, lb_d2) = stack[sp];
+        let mut sp = 0usize;
+        let mut cur = (0u32, 0.0f32);
+        loop {
+            let (idx, lb_d2) = cur;
             let cutoff = if found == 4 { best_d2[3] } else { f32::INFINITY };
-            if lb_d2 >= cutoff {
-                continue;
-            }
-            let node = self.nodes[idx as usize];
-            let dx = node.point[0] - target[0];
-            let dy = node.point[1] - target[1];
-            let dz = node.point[2] - target[2];
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if found < 4 || d2 < best_d2[3] {
-                let mut pos = found.min(3);
-                if found < 4 {
-                    found += 1;
+            if lb_d2 < cutoff {
+                let node = self.nodes[idx as usize];
+                let dx = node.point[0] - target[0];
+                let dy = node.point[1] - target[1];
+                let dz = node.point[2] - target[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if found < 4 || d2 < best_d2[3] {
+                    let mut pos = found.min(3);
+                    if found < 4 {
+                        found += 1;
+                    }
+                    while pos > 0 && d2 < best_d2[pos - 1] {
+                        best_d2[pos] = best_d2[pos - 1];
+                        best_id[pos] = best_id[pos - 1];
+                        pos -= 1;
+                    }
+                    best_d2[pos] = d2;
+                    best_id[pos] = node.vert;
                 }
-                while pos > 0 && d2 < best_d2[pos - 1] {
-                    best_d2[pos] = best_d2[pos - 1];
-                    best_id[pos] = best_id[pos - 1];
-                    pos -= 1;
+                let next_cutoff = if found == 4 { best_d2[3] } else { f32::INFINITY };
+                let diff = target[node.axis as usize] - node.point[node.axis as usize];
+                let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
+                let diff2 = diff * diff;
+                let push_far = far != Self::NONE && diff2 < next_cutoff;
+                if near != Self::NONE {
+                    if push_far && sp < stack.len() {
+                        stack[sp] = (far, diff2);
+                        sp += 1;
+                    }
+                    cur = (near, 0.0);
+                    continue;
                 }
-                best_d2[pos] = d2;
-                best_id[pos] = node.vert;
+                if push_far {
+                    cur = (far, diff2);
+                    continue;
+                }
             }
-            let next_cutoff = if found == 4 { best_d2[3] } else { f32::INFINITY };
-            let diff = target[node.axis as usize] - node.point[node.axis as usize];
-            let (near, far) = if diff <= 0.0 { (node.left, node.right) } else { (node.right, node.left) };
-            let diff2 = diff * diff;
-            if far != Self::NONE && diff2 < next_cutoff && sp < stack.len() {
-                stack[sp] = (far, diff2);
-                sp += 1;
+            if sp == 0 {
+                break;
             }
-            if near != Self::NONE && sp < stack.len() {
-                stack[sp] = (near, 0.0);
-                sp += 1;
-            }
+            sp -= 1;
+            cur = stack[sp];
         }
         (best_id, best_d2, found)
     }

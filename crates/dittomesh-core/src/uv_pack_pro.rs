@@ -2259,44 +2259,105 @@ fn cut_island_seam_tree(
     }
     seam_verts.push(pole_a);
 
-    // Flat 2-ring integrated Gaussian curvature (zero HashMaps!).
-    let mut gauss_k = vec![0.0f32; nv];
-    for v in 0..nv {
-        gauss_k[v] = std::f32::consts::TAU - angle_sum[v];
-    }
-    let mut seen_mark = vec![0u32; nv];
-    let mut stamp = 0u32;
+    // Flat 2-ring integrated Gaussian curvature (L1 stack-resident dedup, parallel on large islands).
+    let gauss_k: Vec<f32> = angle_sum.iter().map(|&a| std::f32::consts::TAU - a).collect();
     let min_gauss = if strong_back_bias { 0.35 } else { 0.45 };
     let min_patch = if strong_back_bias { 0.55 } else { 0.65 };
-    let mut cone_cands: Vec<(u32, f32)> = Vec::new();
-    for v in 0..nv {
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            seen_mark.fill(0);
-            stamp = 1;
-        }
-        seen_mark[v] = stamp;
-        let mut sk = gauss_k[v];
-        let s1 = row_ptr[v] as usize;
-        let e1 = row_ptr[v + 1] as usize;
-        for &(n1, _) in &adj[s1..e1] {
-            let u1 = n1 as usize;
-            if seen_mark[u1] != stamp {
-                seen_mark[u1] = stamp;
-                sk += gauss_k[u1];
+    let scan_range = |v_beg: usize, v_end: usize, out: &mut Vec<(u32, f32)>| {
+        const SMALL_CAP: usize = 128;
+        const SMALL_MASK: usize = SMALL_CAP - 1;
+        let mut small = [(0u32, 0u32); SMALL_CAP];
+        let mut stamp = 0u32;
+        let mut big_seen: Vec<u32> = Vec::new();
+        let mut big_stamp = 0u32;
+        for v in v_beg..v_end {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                small.fill((0, 0));
+                stamp = 1;
             }
-            let s2 = row_ptr[u1] as usize;
-            let e2 = row_ptr[u1 + 1] as usize;
-            for &(n2, _) in &adj[s2..e2] {
-                let u2 = n2 as usize;
-                if seen_mark[u2] != stamp {
-                    seen_mark[u2] = stamp;
-                    sk += gauss_k[u2];
+            let mut spilled = false;
+            let mut small_cnt = 1usize;
+            let h0 = ((v as u32).wrapping_mul(0x9E37_79B1) >> 25) as usize & SMALL_MASK;
+            small[h0] = (v as u32, stamp);
+            let mut sk = gauss_k[v];
+            let mut try_visit = |u: usize, sk: &mut f32| {
+                let uu = u as u32;
+                if !spilled {
+                    let mut slot = (uu.wrapping_mul(0x9E37_79B1) >> 25) as usize & SMALL_MASK;
+                    loop {
+                        let (k, st) = small[slot];
+                        if st != stamp {
+                            if small_cnt < 64 {
+                                small[slot] = (uu, stamp);
+                                small_cnt += 1;
+                                *sk += gauss_k[u];
+                                return;
+                            }
+                            spilled = true;
+                            if big_seen.is_empty() {
+                                big_seen.resize(nv, 0);
+                            }
+                            big_stamp = big_stamp.wrapping_add(1);
+                            if big_stamp == 0 {
+                                big_seen.fill(0);
+                                big_stamp = 1;
+                            }
+                            for &(sk_u, sk_st) in &small {
+                                if sk_st == stamp {
+                                    big_seen[sk_u as usize] = big_stamp;
+                                }
+                            }
+                            big_seen[u] = big_stamp;
+                            *sk += gauss_k[u];
+                            return;
+                        }
+                        if k == uu {
+                            return;
+                        }
+                        slot = (slot + 1) & SMALL_MASK;
+                    }
+                } else if big_seen[u] != big_stamp {
+                    big_seen[u] = big_stamp;
+                    *sk += gauss_k[u];
+                }
+            };
+            let s1 = row_ptr[v] as usize;
+            let e1 = row_ptr[v + 1] as usize;
+            for &(n1, _) in &adj[s1..e1] {
+                let u1 = n1 as usize;
+                try_visit(u1, &mut sk);
+                let s2 = row_ptr[u1] as usize;
+                let e2 = row_ptr[u1 + 1] as usize;
+                for &(n2, _) in &adj[s2..e2] {
+                    try_visit(n2 as usize, &mut sk);
                 }
             }
+            if gauss_k[v] >= min_gauss || sk >= min_patch {
+                out.push((v as u32, gauss_k[v].max(sk * 0.70)));
+            }
         }
-        if gauss_k[v] >= min_gauss || sk >= min_patch {
-            cone_cands.push((v as u32, gauss_k[v].max(sk * 0.70)));
+    };
+    let mut cone_cands: Vec<(u32, f32)> = Vec::new();
+    if nv < 8192 {
+        scan_range(0, nv, &mut cone_cands);
+    } else {
+        const CHUNK: usize = 2048;
+        let n_chunks = nv.div_ceil(CHUNK);
+        let mut parts: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_chunks];
+        let parts_p = parts.as_mut_ptr() as usize;
+        crate::pool::parallel_for(n_chunks, 1, |cb, ce| unsafe {
+            let p = parts_p as *mut Vec<(u32, f32)>;
+            for ci in cb..ce {
+                let v_beg = ci * CHUNK;
+                let v_end = (v_beg + CHUNK).min(nv);
+                scan_range(v_beg, v_end, &mut *p.add(ci));
+            }
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        cone_cands.reserve(total);
+        for part in parts {
+            cone_cands.extend(part);
         }
     }
 

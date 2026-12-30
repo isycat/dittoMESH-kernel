@@ -1231,16 +1231,15 @@ impl Pbvh {
         }
 
         // Large meshes: hierarchical BVH traversal -> 8-wide SIMD leaf cluster culling!
+        if !self.nodes[0].aabb.intersects_sphere(center, r2) {
+            return;
+        }
         let mut stack = [0u32; 64];
         let mut sp = 0usize;
-        if self.nodes[0].aabb.intersects_sphere(center, r2) {
-            stack[0] = 0;
-            sp = 1;
-        }
         let mut tmp_hits = [0u32; 8];
-        while sp > 0 {
-            sp -= 1;
-            let node = self.nodes[stack[sp] as usize];
+        let mut cur = 0u32;
+        loop {
+            let node = self.nodes[cur as usize];
             if node.is_leaf() {
                 let start = node.left as usize;
                 let cnt = node.leaf_count() as usize;
@@ -1266,21 +1265,28 @@ impl Pbvh {
             } else {
                 let left = node.left;
                 let right = node.right_or_count;
-                if (left as usize) < self.nodes.len()
-                    && self.nodes[left as usize].aabb.intersects_sphere(center, r2)
-                    && sp < stack.len()
-                {
-                    stack[sp] = left;
-                    sp += 1;
+                let hit_l = (left as usize) < self.nodes.len()
+                    && self.nodes[left as usize].aabb.intersects_sphere(center, r2);
+                let hit_r = (right as usize) < self.nodes.len()
+                    && self.nodes[right as usize].aabb.intersects_sphere(center, r2);
+                if hit_l {
+                    if hit_r && sp < stack.len() {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                    cur = left;
+                    continue;
                 }
-                if (right as usize) < self.nodes.len()
-                    && self.nodes[right as usize].aabb.intersects_sphere(center, r2)
-                    && sp < stack.len()
-                {
-                    stack[sp] = right;
-                    sp += 1;
+                if hit_r {
+                    cur = right;
+                    continue;
                 }
             }
+            if sp == 0 {
+                break;
+            }
+            sp -= 1;
+            cur = stack[sp];
         }
     }
 
@@ -1465,85 +1471,94 @@ impl Pbvh {
             return best_hit;
         }
 
-        // Zero-allocation front-to-back BVH traversal with live `best_t` pruning.
+        // Zero-allocation front-to-back BVH traversal with live `best_t` pruning and direct near-child descent.
+        let Some(t_root) = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[0].aabb) else {
+            return None;
+        };
         let mut stack = [(0u32, 0.0f32); 64];
         let mut sp = 0usize;
-        if let Some(t_root) = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[0].aabb) {
-            stack[0] = (0, t_root);
-            sp = 1;
-        }
         let mut tmp_ids = [0u32; 8];
         let mut tmp_t = [0.0f32; 8];
         let mut leaf_hits = [(0.0f32, 0u32); 8];
-        while sp > 0 {
+        let mut cur = (0u32, t_root);
+        loop {
+            let (ni, t_node) = cur;
+            if t_node <= best_t {
+                let node = self.nodes[ni as usize];
+                if node.is_leaf() {
+                    let start = node.left as usize;
+                    let cnt = node.leaf_count() as usize;
+                    let n_hits = unsafe {
+                        dm_zig_ray_aabb_cull(
+                            self.leaf_min_x.as_ptr().add(start),
+                            self.leaf_min_y.as_ptr().add(start),
+                            self.leaf_min_z.as_ptr().add(start),
+                            self.leaf_max_x.as_ptr().add(start),
+                            self.leaf_max_y.as_ptr().add(start),
+                            self.leaf_max_z.as_ptr().add(start),
+                            cnt,
+                            origin[0],
+                            origin[1],
+                            origin[2],
+                            inv_dir[0],
+                            inv_dir[1],
+                            inv_dir[2],
+                            best_t,
+                            tmp_ids.as_mut_ptr(),
+                            tmp_t.as_mut_ptr(),
+                        )
+                    } as usize;
+                    for k in 0..n_hits {
+                        leaf_hits[k] = (tmp_t[k], node.left + tmp_ids[k]);
+                    }
+                    if n_hits > 1 {
+                        leaf_hits[..n_hits].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    for &(t_near, leaf_idx) in &leaf_hits[..n_hits] {
+                        if t_near > best_t {
+                            break;
+                        }
+                        test_leaf(t_near, leaf_idx, &mut best_t, &mut best_hit);
+                    }
+                } else {
+                    let left = node.left;
+                    let right = node.right_or_count;
+                    let tl = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[left as usize].aabb);
+                    let tr = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[right as usize].aabb);
+                    match (tl, tr) {
+                        (Some(a), Some(b)) if a < b => {
+                            if sp < stack.len() {
+                                stack[sp] = (right, b);
+                                sp += 1;
+                            }
+                            cur = (left, a);
+                            continue;
+                        }
+                        (Some(a), Some(b)) => {
+                            if sp < stack.len() {
+                                stack[sp] = (left, a);
+                                sp += 1;
+                            }
+                            cur = (right, b);
+                            continue;
+                        }
+                        (Some(a), None) => {
+                            cur = (left, a);
+                            continue;
+                        }
+                        (None, Some(b)) => {
+                            cur = (right, b);
+                            continue;
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            if sp == 0 {
+                break;
+            }
             sp -= 1;
-            let (ni, t_node) = stack[sp];
-            if t_node > best_t {
-                continue;
-            }
-            let node = self.nodes[ni as usize];
-            if node.is_leaf() {
-                let start = node.left as usize;
-                let cnt = node.leaf_count() as usize;
-                let n_hits = unsafe {
-                    dm_zig_ray_aabb_cull(
-                        self.leaf_min_x.as_ptr().add(start),
-                        self.leaf_min_y.as_ptr().add(start),
-                        self.leaf_min_z.as_ptr().add(start),
-                        self.leaf_max_x.as_ptr().add(start),
-                        self.leaf_max_y.as_ptr().add(start),
-                        self.leaf_max_z.as_ptr().add(start),
-                        cnt,
-                        origin[0],
-                        origin[1],
-                        origin[2],
-                        inv_dir[0],
-                        inv_dir[1],
-                        inv_dir[2],
-                        best_t,
-                        tmp_ids.as_mut_ptr(),
-                        tmp_t.as_mut_ptr(),
-                    )
-                } as usize;
-                for k in 0..n_hits {
-                    leaf_hits[k] = (tmp_t[k], node.left + tmp_ids[k]);
-                }
-                if n_hits > 1 {
-                    leaf_hits[..n_hits].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                }
-                for &(t_near, leaf_idx) in &leaf_hits[..n_hits] {
-                    if t_near > best_t {
-                        break;
-                    }
-                    test_leaf(t_near, leaf_idx, &mut best_t, &mut best_hit);
-                }
-            } else {
-                let left = node.left;
-                let right = node.right_or_count;
-                let tl = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[left as usize].aabb);
-                let tr = ray_hits_aabb(origin, inv_dir, best_t, self.nodes[right as usize].aabb);
-                match (tl, tr) {
-                    (Some(a), Some(b)) if a < b && sp + 2 <= stack.len() => {
-                        stack[sp] = (right, b);
-                        stack[sp + 1] = (left, a);
-                        sp += 2;
-                    }
-                    (Some(a), Some(b)) if sp + 2 <= stack.len() => {
-                        stack[sp] = (left, a);
-                        stack[sp + 1] = (right, b);
-                        sp += 2;
-                    }
-                    (Some(a), _) if sp < stack.len() => {
-                        stack[sp] = (left, a);
-                        sp += 1;
-                    }
-                    (_, Some(b)) if sp < stack.len() => {
-                        stack[sp] = (right, b);
-                        sp += 1;
-                    }
-                    _ => {}
-                }
-            }
+            cur = stack[sp];
         }
         best_hit
     }
