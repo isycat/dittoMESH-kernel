@@ -845,14 +845,37 @@ impl Piece {
             (Group::Emissive, EMISSIVE, 3),
         ];
         let weight = |mask: Option<&[[f32; 1]]>, s: usize| (opacity * mask.map_or(1.0, |mask| mask[s][0])).clamp(0.0, 1.0);
-        self.for_spans(|span, row, _| {
-            let mask = mask.map(|mask| mask.row(span.y, span.x0, span.x1));
+        self.for_spans(|span, row, source| {
+            let len = row.len;
+            let weights = &mut source.weights[0][..len];
+            let any = match mask {
+                Some(mask) => {
+                    let mrow = mask.row(span.y, span.x0, span.x1);
+                    let mut any = false;
+                    for (w, m) in weights.iter_mut().zip(mrow) {
+                        let v = (opacity * m[0]).clamp(0.0, 1.0);
+                        *w = v;
+                        any |= v > 0.0;
+                    }
+                    any
+                }
+                None => {
+                    let v = opacity.clamp(0.0, 1.0);
+                    weights.fill(v);
+                    v > 0.0
+                }
+            };
+            if !any {
+                return;
+            }
             let at = (span.y - top) * (right - left) + span.x0 - left;
             for (_, first, planes) in groups.into_iter().filter(|(group, ..)| rules.on[*group as usize]) {
                 for plane in first..first + planes {
                     let [lane] = row.planes(plane);
-                    let to = &other.planes[plane * count + at..][..lane.len()];
-                    lane.iter_mut().zip(to).enumerate().for_each(|(s, (value, to))| *value += (to - *value) * weight(mask, s));
+                    let to = &other.planes[plane * count + at..][..len];
+                    for ((value, to), &w) in lane.iter_mut().zip(to).zip(weights.iter()) {
+                        *value += (to - *value) * w;
+                    }
                 }
             }
         });
@@ -1173,21 +1196,24 @@ impl Piece {
             (Group::Emissive, EMISSIVE, 3),
         ];
         self.for_spans(|span, row, source| {
+            let (active, full) = source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
+            if active == 0 {
+                return;
+            }
             let at = (span.y - top) * (right - left) + span.x0 - left;
             for (group, first, planes) in GROUP_PLANES {
-                if !rules.on[group as usize] {
+                if active & (1u8 << (group as usize)) == 0 {
                     continue;
                 }
                 for plane in first..first + planes {
                     source.planes[plane][..row.len].copy_from_slice(&inner.planes[plane * count + at..][..row.len]);
                 }
             }
-            let (active, full) = source.weigh_evenly(rules, mask.map(|mask| mask.row(span.y, span.x0, span.x1)), row.len);
             if let Some(white) = white {
                 for (group, first, planes) in
                     [(Group::Base, BASE, 3), (Group::Opacity, OPACITY, 1), (Group::Metallic, METALLIC, 1), (Group::Roughness, ROUGHNESS, 1), (Group::Height, HEIGHT, 1)]
                 {
-                    if !rules.on[group as usize] {
+                    if active & (1u8 << (group as usize)) == 0 {
                         continue;
                     }
                     for s in 0..row.len {
@@ -1200,7 +1226,7 @@ impl Piece {
                     }
                 }
                 row.blend(source, rules);
-            } else if active != 0 {
+            } else {
                 row.blend_masked(source, rules, Some(active), Some(full));
             }
         });

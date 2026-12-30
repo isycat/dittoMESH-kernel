@@ -777,8 +777,17 @@ impl LayerFilter {
             }
             Self::Hsl { lightness, .. } => lane.iter_mut().for_each(|v| *v = (*v + lightness).clamp(0.0, 1.0)),
             Self::PerceptiveHsl { lightness, .. } => {
-                let (mut green, mut blue) = (lane.to_vec(), lane.to_vec());
-                shift_oklab([lane, &mut green, &mut blue], 0.0, 0.0, *lightness);
+                if lane.len() <= 64 {
+                    let mut green = [0.0f32; 64];
+                    let mut blue = [0.0f32; 64];
+                    let n = lane.len();
+                    green[..n].copy_from_slice(lane);
+                    blue[..n].copy_from_slice(lane);
+                    shift_oklab([lane, &mut green[..n], &mut blue[..n]], 0.0, 0.0, *lightness);
+                } else {
+                    let (mut green, mut blue) = (lane.to_vec(), lane.to_vec());
+                    shift_oklab([lane, &mut green, &mut blue], 0.0, 0.0, *lightness);
+                }
             }
             Self::Invert => lane.iter_mut().for_each(|v| *v = 1.0 - *v),
             _ => unreachable!("see runs_on_lanes"),

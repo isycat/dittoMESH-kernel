@@ -5775,6 +5775,14 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
     let dst_p = out.data.as_mut_ptr() as usize;
     let mr = max_radius.clamp(0.5, 16.0);
     let max_r = mr.round() as i32;
+    let mut step_lut = [1usize; 17];
+    let mut inv_area_lut = [1.0f32; 17];
+    for rad in 1usize..=16 {
+        let step_u = (rad / 3).max(1);
+        let taps_1d = (2 * rad) / step_u + 1;
+        step_lut[rad] = step_u;
+        inv_area_lut[rad] = 1.0 / ((taps_1d * taps_1d).max(1) as f32);
+    }
     let w_pow2 = w.is_power_of_two();
     let h_pow2 = h.is_power_of_two();
     let w_mask = w.wrapping_sub(1);
@@ -5802,13 +5810,12 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                     continue;
                 }
                 let rad_u = rad as usize;
-                let step = (rad / 3).max(1);
+                let step_u = step_lut[rad_u];
+                let step = step_u as i32;
                 let mut acc = [0.0f32; 4];
                 if x >= rad_u && x + rad_u < w {
                     let start_x = x - rad_u;
                     let end_x = x + rad_u;
-                    let step_u = step as usize;
-                    let taps_1d = (end_x - start_x) / step_u + 1;
                     let mut oy = -rad;
                     while oy <= rad {
                         let srow = &src.data[row_offsets[(oy + max_r) as usize]..][..w];
@@ -5823,7 +5830,7 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                         }
                         oy += step;
                     }
-                    let inv = 1.0 / ((taps_1d * taps_1d).max(1) as f32);
+                    let inv = inv_area_lut[rad_u];
                     *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
                 } else {
                     let mut wx_buf = [0usize; 16];
@@ -5838,7 +5845,6 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                         wx_len += 1;
                         ox += step;
                     }
-                    let mut cnt = 0u32;
                     let mut oy = -rad;
                     while oy <= rad {
                         let srow = &src.data[row_offsets[(oy + max_r) as usize]..][..w];
@@ -5849,10 +5855,9 @@ pub fn eval_non_uniform_blur(src: &Tex2D, intensity_map: &Tex2D, max_radius: f32
                             acc[2] += c[2];
                             acc[3] += c[3];
                         }
-                        cnt += wx_len as u32;
                         oy += step;
                     }
-                    let inv = 1.0 / (cnt.max(1) as f32);
+                    let inv = inv_area_lut[rad_u];
                     *dst.add(row + x) = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
                 }
             }

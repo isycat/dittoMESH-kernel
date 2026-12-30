@@ -1975,10 +1975,9 @@ fn solve_slim_island_with_options(
         let use_par_tris = n_ref >= 12_000;
         let tri_chunk = 4096usize;
         let n_tri_chunks = n_ref.div_ceil(tri_chunk).max(1);
-        let compute_energy = |cur_uv: &[[f64; 2]], bijective: bool| -> (f64, bool) {
+        let compute_energy = |cur_uv: &[[f64; 2]], bijective: bool, partials: &mut [(f64, bool)]| -> (f64, bool) {
             let (mut e, all_pos) = if use_par_tris {
                 let aborted = std::sync::atomic::AtomicBool::new(false);
-                let mut partials = vec![(0.0f64, true); n_tri_chunks];
                 let partials_p = partials.as_mut_ptr() as usize;
                 crate::pool::parallel_for(n_tri_chunks, 1, |cs, ce| {
                     let out = partials_p as *mut (f64, bool);
@@ -2022,7 +2021,7 @@ fn solve_slim_island_with_options(
                 }
                 let mut sum = 0.0f64;
                 let mut pos = true;
-                for &(pe, pp) in &partials {
+                for &(pe, pp) in partials.iter() {
                     sum += pe;
                     pos &= pp;
                 }
@@ -2080,6 +2079,16 @@ fn solve_slim_island_with_options(
         const PCG_CHUNK: usize = 2048;
         let n_pcg_chunks = if use_par_pcg { nl.div_ceil(PCG_CHUNK) } else { 0 };
         let mut pcg_sums = vec![0.0f64; n_pcg_chunks];
+        let mut energy_partials = if use_par_tris {
+            vec![(0.0f64, true); n_tri_chunks]
+        } else {
+            Vec::new()
+        };
+        let mut step_chunk_min = if use_par_tris {
+            vec![1.0f64; n_tri_chunks]
+        } else {
+            Vec::new()
+        };
         let mut slim_tri_m: Vec<([f64; 4], [f64; 3])> = if use_par_tris {
             vec![([0.0; 4], [0.0; 3]); n_ref]
         } else {
@@ -2092,7 +2101,7 @@ fn solve_slim_island_with_options(
         let max_pcg = if nl > 3000 { 32 } else { 24 };
         let max_outer = iterations.clamp(1, 30);
         // Re-check bijectivity AFTER UV scale normalization so scaling by s < 1 never makes cur_energy = INFINITY!
-        let (e_init, all_pos_init) = compute_energy(&uv, false);
+        let (e_init, all_pos_init) = compute_energy(&uv, false, &mut energy_partials);
         let mut has_bijective_init = all_pos_init;
         let mut cur_energy = e_init;
 
@@ -2543,8 +2552,7 @@ fn solve_slim_island_with_options(
             let mut max_step = 1.0f64;
             if has_bijective_init {
                 if use_par_tris {
-                    let mut chunk_min = vec![1.0f64; n_tri_chunks];
-                    let cm_p = chunk_min.as_mut_ptr() as usize;
+                    let cm_p = step_chunk_min.as_mut_ptr() as usize;
                     crate::pool::parallel_for(n_tri_chunks, 1, |cs, ce| {
                         let out = cm_p as *mut f64;
                         for ci in cs..ce {
@@ -2585,7 +2593,7 @@ fn solve_slim_island_with_options(
                             unsafe { *out.add(ci) = local_min; }
                         }
                     });
-                    for &cm in &chunk_min {
+                    for &cm in &step_chunk_min {
                         if cm < max_step {
                             max_step = cm;
                         }
@@ -2646,7 +2654,7 @@ fn solve_slim_island_with_options(
                         trial[i][1] = uv[i][1] + step * (x[i][1] - uv[i][1]);
                     }
                 }
-                let (e_new, all_pos) = compute_energy(&trial, has_bijective_init);
+                let (e_new, all_pos) = compute_energy(&trial, has_bijective_init, &mut energy_partials);
                 if e_new.is_finite() && e_new <= cur_energy {
                     uv.copy_from_slice(&trial);
                     let rel_drop = (cur_energy - e_new) / cur_energy.max(1e-12);
@@ -4014,10 +4022,9 @@ pub fn uv_relax_corner_islands(
         let use_par_tris = n_ref >= 12_000;
         let tri_chunk = 4096usize;
         let n_tri_chunks = n_ref.div_ceil(tri_chunk).max(1);
-        let compute_energy = |cur: &[[f64; 2]], strict_bijective: bool| -> f64 {
+        let compute_energy = |cur: &[[f64; 2]], strict_bijective: bool, partials: &mut [f64]| -> f64 {
             if use_par_tris {
                 let aborted = std::sync::atomic::AtomicBool::new(false);
-                let mut partials = vec![0.0f64; n_tri_chunks];
                 let partials_p = partials.as_mut_ptr() as usize;
                 crate::pool::parallel_for(n_tri_chunks, 1, |cs, ce| {
                     let out = partials_p as *mut f64;
@@ -4094,6 +4101,16 @@ pub fn uv_relax_corner_islands(
         let mut p = vec![[0.0f64; 2]; nl];
         let mut ap = vec![[0.0f64; 2]; nl];
         let mut trial = vec![[0.0f64; 2]; nl];
+        let mut energy_partials = if use_par_tris {
+            vec![0.0f64; n_tri_chunks]
+        } else {
+            Vec::new()
+        };
+        let mut step_chunk_min = if use_par_tris {
+            vec![1.0f64; n_tri_chunks]
+        } else {
+            Vec::new()
+        };
         let mut relax_tri_m: Vec<([f64; 4], [f64; 3])> = if use_par_tris {
             vec![([0.0; 4], [0.0; 3]); n_ref]
         } else {
@@ -4102,7 +4119,7 @@ pub fn uv_relax_corner_islands(
         let prox_mu = (total_3d / nl.max(1) as f64) * 5e-4;
         let pin_w = (total_3d / nl.max(1) as f64) * 1e5;
         let max_pcg = if nl > 40_000 { 12 } else { 28 };
-        let mut cur_e = compute_energy(&uv, has_bijective);
+        let mut cur_e = compute_energy(&uv, has_bijective, &mut energy_partials);
 
         let use_par_relax = nl >= 12_000;
         const RELAX_CHUNK: usize = 2048;
@@ -4527,8 +4544,7 @@ pub fn uv_relax_corner_islands(
             let mut max_step = 1.0f64;
             if has_bijective {
                 if use_par_tris {
-                    let mut chunk_min = vec![1.0f64; n_tri_chunks];
-                    let cm_p = chunk_min.as_mut_ptr() as usize;
+                    let cm_p = step_chunk_min.as_mut_ptr() as usize;
                     crate::pool::parallel_for(n_tri_chunks, 1, |cs, ce| {
                         let out = cm_p as *mut f64;
                         for ci in cs..ce {
@@ -4577,7 +4593,7 @@ pub fn uv_relax_corner_islands(
                             unsafe { *out.add(ci) = local_min; }
                         }
                     });
-                    for &cm in &chunk_min {
+                    for &cm in &step_chunk_min {
                         if cm < max_step {
                             max_step = cm;
                         }
@@ -4645,7 +4661,7 @@ pub fn uv_relax_corner_islands(
                         trial[i] = [uv[i][0] + step * (x[i][0] - uv[i][0]), uv[i][1] + step * (x[i][1] - uv[i][1])];
                     }
                 }
-                let e_new = compute_energy(&trial, has_bijective);
+                let e_new = compute_energy(&trial, has_bijective, &mut energy_partials);
                 if e_new < cur_e {
                     uv.copy_from_slice(&trial);
                     let drop = (cur_e - e_new) / cur_e.max(1e-12);
@@ -4654,7 +4670,7 @@ pub fn uv_relax_corner_islands(
                     // Once untangled, lock in strict bijectivity for remaining iterations!
                     if !has_bijective && check_bijective(&uv) {
                         has_bijective = true;
-                        cur_e = compute_energy(&uv, true);
+                        cur_e = compute_energy(&uv, true, &mut energy_partials);
                     }
                     if drop < 1e-6 {
                         step = 0.0;
