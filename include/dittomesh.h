@@ -938,6 +938,8 @@ int32_t dm_mesh_get_transform(const DmScene* scene, DmMeshId mesh_id, float* out
 int32_t dm_mesh_set_visible(DmScene* scene, DmMeshId mesh_id, uint32_t visible);
 int32_t dm_mesh_get_visible(const DmScene* scene, DmMeshId mesh_id);
 DmSceneRayHit dm_scene_raycast(DmScene* scene, float ox, float oy, float oz, float dx, float dy, float dz, float t_max);
+/* The visible meshes a ray meets, front to back: ids and distances of at most max. Returns how many. */
+uint32_t dm_scene_raycast_all(DmScene* scene, float ox, float oy, float oz, float dx, float dy, float dz, float t_max, uint64_t* out_ids, float* out_t, uint32_t max);
 int32_t dm_mesh_sync_edit_overlay(DmScene* scene, DmMeshId mesh_id, DmEditOverlayView* out_view);
 uint32_t dm_edit_begin_transform(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_edit_update_transform(DmScene* scene, DmMeshId mesh_id, const float* delta_mat4);
@@ -1048,6 +1050,8 @@ uint32_t dm_mesh_redo_label(const DmScene* scene, DmMeshId mesh_id, uint32_t idx
 int32_t dm_mesh_clear_undo(DmScene* scene, DmMeshId mesh_id);
 uint32_t dm_mesh_pick_vertex_ndc(const DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
 uint32_t dm_mesh_pick_edge_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, float ndc_x, float ndc_y, float max_ndc_dist);
+/* All vertices (domain 0), edges (1) or faces (2) under a place of the view: what shows first, then what is covered, front to back. Returns how many. */
+uint32_t dm_mesh_elements_under_ndc(DmScene* scene, DmMeshId mesh_id, const float* view_proj16, uint32_t domain, float ndc_x, float ndc_y, float reach, float aspect, uint32_t* out_indices, uint32_t max);
 int32_t dm_mesh_edge(const DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t* out_vertices2, uint32_t* out_selected);
 int32_t dm_edit_set_edge_seam(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t seam);
 int32_t dm_edit_set_edge_sharp(DmScene* scene, DmMeshId mesh_id, uint32_t edge_id, uint32_t sharp);
