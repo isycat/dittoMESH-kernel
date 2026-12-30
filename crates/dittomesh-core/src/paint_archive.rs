@@ -1349,6 +1349,11 @@ fn image_at<T>(images: &[Arc<T>], place: u32) -> Result<Option<Arc<T>>> {
 }
 
 fn put_strokes(strokes: &[RecordedPaintStroke], out: &mut Vec<u8>) {
+    let refs: Vec<&RecordedPaintStroke> = strokes.iter().collect();
+    put_stroke_refs(&refs, out);
+}
+
+fn put_stroke_refs(strokes: &[&RecordedPaintStroke], out: &mut Vec<u8>) {
     let maps = put_images(strokes.iter().map(|stroke| stroke.maps.as_ref()), out);
     let alphas = put_images(strokes.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
     strokes.len().put(out);
@@ -1563,12 +1568,12 @@ fn put_steps(lists: &[(u32, bool, Arc<LayerSteps>)], out: &mut Vec<u8>) {
     let (mut painted, mut masked) = (Vec::new(), Vec::new());
     for step in steps() {
         match &step.kind {
-            StepKind::Painted(records) => painted.extend(records.iter().cloned()),
+            StepKind::Painted(records) => painted.extend(records.iter()),
             StepKind::PaintedMask(records) => masked.extend(records.iter()),
             _ => {}
         }
     }
-    put_strokes(&painted, out);
+    put_stroke_refs(&painted, out);
     let alphas = put_images(masked.iter().map(|stroke| stroke.brush_alpha.as_ref()), out);
     masked.len().put(out);
     for (stroke, alpha) in masked.iter().zip(alphas) {

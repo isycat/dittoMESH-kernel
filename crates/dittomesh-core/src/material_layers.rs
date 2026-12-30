@@ -3936,7 +3936,8 @@ impl MaterialLayerStack {
         let tx1 = (x1 - 1) >> 6;
         let ty0 = y0 >> 6;
         let ty1 = (y1 - 1) >> 6;
-        let mut painted = 0u32;
+        let mut hit_tiles: Vec<(usize, u32, u32, u32, u32)> =
+            Vec::with_capacity(((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize);
         for ty in ty0..=ty1 {
             let ly0 = y0.max(ty << 6);
             let ly1 = y1.min((ty + 1) << 6);
@@ -3949,13 +3950,27 @@ impl MaterialLayerStack {
                 if near_x * near_x + near_y2 > 1.0 {
                     continue;
                 }
-                let slot = ty as usize * tcols + tx as usize;
-                let tile = ctex.tile_mut(slot);
+                hit_tiles.push((ty as usize * tcols + tx as usize, lx0, lx1, ly0, ly1));
+            }
+        }
+        let ctex_slots = ctex.slots();
+        let painted_atomic = std::sync::atomic::AtomicU32::new(0);
+        let run_tiles = |beg: usize, end: usize| {
+            let mut local_painted = 0u32;
+            for &(slot, lx0, lx1, ly0, ly1) in &hit_tiles[beg..end] {
+                // SAFETY: each entry in `hit_tiles` has a distinct `slot`, and `ctex` outlives the loop.
+                let tile = unsafe { &mut *ctex_slots.write(slot) };
                 for py in ly0..ly1 {
                     let dy = (py as f32 + 0.5 - cy) * inv_ry;
                     let dy2 = dy * dy;
+                    if dy2 > 1.0 {
+                        continue;
+                    }
+                    let span = (1.0 - dy2).sqrt() * rx;
+                    let row_x0 = ((cx - span).floor() as i32 - 1).max(lx0 as i32) as u32;
+                    let row_x1 = ((cx + span).ceil() as i32 + 1).min(lx1 as i32) as u32;
                     let row_off = ((py & 63) << 6) as usize;
-                    for px in lx0..lx1 {
+                    for px in row_x0..row_x1 {
                         let dx = (px as f32 + 0.5 - cx) * inv_rx;
                         let d2 = dx * dx + dy2;
                         if d2 > 1.0 {
@@ -3981,11 +3996,20 @@ impl MaterialLayerStack {
                             }
                             c[3] = new_a;
                         }
-                        painted += 1;
+                        local_painted += 1;
                     }
                 }
             }
+            if local_painted > 0 {
+                painted_atomic.fetch_add(local_painted, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        if hit_tiles.len() >= 4 {
+            parallel_for(hit_tiles.len(), 1, run_tiles);
+        } else if !hit_tiles.is_empty() {
+            run_tiles(0, hit_tiles.len());
         }
+        let painted = painted_atomic.load(std::sync::atomic::Ordering::Relaxed);
         if painted > 0 {
             self.mark_rect_for_edit(x0, y0, x1, y1, PACK_CH_ALL, Some(layer_id));
         }
@@ -4958,6 +4982,28 @@ impl MaterialLayerStack {
                 [vu[a], vu[b], vu[c]]
             } else { continue; };
 
+            let (dax, day, daz) = (g.px[a] - origin[0], g.py[a] - origin[1], g.pz[a] - origin[2]);
+            let (dbx, dby, dbz) = (g.px[b] - origin[0], g.py[b] - origin[1], g.pz[b] - origin[2]);
+            let (dcx, dcy, dcz) = (g.px[c] - origin[0], g.py[c] - origin[1], g.pz[c] - origin[2]);
+            let laz = dax * f_ax[0] + day * f_ax[1] + daz * f_ax[2];
+            let lbz = dbx * f_ax[0] + dby * f_ax[1] + dbz * f_ax[2];
+            let lcz = dcx * f_ax[0] + dcy * f_ax[1] + dcz * f_ax[2];
+            if laz.max(lbz).max(lcz) < -half_extents[2] || laz.min(lbz).min(lcz) > half_extents[2] {
+                continue;
+            }
+            let check_normal = min_ndotf > -1.0;
+            let (na_f, nb_f, nc_f) = if check_normal {
+                let na = g.nx[a] * f_ax[0] + g.ny[a] * f_ax[1] + g.nz[a] * f_ax[2];
+                let nb = g.nx[b] * f_ax[0] + g.ny[b] * f_ax[1] + g.nz[b] * f_ax[2];
+                let nc = g.nx[c] * f_ax[0] + g.ny[c] * f_ax[1] + g.nz[c] * f_ax[2];
+                if na.max(nb).max(nc) < min_ndotf - 1e-5 {
+                    continue;
+                }
+                (na, nb, nc)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
             let [p0, p1, p2] = tri_uvs_to_atlas_px(uvs, w, h, udim_cols, udim_rows);
             let denom = (p1[1] - p2[1]) * (p0[0] - p2[0]) + (p2[0] - p1[0]) * (p0[1] - p2[1]);
             let inv_d = if denom.abs() >= 1e-8 { 1.0 / denom } else { 0.0 };
@@ -4966,43 +5012,47 @@ impl MaterialLayerStack {
             let dl0_dy = (p2[0] - p1[0]) * inv_d;
             let dl1_dy = (p0[0] - p2[0]) * inv_d;
             // Analytic world-space-per-texel gradient (fwidth) for silky 1-texel anti-aliased hard edges!
-            let lax = (g.px[a] - origin[0]) * r_ax[0] + (g.py[a] - origin[1]) * r_ax[1] + (g.pz[a] - origin[2]) * r_ax[2];
-            let lbx = (g.px[b] - origin[0]) * r_ax[0] + (g.py[b] - origin[1]) * r_ax[1] + (g.pz[b] - origin[2]) * r_ax[2];
-            let lcx = (g.px[c] - origin[0]) * r_ax[0] + (g.py[c] - origin[1]) * r_ax[1] + (g.pz[c] - origin[2]) * r_ax[2];
+            let lax = dax * r_ax[0] + day * r_ax[1] + daz * r_ax[2];
+            let lbx = dbx * r_ax[0] + dby * r_ax[1] + dbz * r_ax[2];
+            let lcx = dcx * r_ax[0] + dcy * r_ax[1] + dcz * r_ax[2];
             let dlx_dx = (lax - lcx) * dl0_dx + (lbx - lcx) * dl1_dx;
             let dlx_dy = (lax - lcx) * dl0_dy + (lbx - lcx) * dl1_dy;
-            let tri_span_x = lax.max(lbx).max(lcx) - lax.min(lbx).min(lcx);
+            let min_lx = lax.min(lbx).min(lcx);
+            let max_lx = lax.max(lbx).max(lcx);
+            let tri_span_x = max_lx - min_lx;
             let aa_x = (dlx_dx * dlx_dx + dlx_dy * dlx_dy).sqrt().min(tri_span_x).max(1e-4);
+            let lim_x = half_extents[0] + 0.5 * aa_x;
+            if max_lx < -lim_x || min_lx > lim_x {
+                continue;
+            }
 
-            let lay = (g.px[a] - origin[0]) * u_ax[0] + (g.py[a] - origin[1]) * u_ax[1] + (g.pz[a] - origin[2]) * u_ax[2];
-            let lby = (g.px[b] - origin[0]) * u_ax[0] + (g.py[b] - origin[1]) * u_ax[1] + (g.pz[b] - origin[2]) * u_ax[2];
-            let lcy = (g.px[c] - origin[0]) * u_ax[0] + (g.py[c] - origin[1]) * u_ax[1] + (g.pz[c] - origin[2]) * u_ax[2];
+            let lay = dax * u_ax[0] + day * u_ax[1] + daz * u_ax[2];
+            let lby = dbx * u_ax[0] + dby * u_ax[1] + dbz * u_ax[2];
+            let lcy = dcx * u_ax[0] + dcy * u_ax[1] + dcz * u_ax[2];
             let dly_dx = (lay - lcy) * dl0_dx + (lby - lcy) * dl1_dx;
             let dly_dy = (lay - lcy) * dl0_dy + (lby - lcy) * dl1_dy;
-            let tri_span_y = lay.max(lby).max(lcy) - lay.min(lby).min(lcy);
+            let min_ly = lay.min(lby).min(lcy);
+            let max_ly = lay.max(lby).max(lcy);
+            let tri_span_y = max_ly - min_ly;
             let aa_y = (dly_dx * dly_dx + dly_dy * dly_dy).sqrt().min(tri_span_y).max(1e-4);
+            let lim_y = half_extents[1] + 0.5 * aa_y;
+            if max_ly < -lim_y || min_ly > lim_y {
+                continue;
+            }
 
             crate::surface_map::shown_texels([p0, p1, p2], (w, h), &mut shown);
+            let inv_aa_x = 1.0 / aa_x;
+            let inv_aa_y = 1.0 / aa_y;
             for &([px, py], [l0, l1]) in &shown {
                 let l2 = 1.0 - l0 - l1;
-                let wx = g.px[a] * l0 + g.px[b] * l1 + g.px[c] * l2 - origin[0];
-                let wy = g.py[a] * l0 + g.py[b] * l1 + g.py[c] * l2 - origin[1];
-                let wz = g.pz[a] * l0 + g.pz[b] * l1 + g.pz[c] * l2 - origin[2];
-                let lx = wx * r_ax[0] + wy * r_ax[1] + wz * r_ax[2];
-                let ly = wx * u_ax[0] + wy * u_ax[1] + wz * u_ax[2];
-                let lz = wx * f_ax[0] + wy * f_ax[1] + wz * f_ax[2];
-                let cov_x = ((half_extents[0] - lx.abs()) / aa_x + 0.5).clamp(0.0, 1.0);
-                let cov_y = ((half_extents[1] - ly.abs()) / aa_y + 0.5).clamp(0.0, 1.0);
+                let lx = lax * l0 + lbx * l1 + lcx * l2;
+                let ly = lay * l0 + lby * l1 + lcy * l2;
+                let lz = laz * l0 + lbz * l1 + lcz * l2;
+                let cov_x = ((half_extents[0] - lx.abs()) * inv_aa_x + 0.5).clamp(0.0, 1.0);
+                let cov_y = ((half_extents[1] - ly.abs()) * inv_aa_y + 0.5).clamp(0.0, 1.0);
                 let cov = cov_x * cov_y;
                 if cov > 1e-4 && lz.abs() <= half_extents[2] {
-                    let normal_ok = if min_ndotf <= -1.0 {
-                        true
-                    } else {
-                        let nx = g.nx[a] * l0 + g.nx[b] * l1 + g.nx[c] * l2;
-                        let ny = g.ny[a] * l0 + g.ny[b] * l1 + g.ny[c] * l2;
-                        let nz = g.nz[a] * l0 + g.nz[b] * l1 + g.nz[c] * l2;
-                        nx * f_ax[0] + ny * f_ax[1] + nz * f_ax[2] >= min_ndotf
-                    };
+                    let normal_ok = !check_normal || (na_f * l0 + nb_f * l1 + nc_f * l2 >= min_ndotf);
                     if normal_ok {
                         let tx = (px >> 6) as usize;
                         let ty = (py >> 6) as usize;
@@ -5527,7 +5577,10 @@ impl MaterialLayerStack {
         let opacity_val = brush.base_color[3].clamp(0.0, 1.0);
         let tile_mask = (crate::paint_tile_engine::DIRTY_TILE_SIZE - 1) as usize;
         if fill_mask {
-            let mut bmp_ready = false;
+            let mut bmp: Option<&mut TiledTex<1>> = None;
+            let mut cols = 0usize;
+            let mut cur_slot = usize::MAX;
+            let mut tile_ptr: *mut Tile<1> = std::ptr::null_mut();
             for &t in &tris_to_fill {
                 let tb = t * 3;
                 let uvs = if let Some(cu) = corner_uvs {
@@ -5544,17 +5597,16 @@ impl MaterialLayerStack {
                 if shown.is_empty() {
                     continue;
                 }
-                if !bmp_ready {
+                if bmp.is_none() {
                     layer.mask.enabled = true;
                     layer.note_mask_paint();
-                    bmp_ready = true;
+                    let tex = std::sync::Arc::make_mut(
+                        layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
+                    );
+                    cols = tex.tile_cols();
+                    bmp = Some(tex);
                 }
-                let bmp = std::sync::Arc::make_mut(
-                    layer.mask.bitmap.get_or_insert_with(|| std::sync::Arc::new(TiledTex::new(w, h, [0.0]))),
-                );
-                let cols = bmp.tile_cols();
-                let mut cur_slot = usize::MAX;
-                let mut tile_ptr: *mut Tile<1> = std::ptr::null_mut();
+                let bmp = bmp.as_deref_mut().unwrap();
                 for &([px, py], _) in &shown {
                     let slot = (py as usize >> DIRTY_TILE_SHIFT) * cols + (px as usize >> DIRTY_TILE_SHIFT);
                     if slot != cur_slot {
@@ -5789,11 +5841,29 @@ impl MaterialLayerStack {
                 let inv_d = 1.0 / denom;
                 let (ca, cb, cc) = if let Some(cc_src) = corner_cols {
                     let (ra, rb, rc) = (cc_src[tb], cc_src[tb + 1], cc_src[tb + 2]);
-                    (
-                        [srgb_to_lin(ra[0]), srgb_to_lin(ra[1]), srgb_to_lin(ra[2])],
-                        [srgb_to_lin(rb[0]), srgb_to_lin(rb[1]), srgb_to_lin(rb[2])],
-                        [srgb_to_lin(rc[0]), srgb_to_lin(rc[1]), srgb_to_lin(rc[2])],
-                    )
+                    let ca = [srgb_to_lin(ra[0]), srgb_to_lin(ra[1]), srgb_to_lin(ra[2])];
+                    let cb = if rb[0].to_bits() == ra[0].to_bits()
+                        && rb[1].to_bits() == ra[1].to_bits()
+                        && rb[2].to_bits() == ra[2].to_bits()
+                    {
+                        ca
+                    } else {
+                        [srgb_to_lin(rb[0]), srgb_to_lin(rb[1]), srgb_to_lin(rb[2])]
+                    };
+                    let cc = if rc[0].to_bits() == ra[0].to_bits()
+                        && rc[1].to_bits() == ra[1].to_bits()
+                        && rc[2].to_bits() == ra[2].to_bits()
+                    {
+                        ca
+                    } else if rc[0].to_bits() == rb[0].to_bits()
+                        && rc[1].to_bits() == rb[1].to_bits()
+                        && rc[2].to_bits() == rb[2].to_bits()
+                    {
+                        cb
+                    } else {
+                        [srgb_to_lin(rc[0]), srgb_to_lin(rc[1]), srgb_to_lin(rc[2])]
+                    };
+                    (ca, cb, cc)
                 } else {
                     let lvc = lin_vert_cols.as_ref().unwrap();
                     (lvc[a], lvc[b], lvc[c])

@@ -2920,6 +2920,8 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     let mut work: Vec<usize> = (0..faces.len()).filter(|&fi| !faces[fi].outside.is_empty()).collect();
     let mut vis_stamp: Vec<u32> = vec![0; faces.len()];
     let mut stamp = 0u32;
+    let mut horizon_seen: Vec<u32> = vec![0; n];
+    let mut h_stamp = 0u32;
     let mut bfs_stack: Vec<usize> = Vec::with_capacity(32);
     let mut vis_faces: Vec<usize> = Vec::with_capacity(32);
     let mut horizon: Vec<(usize, usize)> = Vec::with_capacity(32);
@@ -3007,15 +3009,21 @@ fn build_convex_hull_3d(pts: &[[f32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
             }
             if absorb.is_none() {
                 // Guard against a non-manifold horizon pinch (vertex with out-degree > 1).
-                let mut seen_start: DetHashSet<usize> = det_set_with_capacity(horizon.len());
+                h_stamp = h_stamp.wrapping_add(1);
+                if h_stamp == 0 {
+                    horizon_seen.fill(0);
+                    h_stamp = 1;
+                }
                 for &(a, b) in &horizon {
-                    if !seen_start.insert(a) {
+                    if horizon_seen[a] == h_stamp {
                         if let Some(&ni) = edge_face.get(&(b, a)) {
                             if faces[ni].alive && vis_stamp[ni] != stamp {
                                 absorb = Some(ni);
                                 break;
                             }
                         }
+                    } else {
+                        horizon_seen[a] = h_stamp;
                     }
                 }
             }

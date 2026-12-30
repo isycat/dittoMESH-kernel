@@ -818,10 +818,16 @@ fn from_radial_frame(radial_axis: u32, u: f32, v: f32, w: f32) -> [f32; 3] {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn rotate_radial(radial_axis: u32, p: [f32; 3], angle_rad: f32) -> [f32; 3] {
-    let (u, v, w) = to_radial_frame(radial_axis, p);
     let (s, c) = angle_rad.sin_cos();
+    rotate_radial_sc(radial_axis, p, s, c)
+}
+
+#[inline]
+fn rotate_radial_sc(radial_axis: u32, p: [f32; 3], s: f32, c: f32) -> [f32; 3] {
+    let (u, v, w) = to_radial_frame(radial_axis, p);
     from_radial_frame(radial_axis, c * u - s * v, s * u + c * v, w)
 }
 
@@ -941,14 +947,22 @@ pub fn snap_to_symmetry_with_symmetry(
 
         let kd = VertexKdTree::build_shifted(&mesh.geom, o);
 
-        // Prioritize vertices in the canonical sector [0, 2pi/N) as orbit sources.
-        let mut order: Vec<usize> = (0..vc).collect();
-        order.sort_by_key(|&v| {
+        // Prioritize vertices in the canonical sector [0, 2pi/N) as orbit sources in O(V) (1 atan2/vert, stable order).
+        let mut order: Vec<usize> = Vec::with_capacity(vc);
+        let mut rest: Vec<usize> = Vec::with_capacity(vc);
+        for v in 0..vc {
             let p = [mesh.geom.px[v] - o[0], mesh.geom.py[v] - o[1], mesh.geom.pz[v] - o[2]];
             let (u, vc_coord, _) = to_radial_frame(r_ax, p);
             let ang = vc_coord.atan2(u).rem_euclid(std::f32::consts::TAU);
-            if ang <= alpha + 1e-5 { 0u8 } else { 1u8 }
-        });
+            if ang <= alpha + 1e-5 {
+                order.push(v);
+            } else {
+                rest.push(v);
+            }
+        }
+        order.extend(rest);
+
+        let rot_sc: Vec<(f32, f32)> = (0..radial_n).map(|k| (k as f32 * alpha).sin_cos()).collect();
 
         let mut visited = vec![false; vc];
         let mut orbit: Vec<(u32, usize)> = Vec::with_capacity(radial_n as usize);
@@ -972,7 +986,8 @@ pub fn snap_to_symmetry_with_symmetry(
             orbit.clear();
             orbit.push((0, v));
             for k in 1..radial_n {
-                let expected = rotate_radial(r_ax, p, k as f32 * alpha);
+                let (s, c) = rot_sc[k as usize];
+                let expected = rotate_radial_sc(r_ax, p, s, c);
                 if let Some((cand, _)) = kd.nearest_filtered(expected, th2, |c| {
                     let ci = c as usize;
                     ci != v && !visited[ci] && !orbit.iter().any(|&(_, idx)| idx == ci)
@@ -994,7 +1009,8 @@ pub fn snap_to_symmetry_with_symmetry(
                 let mut sum = [0.0f32; 3];
                 for &(k, idx) in &orbit {
                     let pi = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
-                    let unrot = rotate_radial(r_ax, pi, -(k as f32 * alpha));
+                    let (s, c) = rot_sc[k as usize];
+                    let unrot = rotate_radial_sc(r_ax, pi, -s, c);
                     sum[0] += unrot[0];
                     sum[1] += unrot[1];
                     sum[2] += unrot[2];
@@ -1007,7 +1023,8 @@ pub fn snap_to_symmetry_with_symmetry(
                 if positive_to_negative && k == 0 {
                     continue;
                 }
-                let target = rotate_radial(r_ax, canon, k as f32 * alpha);
+                let (s, c) = rot_sc[k as usize];
+                let target = rotate_radial_sc(r_ax, canon, s, c);
                 let cur = [mesh.geom.px[idx] - o[0], mesh.geom.py[idx] - o[1], mesh.geom.pz[idx] - o[2]];
                 mesh.geom.px[idx] = cur[0] + (target[0] - cur[0]) * f + o[0];
                 mesh.geom.py[idx] = cur[1] + (target[1] - cur[1]) * f + o[1];
