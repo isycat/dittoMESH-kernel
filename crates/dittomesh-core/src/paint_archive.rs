@@ -1135,11 +1135,18 @@ fn get_tiles<const N: usize>(r: &mut Reader<'_>, width: u32, height: u32) -> Res
         get_blocks(r.bytes, &places, size_of::<[f32; N]>(), |tile| texels(tile) * size_of::<[f32; N]>(), |tile, raw| {
             const { assert!(cfg!(target_endian = "little"), "Archives are little endian") };
             // SAFETY: each block has its own tile, and `tex` outlives the loop.
-            let rows = unsafe { &mut *slots.write(tile) }.chunks_exact_mut(side);
-            let row_bytes = across(tile) * size_of::<[f32; N]>();
-            for (row, bytes) in rows.zip(raw.chunks_exact(row_bytes)) {
-                // SAFETY: little-endian `[f32; N]` bytes; `row_bytes <= size_of_val(row)`.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), row.as_mut_ptr().cast::<u8>(), row_bytes) };
+            let dst = unsafe { &mut *slots.write(tile) };
+            let w_tile = across(tile);
+            if w_tile == side {
+                // SAFETY: interior tile rows are contiguous in `dst` (`raw.len() <= size_of_val(dst)`).
+                unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), dst.as_mut_ptr().cast::<u8>(), raw.len()) };
+            } else {
+                let rows = dst.chunks_exact_mut(side);
+                let row_bytes = w_tile * size_of::<[f32; N]>();
+                for (row, bytes) in rows.zip(raw.chunks_exact(row_bytes)) {
+                    // SAFETY: little-endian `[f32; N]` bytes; `row_bytes <= size_of_val(row)`.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), row.as_mut_ptr().cast::<u8>(), row_bytes) };
+                }
             }
         })
         .ok_or(INVALID)?;

@@ -86,24 +86,28 @@ impl Stretch {
 impl<'a> Charts<'a> {
     pub fn new(geom: &'a GeometryStore, data: &'a MeshSeamData) -> Self {
         let faces = data.face_count();
-        let max_fid = if !geom.tri_to_face.is_empty() {
-            data.face_ids.iter().copied().max().unwrap_or(0) as usize
-        } else {
-            0
-        };
-        let use_dense = !geom.tri_to_face.is_empty() && max_fid <= faces.saturating_mul(4).max(1024);
+        if geom.tri_to_face.is_empty() {
+            let tc = geom.tri_count().min(faces);
+            let mut starts = Vec::with_capacity(faces + 1);
+            for f in 0..=tc {
+                starts.push(f as u32);
+            }
+            starts.resize(faces + 1, tc as u32);
+            let tris: Vec<u32> = (0..tc as u32).collect();
+            return Self { geom, data, starts, tris, total_area: data.face_area.iter().sum() };
+        }
+        let max_fid = data.face_ids.iter().copied().max().unwrap_or(0) as usize;
+        let use_dense = max_fid <= faces.saturating_mul(4).max(1024);
         let (dense_local, sparse_local) = if use_dense {
             let mut table = vec![u32::MAX; max_fid + 1];
             for (at, &id) in data.face_ids.iter().enumerate() {
                 table[id as usize] = at as u32;
             }
             (table, DetHashMap::default())
-        } else if !geom.tri_to_face.is_empty() {
+        } else {
             let mut m = det_map_with_capacity(data.face_ids.len());
             m.extend(data.face_ids.iter().enumerate().map(|(at, &id)| (id, at as u32)));
             (Vec::new(), m)
-        } else {
-            (Vec::new(), DetHashMap::default())
         };
         let owners: Vec<u32> = (0..geom.tri_count())
             .map(|t| match geom.tri_to_face.get(t) {
@@ -1000,7 +1004,7 @@ fn min_cut(graph: &FaceGraph, pull: &[f32], border: f32) -> Vec<bool> {
     let tiny = pull.iter().map(|p| p.abs()).fold(0.0f32, f32::max) * 1e-5 + 1e-12;
     let mut level = vec![u32::MAX; n];
     let mut next = vec![0u32; n];
-    let mut queue = VecDeque::with_capacity(n);
+    let mut queue: Vec<u32> = Vec::with_capacity(n);
     let mut path: Vec<(u32, usize)> = Vec::with_capacity(64);
     loop {
         level.fill(u32::MAX);
@@ -1009,10 +1013,13 @@ fn min_cut(graph: &FaceGraph, pull: &[f32], border: f32) -> Vec<bool> {
         for f in 0..n {
             if from[f] > tiny {
                 level[f] = 0;
-                queue.push_back(f as u32);
+                queue.push(f as u32);
             }
         }
-        while let Some(f) = queue.pop_front() {
+        let mut head = 0usize;
+        while head < queue.len() {
+            let f = queue[head];
+            head += 1;
             let lvl = level[f as usize];
             if lvl > sink_level {
                 break;
@@ -1030,7 +1037,7 @@ fn min_cut(graph: &FaceGraph, pull: &[f32], border: f32) -> Vec<bool> {
                 let (other, way) = if a == f { (b, 0) } else { (a, 1) };
                 if rest[link as usize][way] > tiny && level[other as usize] == u32::MAX {
                     level[other as usize] = next_lvl;
-                    queue.push_back(other);
+                    queue.push(other);
                 }
             }
         }
@@ -1256,6 +1263,7 @@ struct Router<'a> {
     changed_edges: Vec<u32>,
     part_stack: Vec<u32>,
     seen_faces: Vec<u32>,
+    new_pts: Vec<[f32; 3]>,
 }
 
 impl<'a> Router<'a> {
@@ -1287,6 +1295,7 @@ impl<'a> Router<'a> {
             changed_edges: Vec::new(),
             part_stack: Vec::new(),
             seen_faces: Vec::new(),
+            new_pts: Vec::new(),
         }
     }
 
@@ -1316,11 +1325,6 @@ impl<'a> Router<'a> {
             self.face_swept_plain.resize(fc, false);
             self.face_seen_stamp.resize(fc, 0);
         }
-    }
-
-    fn at(&self, v: u32) -> [f32; 3] {
-        let (g, v) = (self.charts.geom, v as usize);
-        [g.px[v], g.py[v], g.pz[v]]
     }
 
     /// Draws a chain of edges anew in so many arcs of one length each, and notes which vertices it takes.
@@ -1355,7 +1359,7 @@ impl<'a> Router<'a> {
     }
 
     /// Whether no old vertex is far from the new way, as the tip of a finger would be that got skipped.
-    fn stays_close(&self, old: &[u32], new: &[u32]) -> bool {
+    fn stays_close(&mut self, old: &[u32], new: &[u32]) -> bool {
         if old.is_empty() {
             return true;
         }
@@ -1366,11 +1370,21 @@ impl<'a> Router<'a> {
             let way = sub(a, b);
             dot(way, way)
         };
-        let new_pts: Vec<[f32; 3]> = new.iter().map(|&w| self.at(w)).collect();
+        let geom = self.charts.geom;
+        self.new_pts.clear();
+        self.new_pts.extend(new.iter().map(|&w| {
+            let wu = w as usize;
+            [geom.px[wu], geom.py[wu], geom.pz[wu]]
+        }));
+        let new_pts = &self.new_pts;
         let mut length = 0.0f32;
-        let mut prev_p = self.at(old[0]);
+        let mut prev_p = {
+            let wu = old[0] as usize;
+            [geom.px[wu], geom.py[wu], geom.pz[wu]]
+        };
         for &v in &old[1..] {
-            let cur_p = self.at(v);
+            let vu = v as usize;
+            let cur_p = [geom.px[vu], geom.py[vu], geom.pz[vu]];
             length += dist2(prev_p, cur_p).sqrt();
             prev_p = cur_p;
         }
@@ -1380,7 +1394,8 @@ impl<'a> Router<'a> {
         let n_old = old.len();
         let n_new = new_pts.len();
         for (i, &v) in old.iter().enumerate() {
-            let vp = self.at(v);
+            let vu = v as usize;
+            let vp = [geom.px[vu], geom.py[vu], geom.pz[vu]];
             // Probe outward from the proportional index along `new_pts` (hits in O(1) for aligned arcs).
             let j0 = (i * n_new / n_old).min(n_new - 1);
             if dist2(vp, new_pts[j0]) <= most2 {

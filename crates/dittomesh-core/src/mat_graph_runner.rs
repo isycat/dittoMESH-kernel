@@ -283,10 +283,16 @@ struct StoredTexture {
 #[derive(Default)]
 struct TextureStore {
     textures: HashMap<u128, StoredTexture>,
+    total_bytes: usize,
     clock: u64,
 }
 
 impl TextureStore {
+    #[inline]
+    fn texture_bytes(texture: &Tex2D) -> usize {
+        texture.data.len() * size_of::<[f32; 4]>()
+    }
+
     fn get(&mut self, key: u128) -> Option<Arc<Tex2D>> {
         let stored = self.textures.get_mut(&key)?;
         stored.last_used = self.clock;
@@ -294,28 +300,32 @@ impl TextureStore {
     }
 
     fn put(&mut self, key: u128, texture: &Arc<Tex2D>) {
-        self.textures.insert(key, StoredTexture { texture: Arc::clone(texture), last_used: self.clock });
+        let added = Self::texture_bytes(texture);
+        if let Some(prev) = self.textures.insert(key, StoredTexture { texture: Arc::clone(texture), last_used: self.clock }) {
+            self.total_bytes = self.total_bytes.saturating_sub(Self::texture_bytes(&prev.texture));
+        }
+        self.total_bytes += added;
     }
 
-    fn trim(&mut self, in_use: &HashSet<u128>) {
-        let bytes = |t: &StoredTexture| t.texture.data.len() * size_of::<[f32; 4]>();
-        let mut total: usize = self.textures.values().map(bytes).sum();
-        if total <= TEXTURE_BUDGET {
+    fn trim(&mut self, keys: &[Option<u128>]) {
+        if self.total_bytes <= TEXTURE_BUDGET {
             return;
         }
+        let in_use: HashSet<u128> = keys.iter().flatten().copied().collect();
         let mut idle: Vec<(u64, u128, usize)> = self
             .textures
             .iter()
             .filter(|(key, _)| !in_use.contains(key))
-            .map(|(key, stored)| (stored.last_used, *key, bytes(stored)))
+            .map(|(key, stored)| (stored.last_used, *key, Self::texture_bytes(&stored.texture)))
             .collect();
         idle.sort_unstable();
         for (_, key, size) in idle {
-            if total <= TEXTURE_BUDGET {
+            if self.total_bytes <= TEXTURE_BUDGET {
                 break;
             }
-            self.textures.remove(&key);
-            total -= size;
+            if self.textures.remove(&key).is_some() {
+                self.total_bytes = self.total_bytes.saturating_sub(size);
+            }
         }
     }
 }
@@ -994,8 +1004,8 @@ impl MaterialGraphRunner {
 
         self.store.clock += 1;
         let mut graph = MaterialGraph::new("DittoMatGraph");
-        for (i, desc) in descs.iter().enumerate() {
-            graph.add_node(format!("N{i}"), build_node_op(desc, n, sources.programs));
+        for desc in descs {
+            graph.add_node("", build_node_op(desc, n, sources.programs));
         }
         graph.add_node("Unconnected", GraphNodeOp::UniformColor { color: [0.0, 0.0, 0.0, 1.0] });
         let mut uncached_mesh_maps: Option<HashMap<MeshMapKind, Tex2D>> = None;
@@ -1030,7 +1040,7 @@ impl MaterialGraphRunner {
                 self.store.put(key, texture);
             }
         }
-        self.store.trim(&keys.iter().flatten().copied().collect());
+        self.store.trim(&keys);
         self.stats.nodes_evaluated += executed as u64;
         let Some(pbr) = textures else {
             return MAT_GRAPH_CANCELLED;
