@@ -1379,12 +1379,12 @@ enum FbxMapping {
 }
 
 /// The values of a layer of an FBX geometry, UVs or normals, and how they belong to its corners.
-struct FbxLayer<const N: usize> {
+struct FbxLayer<'a, const N: usize> {
     layer: i32,
     mapping: FbxMapping,
     indexed: bool,
     values: Vec<[f32; N]>,
-    index: Vec<i32>,
+    index: std::borrow::Cow<'a, [i32]>,
 }
 
 /// A corner of a polygon in an FBX geometry.
@@ -1395,9 +1395,9 @@ struct FbxCorner {
     polygon: usize,
 }
 
-impl<const N: usize> FbxLayer<N> {
+impl<'a, const N: usize> FbxLayer<'a, N> {
     /// Reads a layer whose values and numbers are in the children of these names. None if it has no values.
-    fn read(node: &FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
+    fn read(node: &'a FbxNode, values_name: &str, index_name: &str) -> Option<Self> {
         let layer = match node.props.first() {
             Some(FbxProp::I32(v)) => *v,
             Some(FbxProp::I64(v)) => *v as i32,
@@ -1409,7 +1409,7 @@ impl<const N: usize> FbxLayer<N> {
             _ => "",
         };
         let values: Vec<[f32; N]> = fbx_floats_cow(child(values_name)?)?.as_chunks().0.iter().map(|v: &[f64; N]| v.map(|c| c as f32)).collect();
-        let index = child(index_name).and_then(fbx_integers).unwrap_or_default();
+        let index = child(index_name).and_then(fbx_integers_cow).unwrap_or(std::borrow::Cow::Borrowed(&[]));
         if values.is_empty() {
             return None;
         }
@@ -1752,7 +1752,15 @@ fn fbx_read_node(b: &[u8], pos: &mut usize, is_64: bool, depth: usize) -> Result
                 *pos += comp_len;
                 let decoded_owned;
                 let raw = if encoding == 1 {
-                    decoded_owned = crate::image_io::zlib_decode(raw_slice)?;
+                    let elem_size = match code {
+                        b'd' | b'l' => 8usize,
+                        b'f' | b'i' => 4usize,
+                        _ => 1usize,
+                    };
+                    // Pre-size zlib output to the declared array byte length, capped against corrupt headers.
+                    let max_hint = raw_slice.len().saturating_mul(256).max(65_536);
+                    let hint = arr_len.saturating_mul(elem_size).min(max_hint);
+                    decoded_owned = crate::image_io::zlib_decode_with_capacity(raw_slice, hint)?;
                     decoded_owned.as_slice()
                 } else if encoding == 0 {
                     raw_slice
@@ -2125,10 +2133,10 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
         geom_mat: [f64; 16],
         hides_backs: bool,
     }
-    struct FbxClusterInfo {
+    struct FbxClusterInfo<'a> {
         id: i64,
-        indexes: Vec<i32>,
-        weights: Vec<f64>,
+        indexes: std::borrow::Cow<'a, [i32]>,
+        weights: std::borrow::Cow<'a, [f64]>,
         transform_link: Option<[f64; 16]>,
     }
 
@@ -2140,7 +2148,7 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
     let mut looks: Vec<Option<ImportedMaterial>> = Vec::new();
     let template = imported_materials::fbx_template(roots);
     let mut skin_ids: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-    let mut clusters: BTreeMap<i64, FbxClusterInfo> = BTreeMap::new();
+    let mut clusters: BTreeMap<i64, FbxClusterInfo<'_>> = BTreeMap::new();
 
     if let Some(objs) = roots.iter().find(|n| n.name == "Objects") {
         for ch in &objs.children {
@@ -2196,14 +2204,14 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                     if kind == "Skin" {
                         skin_ids.insert(id);
                     } else if kind == "Cluster" {
-                        let mut indexes = Vec::new();
-                        let mut weights = Vec::new();
+                        let mut indexes = std::borrow::Cow::Borrowed(&[][..]);
+                        let mut weights = std::borrow::Cow::Borrowed(&[][..]);
                         let mut transform_link = None;
                         for dc in &ch.children {
                             match dc.name.as_str() {
-                                "Indexes" => indexes = fbx_integers(dc).unwrap_or_default(),
-                                "Weights" => weights = fbx_floats(dc).unwrap_or_default(),
-                                "TransformLink" => if let Some(a) = fbx_floats(dc) {
+                                "Indexes" => indexes = fbx_integers_cow(dc).unwrap_or(std::borrow::Cow::Borrowed(&[])),
+                                "Weights" => weights = fbx_floats_cow(dc).unwrap_or(std::borrow::Cow::Borrowed(&[])),
+                                "TransformLink" => if let Some(a) = fbx_floats_cow(dc) {
                                     if a.len() == 16 {
                                         let mut m = [0.0f64; 16];
                                         m.copy_from_slice(&a);
@@ -2366,6 +2374,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
             let mut poly_uvs: Vec<[f32; 2]> = Vec::with_capacity(8);
             let mut poly_normals: Vec<[f32; 3]> = Vec::with_capacity(8);
             let mut local_poly_idx = 0usize;
+            let all_same_mat = mat_mapping == "AllSame";
+            let all_same_slot = if all_same_mat { mat_indices.first().copied().unwrap_or(0) } else { 0 };
 
             for (pv_i, &iv) in pvi.iter().enumerate() {
                 let is_end = iv < 0;
@@ -2403,8 +2413,8 @@ fn import_fbx_nodes(roots: &[FbxNode]) -> Result<SceneAsset, String> {
                         }
                         offsets.push(flat.len() as u32);
 
-                        let local_slot = if mat_mapping == "AllSame" {
-                            mat_indices.first().copied().unwrap_or(0)
+                        let local_slot = if all_same_mat {
+                            all_same_slot
                         } else {
                             mat_indices.get(local_poly_idx).copied().unwrap_or(0)
                         };

@@ -261,7 +261,7 @@ pub fn zlib_decode(data: &[u8]) -> Result<Vec<u8>, String> {
     zlib_decode_with_capacity(data, data.len().saturating_mul(3).min(64 * 1024 * 1024))
 }
 
-fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn zlib_decode_with_capacity(data: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     if data.len() < 6 { return Err("zlib stream too short".into()); }
     let cmf = data[0];
     let flg = data[1];

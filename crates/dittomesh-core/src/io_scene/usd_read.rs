@@ -513,7 +513,9 @@ impl<'a> Scene<'a> {
             return;
         };
         let first = self.points.len() as u32;
-        self.points.extend(points.as_chunks::<3>().0.iter().map(|p| mat4_point(world, *p)));
+        let pt_chunks = points.as_chunks::<3>().0;
+        self.points.reserve(pt_chunks.len());
+        self.points.extend(pt_chunks.iter().map(|p| mat4_point(world, *p)));
         let count = self.points.len() - first as usize;
         let first_face = self.slots.len();
         self.name = self.name.or(Some(prim.name));
@@ -541,7 +543,16 @@ impl<'a> Scene<'a> {
         }
 
         let uv = uv_reader(prim, counts.len(), indices.len(), count);
-        self.has_uvs |= uv.is_some();
+        if uv.is_some() && !self.has_uvs {
+            self.has_uvs = true;
+            self.uvs.resize(self.corners.len(), [0.0; 2]);
+        }
+        self.corners.reserve(indices.len());
+        self.offsets.reserve(counts.len());
+        self.slots.reserve(counts.len());
+        if self.has_uvs {
+            self.uvs.reserve(indices.len());
+        }
         let flipped = (mat4_det3(world) < 0.0) != (prim.word("orientation") == Some("leftHanded"));
         let mut from = 0usize;
         for (face, &corners) in counts.iter().enumerate() {
@@ -552,12 +563,20 @@ impl<'a> Scene<'a> {
             if corners < 3 || polygon.iter().any(|&v| v < 0 || v as usize >= count) {
                 continue;
             }
-            let mut add = |corner: usize| {
-                let v = indices[corner] as usize;
-                self.corners.push(first + v as u32);
-                self.uvs.push(uv.as_ref().map_or([0.0; 2], |uv| uv(face, corner, v)));
-            };
-            if flipped { range.rev().for_each(&mut add) } else { range.for_each(&mut add) }
+            if self.has_uvs {
+                let mut add = |corner: usize| {
+                    let v = indices[corner] as usize;
+                    self.corners.push(first + v as u32);
+                    self.uvs.push(uv.as_ref().map_or([0.0; 2], |uv| uv.at(face, corner, v)));
+                };
+                if flipped { range.rev().for_each(&mut add) } else { range.for_each(&mut add) }
+            } else {
+                let mut add = |corner: usize| {
+                    let v = indices[corner] as usize;
+                    self.corners.push(first + v as u32);
+                };
+                if flipped { range.rev().for_each(&mut add) } else { range.for_each(&mut add) }
+            }
             self.offsets.push(self.corners.len() as u32);
             self.slots.push(slots[face]);
             self.without_material |= slots[face] == NO_MATERIAL;
@@ -639,10 +658,40 @@ impl Scene<'_> {
     }
 }
 
-type UvAt = Box<dyn Fn(usize, usize, usize) -> [f32; 2]>;
+#[derive(Clone, Copy)]
+enum UvMapping {
+    FaceVarying,
+    Vertex,
+    Uniform,
+}
+
+struct UvReader {
+    mapping: UvMapping,
+    values: Vec<[f32; 2]>,
+    index: Option<Vec<i32>>,
+}
+
+impl UvReader {
+    #[inline(always)]
+    fn at(&self, face: usize, corner: usize, vertex: usize) -> [f32; 2] {
+        let raw = match self.mapping {
+            UvMapping::FaceVarying => corner,
+            UvMapping::Vertex => vertex,
+            UvMapping::Uniform => face,
+        };
+        let at = match &self.index {
+            Some(idx) => match idx.get(raw) {
+                Some(&i) => i as usize,
+                None => return [0.0; 2],
+            },
+            None => raw,
+        };
+        self.values.get(at).copied().unwrap_or_default()
+    }
+}
 
 /// The texture coordinates of a mesh by face, corner and vertex.
-fn uv_reader(prim: &Prim, faces: usize, corners: usize, vertices: usize) -> Option<UvAt> {
+fn uv_reader(prim: &Prim, faces: usize, corners: usize, vertices: usize) -> Option<UvReader> {
     let is_uv = |name: &str, p: &Property| name.starts_with("primvars:") && p.kind.starts_with("texCoord2") && !name.contains(".");
     let name = if prim.properties.contains_key("primvars:st") {
         "primvars:st"
@@ -654,21 +703,16 @@ fn uv_reader(prim: &Prim, faces: usize, corners: usize, vertices: usize) -> Opti
     let index = prim.ints(&format!("{name}:indices"));
     let length = index.as_ref().map_or(values.len(), Vec::len);
     let by = property.about.split_once("interpolation").and_then(|(_, a)| strings(a).first().copied());
-    // The place in the list for a face, a corner and a vertex.
-    let pick: fn(usize, usize, usize) -> usize = match by {
-        Some("faceVarying") if length == corners => |_, corner, _| corner,
-        Some("vertex" | "varying") if length == vertices => |_, _, vertex| vertex,
-        Some("uniform") if length == faces => |face, _, _| face,
+    let mapping = match by {
+        Some("faceVarying") if length == corners => UvMapping::FaceVarying,
+        Some("vertex" | "varying") if length == vertices => UvMapping::Vertex,
+        Some("uniform") if length == faces => UvMapping::Uniform,
         // Files that do not say how, or say it wrong.
-        _ if length == vertices => |_, _, vertex| vertex,
-        _ if length == corners => |_, corner, _| corner,
+        _ if length == vertices => UvMapping::Vertex,
+        _ if length == corners => UvMapping::FaceVarying,
         _ => return None,
     };
-    Some(Box::new(move |face, corner, vertex| {
-        let at = pick(face, corner, vertex);
-        let at = index.as_ref().map_or(Some(at), |i| i.get(at).map(|&i| i as usize));
-        at.and_then(|at| values.get(at)).copied().unwrap_or_default()
-    }))
+    Some(UvReader { mapping, values, index })
 }
 
 fn read_skeleton(prim: &Prim, world: &Mat4) -> Option<Skeleton> {

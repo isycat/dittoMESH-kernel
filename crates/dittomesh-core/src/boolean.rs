@@ -1161,6 +1161,7 @@ fn split_mesh_against(
                 continue;
             }
             let tn = src_normals[si];
+            let tri_d = dot3_f64(tri.a, tn);
             work.clear();
             work.push(tri);
 
@@ -1169,7 +1170,9 @@ fn split_mesh_against(
                 let qmin = [sbb.min[0] - 1e-5, sbb.min[1] - 1e-5, sbb.min[2] - 1e-5];
                 let qmax = [sbb.max[0] + 1e-5, sbb.max[1] + 1e-5, sbb.max[2] + 1e-5];
                 other_bvh.query_aabb(qmin, qmax, &mut cands);
-                cands.sort_unstable();
+                if cands.len() > 1 {
+                    cands.sort_unstable();
+                }
             } else {
                 cands.extend(0..other.len() as u32);
             }
@@ -1182,12 +1185,21 @@ fn split_mesh_against(
                 }
                 near_other = true;
                 let otri = other[oi];
-                let od = [otri.a, otri.b, otri.c].map(|p| dot3_f64(sub3_f64(p, tri.a), tn));
+                let od = [
+                    dot3_f64(otri.a, tn) - tri_d,
+                    dot3_f64(otri.b, tn) - tri_d,
+                    dot3_f64(otri.c, tn) - tri_d,
+                ];
                 if od.iter().all(|&d| d > PLANE_EPS) || od.iter().all(|&d| d < -PLANE_EPS) {
                     continue;
                 }
                 let pn = other_normals[oi];
-                let td = [tri.a, tri.b, tri.c].map(|p| dot3_f64(sub3_f64(p, otri.a), pn));
+                let otri_d = dot3_f64(otri.a, pn);
+                let td = [
+                    dot3_f64(tri.a, pn) - otri_d,
+                    dot3_f64(tri.b, pn) - otri_d,
+                    dot3_f64(tri.c, pn) - otri_d,
+                ];
                 if td.iter().all(|&d| d > PLANE_EPS) || td.iter().all(|&d| d < -PLANE_EPS) {
                     continue;
                 }
@@ -1216,7 +1228,11 @@ fn split_mesh_against(
                 } else {
                     for &sub in &work {
                         if aabbs_overlap(sub.aabb(), other_bbs[oi]) {
-                            let d = [sub.a, sub.b, sub.c].map(|p| dot3_f64(sub3_f64(p, otri.a), pn));
+                            let d = [
+                                dot3_f64(sub.a, pn) - otri_d,
+                                dot3_f64(sub.b, pn) - otri_d,
+                                dot3_f64(sub.c, pn) - otri_d,
+                            ];
                             let own = span_on_plane([sub.a, sub.b, sub.c], d, line);
                             if own[0] <= reach[1] + slack && reach[0] <= own[1] + slack {
                                 split_tri_by_plane_with_d(sub, d, &mut next_work);
@@ -1303,7 +1319,8 @@ fn split_tri_by_plane_with_d(tri: Tri3, d: [f64; 3], out: &mut Vec<Tri3>) {
                 let e1 = sub3_f64(t.c, t.b);
                 let e2 = sub3_f64(t.a, t.c);
                 let max_e2 = dot3_f64(e0, e0).max(dot3_f64(e1, e1)).max(dot3_f64(e2, e2));
-                let area_sq = t.area_sq();
+                let cr = cross3_f64(e0, [-e2[0], -e2[1], -e2[2]]);
+                let area_sq = 0.25 * dot3_f64(cr, cr);
                 if area_sq > 1e-24 && 4.0 * area_sq > max_e2 * 1e-16 {
                     out.push(t);
                 }
@@ -1453,6 +1470,7 @@ pub fn mesh_boolean_split(mesh_a: &Mesh, mesh_b: &Mesh) -> (Mesh, Mesh) {
 /// directly on the plane never emit duplicate segments or break loop connectivity!
 pub fn planar_slice_contour(geom: &GeometryStore, plane_origin: [f32; 3], plane_normal: [f32; 3]) -> Vec<Vec<[f32; 3]>> {
     let pn = norm3(plane_normal);
+    let plane_d = dot3(plane_origin, pn);
     let mut segs: Vec<([f32; 3], [f32; 3])> = Vec::new();
 
     for t in 0..geom.tri_count() {
@@ -1463,9 +1481,9 @@ pub fn planar_slice_contour(geom: &GeometryStore, plane_origin: [f32; 3], plane_
             [geom.px[geom.tri_indices[tb + 2] as usize], geom.py[geom.tri_indices[tb + 2] as usize], geom.pz[geom.tri_indices[tb + 2] as usize]],
         ];
         let d = [
-            dot3(sub3(pts[0], plane_origin), pn),
-            dot3(sub3(pts[1], plane_origin), pn),
-            dot3(sub3(pts[2], plane_origin), pn),
+            dot3(pts[0], pn) - plane_d,
+            dot3(pts[1], pn) - plane_d,
+            dot3(pts[2], pn) - plane_d,
         ];
         let pos = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
         let pos_cnt = (pos[0] as u8) + (pos[1] as u8) + (pos[2] as u8);
@@ -1803,7 +1821,20 @@ fn triangulate_planar_loops_with_holes(loops: &[Vec<[f32; 3]>], plane_normal: [f
 /// First-class **Planar Split**: splits `mesh` cleanly along `(plane_origin, plane_normal)` into
 /// TWO watertight meshes `(positive_half, negative_half)` with ear-clipped planar caps and interpolated UVs/Colors!
 pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3], cap_holes: bool) -> (Mesh, Mesh) {
+    let (pos, neg) = planar_split_sides(mesh, plane_origin, plane_normal, cap_holes, true, true);
+    (pos.expect("positive half requested"), neg.expect("negative half requested"))
+}
+
+fn planar_split_sides(
+    mesh: &Mesh,
+    plane_origin: [f32; 3],
+    plane_normal: [f32; 3],
+    cap_holes: bool,
+    want_pos: bool,
+    want_neg: bool,
+) -> (Option<Mesh>, Option<Mesh>) {
     let pn = norm3(plane_normal);
+    let plane_d = dot3(plane_origin, pn);
     let g = &mesh.geom;
     let tc = g.tri_count();
     let v_uvs = mesh.attrs.get_vec2(AttrDomain::Vertex, semantic::UV0);
@@ -1828,36 +1859,59 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
         }
     };
 
-    let mut pos_tris: Vec<[AttrVert; 3]> = Vec::with_capacity(tc);
-    let mut neg_tris: Vec<[AttrVert; 3]> = Vec::with_capacity(tc);
+    let mut pos_tris: Vec<[AttrVert; 3]> = if want_pos { Vec::with_capacity(tc) } else { Vec::new() };
+    let mut neg_tris: Vec<[AttrVert; 3]> = if want_neg { Vec::with_capacity(tc) } else { Vec::new() };
     let mut cap_segs: Vec<([f32; 3], [f32; 3])> = Vec::new();
 
     for t in 0..tc {
         let tb = t * 3;
         let ids = [g.tri_indices[tb] as usize, g.tri_indices[tb + 1] as usize, g.tri_indices[tb + 2] as usize];
-        let verts = [0, 1, 2].map(|k| {
-            let vi = ids[k];
-            AttrVert {
-                p: [g.px[vi], g.py[vi], g.pz[vi]],
-                uv: v_uvs.and_then(|u| u.get(vi).copied()).unwrap_or([0.0, 0.0]),
-                col: v_cols.and_then(|c| c.get(vi).copied()).unwrap_or([1.0, 1.0, 1.0, 1.0]),
-            }
-        });
+        let pts = [
+            [g.px[ids[0]], g.py[ids[0]], g.pz[ids[0]]],
+            [g.px[ids[1]], g.py[ids[1]], g.pz[ids[1]]],
+            [g.px[ids[2]], g.py[ids[2]], g.pz[ids[2]]],
+        ];
         let d = [
-            dot3(sub3(verts[0].p, plane_origin), pn),
-            dot3(sub3(verts[1].p, plane_origin), pn),
-            dot3(sub3(verts[2].p, plane_origin), pn),
+            dot3(pts[0], pn) - plane_d,
+            dot3(pts[1], pn) - plane_d,
+            dot3(pts[2], pn) - plane_d,
         ];
         let pos = [d[0] >= 0.0, d[1] >= 0.0, d[2] >= 0.0];
         let pos_cnt = (pos[0] as u8) + (pos[1] as u8) + (pos[2] as u8);
         if pos_cnt == 3 {
-            pos_tris.push(verts);
+            if want_pos {
+                pos_tris.push([0, 1, 2].map(|k| {
+                    let vi = ids[k];
+                    AttrVert {
+                        p: pts[k],
+                        uv: v_uvs.and_then(|u| u.get(vi).copied()).unwrap_or([0.0, 0.0]),
+                        col: v_cols.and_then(|c| c.get(vi).copied()).unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                    }
+                }));
+            }
             continue;
         }
         if pos_cnt == 0 {
-            neg_tris.push(verts);
+            if want_neg {
+                neg_tris.push([0, 1, 2].map(|k| {
+                    let vi = ids[k];
+                    AttrVert {
+                        p: pts[k],
+                        uv: v_uvs.and_then(|u| u.get(vi).copied()).unwrap_or([0.0, 0.0]),
+                        col: v_cols.and_then(|c| c.get(vi).copied()).unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                    }
+                }));
+            }
             continue;
         }
+        let verts = [0, 1, 2].map(|k| {
+            let vi = ids[k];
+            AttrVert {
+                p: pts[k],
+                uv: v_uvs.and_then(|u| u.get(vi).copied()).unwrap_or([0.0, 0.0]),
+                col: v_cols.and_then(|c| c.get(vi).copied()).unwrap_or([1.0, 1.0, 1.0, 1.0]),
+            }
+        });
         let mut front = [verts[0]; 4];
         let mut front_n = 0usize;
         let mut back = [verts[0]; 4];
@@ -1867,28 +1921,34 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
         for i in 0..3 {
             let j = (i + 1) % 3;
             if pos[i] {
-                front[front_n] = verts[i];
-                front_n += 1;
-            } else {
+                if want_pos {
+                    front[front_n] = verts[i];
+                    front_n += 1;
+                }
+            } else if want_neg {
                 back[back_n] = verts[i];
                 back_n += 1;
             }
             if pos[i] != pos[j] {
                 let f = (d[i] / (d[i] - d[j])).clamp(0.0, 1.0);
                 let m = lerp_v(verts[i], verts[j], f);
-                front[front_n] = m;
-                front_n += 1;
-                back[back_n] = m;
-                back_n += 1;
+                if want_pos {
+                    front[front_n] = m;
+                    front_n += 1;
+                }
+                if want_neg {
+                    back[back_n] = m;
+                    back_n += 1;
+                }
                 if pos[i] && !pos[j] { p_exit = m.p; } else { p_enter = m.p; }
             }
         }
-        if front_n >= 3 {
+        if want_pos && front_n >= 3 {
             for k in 1..(front_n - 1) {
                 pos_tris.push([front[0], front[k], front[k + 1]]);
             }
         }
-        if back_n >= 3 {
+        if want_neg && back_n >= 3 {
             for k in 1..(back_n - 1) {
                 neg_tris.push([back[0], back[k], back[k + 1]]);
             }
@@ -1902,14 +1962,22 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
         let loops = chain_segments_into_loops(&cap_segs);
         // Positive half cap faces `-pn` (flipped winding); Negative half cap faces `+pn`!
         let cap_tris = triangulate_planar_loops_with_holes(&loops, pn, false);
-        pos_tris.reserve(cap_tris.len());
-        neg_tris.reserve(cap_tris.len());
+        if want_pos {
+            pos_tris.reserve(cap_tris.len());
+        }
+        if want_neg {
+            neg_tris.reserve(cap_tris.len());
+        }
         for ct in cap_tris {
             let a = AttrVert { p: to_f32(ct.a), uv: [0.0, 0.0], col: [1.0; 4] };
             let b = AttrVert { p: to_f32(ct.b), uv: [0.0, 0.0], col: [1.0; 4] };
             let c = AttrVert { p: to_f32(ct.c), uv: [0.0, 0.0], col: [1.0; 4] };
-            pos_tris.push([a, c, b]);
-            neg_tris.push([a, b, c]);
+            if want_pos {
+                pos_tris.push([a, c, b]);
+            }
+            if want_neg {
+                neg_tris.push([a, b, c]);
+            }
         }
     }
 
@@ -1950,8 +2018,8 @@ pub fn planar_split(mesh: &Mesh, plane_origin: [f32; 3], plane_normal: [f32; 3],
     };
 
     (
-        build_half(format!("{}_pos", mesh.name), &pos_tris),
-        build_half(format!("{}_neg", mesh.name), &neg_tris),
+        want_pos.then(|| build_half(format!("{}_pos", mesh.name), &pos_tris)),
+        want_neg.then(|| build_half(format!("{}_neg", mesh.name), &neg_tris)),
     )
 }
 
@@ -1964,8 +2032,12 @@ pub fn planar_cut(
     cap_holes: bool,
 ) -> EditResult {
     mesh.undo.push(UndoEntry::snapshot("Planar Cut", &mesh.geom, mesh.topo.as_ref(), &mesh.attrs));
-    let (pos_m, neg_m) = planar_split(mesh, plane_origin, plane_normal, cap_holes);
-    let chosen = if keep_positive { pos_m } else { neg_m };
+    let (pos_m, neg_m) = planar_split_sides(mesh, plane_origin, plane_normal, cap_holes, keep_positive, !keep_positive);
+    let chosen = if keep_positive {
+        pos_m.expect("positive half requested")
+    } else {
+        neg_m.expect("negative half requested")
+    };
     mesh.geom = chosen.geom;
     mesh.attrs = chosen.attrs;
     let nt = HalfEdgeMesh::from_triangles(mesh.geom.vertex_count(), &mesh.geom.tri_indices);
@@ -2395,5 +2467,28 @@ mod tests {
         mesh_boolean(&mut inter.geom, &mut inter.topo, &mut inter.attrs, &mut inter.pbvh, &mut inter.dirty, None, &b.geom, BooleanOp::Intersect);
         assert_eq!(outer.geom.tri_count(), diff.geom.tri_count());
         assert_eq!(inner.geom.tri_count(), inter.geom.tri_count());
+    }
+
+    #[test]
+    fn planar_cut_matches_planar_split_on_both_sides() {
+        let base = make_uv_sphere(1.0, 24, 12);
+        let origin = [0.15, -0.05, 0.0];
+        let normal = [0.6, 0.8, 0.0];
+        for cap_holes in [true, false] {
+            let (split_pos, split_neg) = planar_split(&base, origin, normal, cap_holes);
+            let mut cut_pos = base.clone();
+            planar_cut(&mut cut_pos, origin, normal, true, cap_holes);
+            assert_eq!(cut_pos.geom.px, split_pos.geom.px);
+            assert_eq!(cut_pos.geom.py, split_pos.geom.py);
+            assert_eq!(cut_pos.geom.pz, split_pos.geom.pz);
+            assert_eq!(cut_pos.geom.tri_indices, split_pos.geom.tri_indices);
+
+            let mut cut_neg = base.clone();
+            planar_cut(&mut cut_neg, origin, normal, false, cap_holes);
+            assert_eq!(cut_neg.geom.px, split_neg.geom.px);
+            assert_eq!(cut_neg.geom.py, split_neg.geom.py);
+            assert_eq!(cut_neg.geom.pz, split_neg.geom.pz);
+            assert_eq!(cut_neg.geom.tri_indices, split_neg.geom.tri_indices);
+        }
     }
 }

@@ -108,13 +108,23 @@ fn material_slots(mesh: &Mesh) -> Option<Vec<i32>> {
 fn geometry(mesh: &Mesh) -> FbxNode {
     let g = &mesh.geom;
     let (vertices, triangles) = (g.vertex_count(), g.tri_count());
-    let points = |x: &[f32], y: &[f32], z: &[f32]| (0..vertices).flat_map(|v| [x[v], y[v], z[v]].map(f64::from)).collect();
+    let mut points = Vec::with_capacity(vertices * 3);
+    for v in 0..vertices {
+        points.push(f64::from(g.px[v]));
+        points.push(f64::from(g.py[v]));
+        points.push(f64::from(g.pz[v]));
+    }
     // The last corner of a polygon is stored as its complement.
-    let corners = g.tri_indices.iter().enumerate().map(|(i, &v)| if i % 3 == 2 { !(v as i32) } else { v as i32 }).collect();
+    let mut corners = Vec::with_capacity(g.tri_indices.len());
+    for tri in g.tri_indices.chunks_exact(3) {
+        corners.push(tri[0] as i32);
+        corners.push(tri[1] as i32);
+        corners.push(!(tri[2] as i32));
+    }
     let mapped = |by: &str, how: &str| [word("MappingInformationType", by), word("ReferenceInformationType", how)];
     let mut children = vec![
         number("GeometryVersion", 124),
-        floats("Vertices", points(&g.px, &g.py, &g.pz)),
+        floats("Vertices", points),
         integers("PolygonVertexIndex", corners),
     ];
     let mut layer = vec![number("Version", 100)];
@@ -129,8 +139,21 @@ fn geometry(mesh: &Mesh) -> FbxNode {
         ShownNormals::OfVertices(normals) => ("ByVertice", normals),
         ShownNormals::OfCorners(normals) => ("ByPolygonVertex", normals),
     };
-    add("LayerElementNormal", 101, by, "Direct", "", vec![floats("Normals", normals.iter().flat_map(|n| n.map(f64::from)).collect())]);
-    let flat = |uvs: &[[f32; 2]]| uvs.iter().flat_map(|uv| uv.map(f64::from)).collect();
+    let mut flat_normals = Vec::with_capacity(normals.len() * 3);
+    for n in &normals {
+        flat_normals.push(f64::from(n[0]));
+        flat_normals.push(f64::from(n[1]));
+        flat_normals.push(f64::from(n[2]));
+    }
+    add("LayerElementNormal", 101, by, "Direct", "", vec![floats("Normals", flat_normals)]);
+    let flat = |uvs: &[[f32; 2]]| {
+        let mut out = Vec::with_capacity(uvs.len() * 2);
+        for uv in uvs {
+            out.push(f64::from(uv[0]));
+            out.push(f64::from(uv[1]));
+        }
+        out
+    };
     if let Some(uvs) = mesh.attrs.uv0_corner().filter(|u| u.len() == triangles * 3) {
         let index = (0..uvs.len() as i32).collect();
         add("LayerElementUV", 101, "ByPolygonVertex", "IndexToDirect", "UVMap", vec![floats("UV", flat(uvs)), integers("UVIndex", index)]);
