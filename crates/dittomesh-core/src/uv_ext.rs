@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::attr::{AttrColumn, AttrDomain, AttributeStore, semantic};
-use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity, det_set_with_capacity};
+use crate::det_hash::{DetHashMap, DetHashSet, det_map_with_capacity};
 use crate::dirty::{DirtyFlags, DirtyTracker};
 use crate::geometry::GeometryStore;
 use crate::sculpt::FalloffCurve;
@@ -3711,12 +3711,38 @@ pub fn uv_snap_to_pixels(
 /// Blender **UV -> Seams from Islands**: marks every 3D edge whose incident triangle corners have split UV coordinates!
 pub fn uv_seams_from_islands(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &mut AttributeStore) -> u32 {
     let tc = geom.tri_count();
+    let vc = geom.vertex_count();
     let cc = tc * 3;
     if !attrs.get_vec2(AttrDomain::Corner, semantic::UV0).is_some_and(|u| u.len() == cc) {
         let _ = ensure_corner_uvs(geom, attrs);
     }
-    let mut edge_uvs: DetHashMap<u64, ([f32; 2], [f32; 2], bool)> = det_map_with_capacity(tc * 3 / 2);
+    attrs.edge_seam.resize(topo.total_edge_slots(), false);
+    if tc == 0 || vc == 0 {
+        return 0;
+    }
+    // Lower-vertex CSR of `(hi, ua, ub)` half-edge UVs: zero HashMap allocations/probes!
+    let mut deg = vec![0u32; vc];
+    for t in 0..tc {
+        let tb = t * 3;
+        let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        for e in 0..3 {
+            let (a, b) = (vs[e], vs[(e + 1) % 3]);
+            let lo = a.min(b) as usize;
+            if lo < vc {
+                deg[lo] += 1;
+            }
+        }
+    }
+    let mut off = vec![0usize; vc + 1];
+    for v in 0..vc {
+        off[v + 1] = off[v] + deg[v] as usize;
+    }
+    let total = off[vc];
+    let mut entries: Vec<(u32, [f32; 2], [f32; 2])> = Vec::with_capacity(total);
+    // SAFETY: Every slot in `0..total` is written once before being read when `uvs` is present.
     if let Some(uvs) = attrs.get_vec2(AttrDomain::Corner, semantic::UV0) {
+        unsafe { entries.set_len(total); }
+        let mut cursor = off[..vc].to_vec();
         for t in 0..tc {
             let tb = t * 3;
             let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
@@ -3724,41 +3750,53 @@ pub fn uv_seams_from_islands(geom: &GeometryStore, topo: &HalfEdgeMesh, attrs: &
             for e in 0..3 {
                 let (a, b) = (vs[e], vs[(e + 1) % 3]);
                 let (ua, ub) = (ts[e], ts[(e + 1) % 3]);
-                let (key, a1, b1) = if a < b {
-                    (((a as u64) << 32) | b as u64, ua, ub)
+                let (lo, hi, a1, b1) = if a < b {
+                    (a as usize, b, ua, ub)
                 } else {
-                    (((b as u64) << 32) | a as u64, ub, ua)
+                    (b as usize, a, ub, ua)
                 };
-                match edge_uvs.get_mut(&key) {
-                    Some(slot) => {
-                        if !slot.2 {
-                            let (a0, b0) = (slot.0, slot.1);
-                            let da0 = a0[0] - a1[0];
-                            let da1 = a0[1] - a1[1];
-                            let db0 = b0[0] - b1[0];
-                            let db1 = b0[1] - b1[1];
-                            if da0.abs() + da1.abs() + db0.abs() + db1.abs() > 1e-4 {
-                                let d = (da0 * da0 + da1 * da1).sqrt() + (db0 * db0 + db1 * db1).sqrt();
-                                if d > 1e-4 {
-                                    slot.2 = true;
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        edge_uvs.insert(key, (a1, b1, false));
-                    }
+                if lo < vc {
+                    let pos = cursor[lo];
+                    cursor[lo] = pos + 1;
+                    entries[pos] = (hi, a1, b1);
                 }
             }
         }
     }
-    attrs.edge_seam.resize(topo.total_edge_slots(), false);
+    if entries.is_empty() {
+        return 0;
+    }
     let mut marked = 0u32;
     for e in topo.edge_alive.iter_ones() {
         let eu = e as usize;
         let (a, b) = (topo.edge_v0[eu], topo.edge_v1[eu]);
-        let key = if a < b { ((a as u64) << 32) | b as u64 } else { ((b as u64) << 32) | a as u64 };
-        if edge_uvs.get(&key).is_some_and(|slot| slot.2) {
+        let (lo, hi) = if a < b { (a as usize, b) } else { (b as usize, a) };
+        if lo >= vc {
+            continue;
+        }
+        let mut first: Option<([f32; 2], [f32; 2])> = None;
+        let mut is_seam = false;
+        for &(ehi, a1, b1) in &entries[off[lo]..off[lo + 1]] {
+            if ehi != hi {
+                continue;
+            }
+            if let Some((a0, b0)) = first {
+                let da0 = a0[0] - a1[0];
+                let da1 = a0[1] - a1[1];
+                let db0 = b0[0] - b1[0];
+                let db1 = b0[1] - b1[1];
+                if da0.abs() + da1.abs() + db0.abs() + db1.abs() > 1e-4 {
+                    let d = (da0 * da0 + da1 * da1).sqrt() + (db0 * db0 + db1 * db1).sqrt();
+                    if d > 1e-4 {
+                        is_seam = true;
+                        break;
+                    }
+                }
+            } else {
+                first = Some((a1, b1));
+            }
+        }
+        if is_seam {
             attrs.edge_seam.set(eu, true);
             marked += 1;
         }
@@ -3801,10 +3839,11 @@ pub fn uv_weld_seam_edges(
     }
 
     // Collect only the requested target seam edges and their endpoint vertices before scanning triangles,
-    // avoiding O(E) heap Vec allocations across the whole mesh when welding a handful of seams.
+    // using a dense per-vertex byte mask so non-target triangles skip all HashMap lookups in L1!
     let mut target_edges: DetHashMap<(u32, u32), ([(usize, usize, usize); 2], u8)> =
         det_map_with_capacity(edge_ids.len());
     let mut target_vert_corners: DetHashMap<u32, Vec<usize>> = det_map_with_capacity(edge_ids.len() * 2);
+    let mut is_target_vert = vec![0u8; vc];
     for &eid in edge_ids {
         let eu = eid as usize;
         if eu >= ec || !topo.edge_alive.get(eu) {
@@ -3815,9 +3854,11 @@ pub fn uv_weld_seam_edges(
         let key = if a < b { (a, b) } else { (b, a) };
         target_edges.entry(key).or_insert(([(0, 0, 0); 2], 0));
         if (a as usize) < vc {
+            is_target_vert[a as usize] = 1;
             target_vert_corners.entry(a).or_default();
         }
         if (b as usize) < vc {
+            is_target_vert[b as usize] = 1;
             target_vert_corners.entry(b).or_default();
         }
     }
@@ -3829,11 +3870,24 @@ pub fn uv_weld_seam_edges(
     for t in 0..tc {
         let tb = t * 3;
         let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
+        let m0 = (vs[0] as usize) < vc && is_target_vert[vs[0] as usize] != 0;
+        let m1 = (vs[1] as usize) < vc && is_target_vert[vs[1] as usize] != 0;
+        let m2 = (vs[2] as usize) < vc && is_target_vert[vs[2] as usize] != 0;
+        if !m0 && !m1 && !m2 {
+            continue;
+        }
+        let ms = [m0, m1, m2];
         for k in 0..3 {
+            if !ms[k] {
+                continue;
+            }
             if let Some(corners) = target_vert_corners.get_mut(&vs[k]) {
                 corners.push(tb + k);
             }
             let k1 = (k + 1) % 3;
+            if !ms[k1] {
+                continue;
+            }
             let (a, b, ca, cb) = if vs[k] < vs[k1] {
                 (vs[k], vs[k1], tb + k, tb + k1)
             } else {
@@ -4922,32 +4976,71 @@ pub fn uv_stitch(
     selected_corners: &[u32],
     limit_dist: f32,
 ) -> usize {
-    if selected_corners.is_empty() {
+    let vc = geom.vertex_count();
+    if selected_corners.is_empty() || vc == 0 {
         return 0;
     }
-    let sel_verts: DetHashSet<u32> = selected_corners
-        .iter()
-        .filter_map(|&c| geom.tri_indices.get(c as usize).copied())
-        .collect();
-    if sel_verts.is_empty() {
+    // Dense per-vertex slot map + flat CSR of corners (zero HashMap/HashSet or per-vertex Vec allocs!).
+    let mut vert_slot = vec![u32::MAX; vc];
+    let mut num_sel = 0u32;
+    for &c in selected_corners {
+        if let Some(&v) = geom.tri_indices.get(c as usize) {
+            let vu = v as usize;
+            if vu < vc && vert_slot[vu] == u32::MAX {
+                vert_slot[vu] = num_sel;
+                num_sel += 1;
+            }
+        }
+    }
+    if num_sel == 0 {
         return 0;
     }
+    let k = num_sel as usize;
     let mut uvs = ensure_corner_uvs(geom, attrs);
-    let mut vert_to_corners: DetHashMap<u32, Vec<usize>> = det_map_with_capacity(sel_verts.len());
-    for (c, &v) in geom.tri_indices.iter().take(uvs.len()).enumerate() {
-        if sel_verts.contains(&v) {
-            vert_to_corners.entry(v).or_default().push(c);
+    let corner_count = geom.tri_indices.len().min(uvs.len());
+    let mut counts = vec![0u32; k];
+    for &v in &geom.tri_indices[..corner_count] {
+        let vu = v as usize;
+        if vu < vc {
+            let slot = vert_slot[vu];
+            if slot != u32::MAX {
+                counts[slot as usize] += 1;
+            }
+        }
+    }
+    let mut off = vec![0usize; k + 1];
+    for i in 0..k {
+        off[i + 1] = off[i] + counts[i] as usize;
+    }
+    let total = off[k];
+    let mut corners_flat: Vec<usize> = Vec::with_capacity(total);
+    // SAFETY: Every slot in `0..total` is written once below via `cursor`.
+    unsafe { corners_flat.set_len(total); }
+    let mut cursor = off[..k].to_vec();
+    for (c, &v) in geom.tri_indices[..corner_count].iter().enumerate() {
+        let vu = v as usize;
+        if vu < vc {
+            let slot = vert_slot[vu];
+            if slot != u32::MAX {
+                let s = slot as usize;
+                let pos = cursor[s];
+                cursor[s] = pos + 1;
+                corners_flat[pos] = c;
+            }
         }
     }
     let lim2 = limit_dist * limit_dist;
     let mut stitched = 0usize;
+    let mut group: Vec<usize> = Vec::with_capacity(8);
 
-    for v in sel_verts {
-        let Some(cs) = vert_to_corners.get(&v) else { continue; };
-        if cs.len() < 2 { continue; }
+    for i in 0..k {
+        let cs = &corners_flat[off[i]..off[i + 1]];
+        if cs.len() < 2 {
+            continue;
+        }
         let base = uvs[cs[0]];
         let (mut su, mut sv, mut cnt) = (0.0f32, 0.0f32, 0usize);
-        let mut group = Vec::new();
+        group.clear();
         for &c in cs {
             let d2 = (uvs[c][0] - base[0]).powi(2) + (uvs[c][1] - base[1]).powi(2);
             if limit_dist <= 0.0 || d2 <= lim2 {
@@ -4959,7 +5052,7 @@ pub fn uv_stitch(
         }
         if cnt >= 2 {
             let mid = [su / cnt as f32, sv / cnt as f32];
-            for c in group {
+            for &c in &group {
                 uvs[c] = mid;
                 stitched += 1;
             }
@@ -5381,20 +5474,31 @@ pub fn uv_sculpt_dab(
                 cnt_next != 1 && cnt_prev != 1
             });
         } else {
-            let mut hit_verts: DetHashSet<u32> = det_set_with_capacity(hits.len());
+            let vc = geom.vertex_count();
+            let mut is_hit_vert = vec![0u8; vc];
+            let mut hit_vert_count = 0usize;
             for &(c, _) in &hits {
-                hit_verts.insert(geom.tri_indices[c]);
+                let v = geom.tri_indices[c] as usize;
+                if v < vc && is_hit_vert[v] == 0 {
+                    is_hit_vert[v] = 1;
+                    hit_vert_count += 1;
+                }
             }
-            let mut edge_cnt: DetHashMap<(u32, u32), u32> = det_map_with_capacity(hit_verts.len() * 6);
+            let mut edge_cnt: DetHashMap<(u32, u32), u32> = det_map_with_capacity(hit_vert_count * 6);
             for t in 0..tc {
                 let tb = t * 3;
                 let vs = [geom.tri_indices[tb], geom.tri_indices[tb + 1], geom.tri_indices[tb + 2]];
-                if !hit_verts.contains(&vs[0]) && !hit_verts.contains(&vs[1]) && !hit_verts.contains(&vs[2]) {
+                let h0 = (vs[0] as usize) < vc && is_hit_vert[vs[0] as usize] != 0;
+                let h1 = (vs[1] as usize) < vc && is_hit_vert[vs[1] as usize] != 0;
+                let h2 = (vs[2] as usize) < vc && is_hit_vert[vs[2] as usize] != 0;
+                if !h0 && !h1 && !h2 {
                     continue;
                 }
+                let hs = [h0, h1, h2];
                 for k in 0..3 {
-                    let (v0, v1) = (vs[k], vs[(k + 1) % 3]);
-                    if hit_verts.contains(&v0) || hit_verts.contains(&v1) {
+                    let k1 = (k + 1) % 3;
+                    if hs[k] || hs[k1] {
+                        let (v0, v1) = (vs[k], vs[k1]);
                         let key = if v0 < v1 { (v0, v1) } else { (v1, v0) };
                         *edge_cnt.entry(key).or_insert(0) += 1;
                     }
